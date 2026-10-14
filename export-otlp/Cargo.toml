@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-export-otlp"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "The OTLP trace export sink as a kind:export plugin on the MIN-3 interface: encodes each batch of busbar's traces stream as an OTLP/HTTP protobuf ExportTraceServiceRequest and POSTs it to the operator's collector through the host's FETCH step (it never dials), linked into the busbar binary or dropped into plugins/."
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# rlib: THE LOGIC. A build that LINKS this crate registers `PLUGIN`; the sibling `busbar-export-otlp-plugin`
+# cdylib exports the same header as its one symbol. One source, both doors.
+crate-type = ["rlib"]
+
+[dependencies]
+# The ONE busbar crate a plugin names (IF §15 rule 1a): the MIN-3 plugin interface. Pinned by the tag in `.busbar-ref`, commit locked in Cargo.lock.
+busbar-plugin-sdk = { workspace = true }
+# The settings shape; the JSON codec is sonic-rs (AGREED 223), never serde_json (IF §15 rule 4c).
+serde = { workspace = true }
+sonic-rs = { workspace = true }
+# The operator's endpoint: its userinfo moves into an `Authorization: Basic` header and out of the
+# URL, and is masked in every line this sink writes.
+url = { workspace = true }
+# The userinfo's standard base64 (RFC 7617 Basic).
+base64 = { workspace = true }
+# The fleet's protobuf library decodes the collector's response.
+prost = { workspace = true, features = ["derive"] }
+# The fleet's HTTP-date parser decodes Retry-After dates.
+httpdate = { workspace = true }
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+# Test-only JSON values for building records and reading the schema file.
+serde_json = { workspace = true }
+# The OpenTelemetry project's own generated OTLP types: the suite decodes every request it builds with
+# them and re-encodes it, so "an OTLP/HTTP protobuf ExportTraceServiceRequest" is checked against the
+# proto's publisher, not against this crate's own encoder. Test-only.
+opentelemetry-proto = { workspace = true }
+prost = { workspace = true, features = ["default"] }
+# The Weaver conformance rig (testing/weaver-conformance/rig.rs, compiled into this test target like
+# the collector driver): gzip layer, tar validation. Test-only.
+flate2 = { workspace = true }
+tar = { workspace = true }
+
+[features]
+# TEST HARNESS ONLY: the host side of the SDK, for the wire golden recorder in the plugin crate's tests (it drives the
+# linked image through its real entries). Listed in `[workspace.metadata.busbar] test-only-features`, so no shipped
+# build has it.
+golden = ["busbar-plugin-sdk/host"]
+
+[lints]
+workspace = true
+
+# A CLI for the collector harness, sharing the independently derived oracle with the
+# ordinary library tests. An example can use dev-dependencies without widening the plugin.
+[[example]]
+name = "otlp-check"
+path = "../testing/otlp-conformance/check_main.rs"
