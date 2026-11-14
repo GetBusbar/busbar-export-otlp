@@ -8,6 +8,9 @@ description = "The OTLP trace export sink as a kind:export plugin: encodes each 
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [lib]
 # rlib only: the logic and its door. A build that LINKS this crate registers `door::door` as its row
 # (no symbol is exported from here); the dropped-in cdylib is `busbar-export-otlp-plugin` (same
