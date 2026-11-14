@@ -36,6 +36,20 @@ Configured from an `export.<name>.module: otlp` block. Its `settings:` are:
 
 - `url` (required): the OTLP/HTTP traces endpoint, e.g. `https://collector.example:4318/v1/traces`. It must be `https://`; plaintext `http://` is allowed only to a loopback collector. Userinfo in the url (`https://user:pass@collector/…`) is not sent in the url: it becomes an `Authorization: Basic` header, and every log line masks it. A url whose credential holds an unescaped `/`, `?` or `#` is refused as ambiguous; percent-encode it (`%2F`, `%3F`, `%23`).
 
+Private destinations are governed by busbar's one destination guard, not by this plugin: the plugin never dials on its own, and one setting, `advanced.block_private_addresses` with `advanced.allow_destinations`, governs every outbound connection busbar and its plugins make. A collector on a private address (an in-cluster collector, say) is refused until `allow_destinations` names it:
+
+```yaml
+advanced:
+  allow_destinations: [otel-collector.observability.svc.cluster.local]
+export:
+  traces:
+    module: otlp
+    settings:
+      url: https://otel-collector.observability.svc.cluster.local:4318/v1/traces
+```
+
+The scheme rule is the same guard's: `https://`, or plaintext `http://` to loopback only. A cloud-metadata address is refused whatever is listed. See busbar's [configuration reference](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#advanced).
+
 Multiple named `module: otlp` exports can send traces to independent collectors. The host owns
 one shared trace producer; each export instance has its own endpoint and delivery state.
 
