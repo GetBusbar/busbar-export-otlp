@@ -137,19 +137,20 @@ pub(crate) fn secret_parts(url: &str) -> Vec<String> {
     unused_authorization.zeroize();
     let mut parts = Zeroizing::new(vec![url.to_string(), mask_url(url), clean]);
     if let Ok(u) = parsed_url(url) {
+        // Grown only through the SDK's one wiping growth path (LINT-RULES LR-117).
         if !matches!(u.path(), "" | "/" | OTLP_TRACES_PATH) {
-            parts.push(u.path().to_string());
+            busbar_contract::secure::push(&mut parts, u.path().to_string());
         }
         if let Some(q) = u.query().filter(|q| !q.is_empty()) {
-            parts.push(q.to_string());
+            busbar_contract::secure::push(&mut parts, q.to_string());
         }
         if let Some(fragment) = u.fragment().filter(|fragment| !fragment.is_empty()) {
-            parts.push(fragment.to_string());
+            busbar_contract::secure::push(&mut parts, fragment.to_string());
         }
         if let Some(p) = u.password() {
-            parts.push(p.to_string());
+            busbar_contract::secure::push(&mut parts, p.to_string());
         }
-        parts.push(u.username().to_string());
+        busbar_contract::secure::push(&mut parts, u.username().to_string());
     }
     let mut parts = Zeroizing::new(sdk_url::and_decoded(std::mem::take(&mut *parts)));
     parts.retain(|p| !p.is_empty());
