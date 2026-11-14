@@ -72,6 +72,7 @@ pub(crate) mod config;
 pub(crate) mod door;
 mod owners;
 pub(crate) mod proto;
+mod record;
 
 use busbar_contract::abi::sdk::mask::mask_url;
 use busbar_contract::abi::sdk::url::{self as sdk_url, cut_userinfo, Userinfo};
