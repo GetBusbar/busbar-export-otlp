@@ -37,7 +37,7 @@ fn export_request<'a>(records: impl IntoIterator<Item = &'a serde_json::Value>) 
 
 /// Whether the sink takes `record` as a span (it has a usable span identity).
 fn is_span(record: &serde_json::Value) -> bool {
-    proto::span(record).is_some()
+    export_request([record]).is_some()
 }
 
 #[test]
