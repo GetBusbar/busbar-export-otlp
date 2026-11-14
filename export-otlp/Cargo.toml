@@ -22,7 +22,7 @@ crate-type = ["rlib"]
 busbar-contract = { workspace = true }
 # The settings shape (`deny_unknown_fields`, so the operator's typo is the same refusal it was).
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true }
 # The operator's endpoint: its userinfo moves into an `Authorization: Basic` header and out of the
 # URL, and is masked in every line this sink writes.
 url = { workspace = true }
@@ -31,8 +31,6 @@ zeroize = { workspace = true }
 # messages this sink sends). The userinfo's percent-decoding and Basic base64 are the SDK's
 # (`busbar_contract::abi::sdk::url`).
 prost = { workspace = true, features = ["derive"] }
-# The line splitter of a `traces` batch (the fleet's byte search; serde_json already links it).
-memchr = { workspace = true }
 # The sink's own operator lines (enabled, disabled, a dropped export): the door's call capture
 # carries them, linked or dropped in, to the instance's own log (THE DESIGN §11.2 Plugin logging).
 tracing = { workspace = true }

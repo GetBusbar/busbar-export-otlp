@@ -20,6 +20,7 @@
 //!
 //! `deliver` and `check` refuse with [`NO_INSTANCE`] when no instance is open.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Poll;
 
@@ -43,7 +44,7 @@ use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
 
 use crate::{
     carries_userinfo, log_target, proto, request_target, scrub, secret_parts, split_credentials,
-    OtlpSettings, ALIAS, CONTENT_TYPE, EXPORT_TIMEOUT_MS, NAME,
+    OtlpSettings, ALIAS, EXPORT_TIMEOUT_MS, NAME,
 };
 
 /// The settings path the need's target is read from.
@@ -120,9 +121,9 @@ const PARTIAL_WARNING: &str = "BUSBAR-7145";
 /// The most of a collector's reply body this sink buffers: the `partial_success` it reads is small.
 const REPLY_LIMIT: usize = 64 * 1024;
 
-const METHOD: &[u8] = b"POST";
-const CONTENT_TYPE_FIELD: &[u8] = b"content-type";
-const AUTHORIZATION_FIELD: &[u8] = b"authorization";
+pub(crate) const METHOD: &[u8] = b"POST";
+pub(crate) const CONTENT_TYPE_FIELD: &[u8] = b"content-type";
+pub(crate) const AUTHORIZATION_FIELD: &[u8] = b"authorization";
 
 /// The request target and credential of an endpoint's exports.
 #[derive(Clone, PartialEq, Eq)]
@@ -155,6 +156,8 @@ pub struct Endpoint {
     /// The parts of the settings' URL cut from the host's text before it is logged
     /// ([`secret_parts`]).
     pub secrets: Vec<String>,
+    /// The request every export starts from, and the name of the sealed `Authorization` field.
+    template: crate::cold::Template,
 }
 
 impl Drop for Endpoint {
@@ -188,7 +191,7 @@ impl Endpoint {
         let shown = log_target(&settings.url);
 
         if let Some(value) = &authorization {
-            secrets.extend(value.strip_prefix("Basic ").map(str::to_owned));
+            secrets.extend(crate::cold::basic_token(value));
             secrets.push(value.clone());
         } else if carries_userinfo(&settings.url) {
             tracing::warn!(
@@ -211,14 +214,17 @@ impl Endpoint {
                 })
                 .require_secure_if(secure)
         });
+        let path = request_target(&clean);
+        let template = crate::cold::template(&path, authorization.is_some());
         Self {
             shown,
             target: Target {
-                path: request_target(&clean),
+                path,
                 authorization,
             },
             collector: clean,
             secrets,
+            template,
         }
     }
 
@@ -227,23 +233,16 @@ impl Endpoint {
     /// the order it has always had on the wire.
     #[must_use]
     pub fn parts(&self, body: Vec<u8>) -> (Request, Vec<SealedField>) {
-        let request = Request {
-            method: METHOD.to_vec(),
-            target: self.target.path.as_bytes().to_vec(),
-            fields: vec![(
-                CONTENT_TYPE_FIELD.to_vec(),
-                CONTENT_TYPE.as_bytes().to_vec(),
-            )],
-            body,
-            timeout_ms: EXPORT_TIMEOUT_MS,
-        };
+        let Template {
+            mut request,
+            authorization_name,
+        } = self.template.clone();
+        request.body = body;
         let at = request.fields.len();
-        let sealed = self
-            .target
-            .authorization
-            .iter()
-            .map(|c| (at, AUTHORIZATION_FIELD.to_vec(), c.field()))
-            .collect();
+        let sealed = match &self.target.authorization {
+            Some(credential) => vec![(at, authorization_name, credential.field())],
+            None => Vec::new(),
+        };
         (request, sealed)
     }
 
@@ -304,10 +303,7 @@ impl Otlp {
     /// answer is logged at warn as a dropped export; a stale 2xx still reports any collector
     /// rejection, warning or unreadable reply for the old endpoint.
     fn settle(&self, run: &Arc<Run>, result: &Result<ExchangeResponse, ConnFailure>) {
-        let stale = !Arc::ptr_eq(
-            run,
-            &self.run.read().unwrap_or_else(PoisonError::into_inner),
-        );
+        let stale = !Arc::ptr_eq(run, &self.run());
         run.settle(stale, result);
     }
 }
@@ -386,7 +382,9 @@ impl Run {
                     }
                 };
                 if let Some((rejected_spans, message)) = partial {
-                    let message = capped(&scrub(&message, secrets));
+                    let message = String::from_utf8_lossy(&message);
+                    let message = scrub(&message, secrets);
+                    let message = capped(&message);
                     if rejected_spans < 0 {
                         tracing::warn!(
                             diag = %PARTIAL_WARNING,
@@ -436,7 +434,7 @@ fn parsed(settings: &[u8]) -> Result<OtlpSettings, Refusal> {
     );
     crate::seams::watch_settings_value(&value);
     let settings: OtlpSettings = serde::Deserialize::deserialize(&*value)
-        .map_err(|e: serde_json::Error| Refusal::failed(format!("settings: {e}")))?;
+        .map_err(|e: serde_json::Error| crate::cold::settings_refusal(&e))?;
     if let Some(refusal) = crate::ambiguous_url(&settings.url) {
         return Err(Refusal::failed(refusal));
     }
@@ -467,26 +465,35 @@ impl Life for Otlp {
 /// The OTLP request a JSON-lines batch makes, each line that is no span skipped (one warn line per
 /// kind of skip and batch, `records` the lines it skipped, so a bad batch cannot flood the log): the
 /// one pipeline from a `traces` batch to its request, the door's delivery and the conformance
-/// driver both. Each line is read in one pass into a borrowed view of its span and the request is
-/// written straight from the views (`crate::record`), byte for byte the request `proto::span` and
-/// `proto::encode` make of the same lines.
+/// driver both (a record encodes through [`proto::Batch`]).
 pub fn batch_body(batch: &[u8]) -> Option<Vec<u8>> {
-    let read = crate::record::Batch::read(batch);
-    if read.not_json > 0 {
+    let mut request = proto::Batch::default();
+    let (mut not_json, mut no_identity) = (0usize, 0usize);
+    for line in batch
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+    {
+        match request.push_line(line) {
+            proto::Line::Span => {}
+            proto::Line::NotJson => not_json += 1,
+            proto::Line::NoIdentity => no_identity += 1,
+        }
+    }
+    if not_json > 0 {
         tracing::warn!(
             diag = %SKIPPED_RECORD,
-            records = read.not_json,
+            records = not_json,
             "OTLP span export skipped a line that is not JSON"
         );
     }
-    if read.no_identity > 0 {
+    if no_identity > 0 {
         tracing::warn!(
             diag = %SKIPPED_RECORD,
-            records = read.no_identity,
+            records = no_identity,
             "OTLP span export skipped a record with no span identity"
         );
     }
-    read.encode()
+    request.finish()
 }
 
 /// `deliver`: the batch as one OTLP request, exchanged over the need. A call on no ticket is REFUSED
@@ -568,11 +575,8 @@ impl SafeSlot for Deliver {
 const MESSAGE_CAP: usize = 256;
 
 /// `text` cut to [`MESSAGE_CAP`] characters, then `…`.
-fn capped(text: &str) -> String {
-    match text.char_indices().nth(MESSAGE_CAP) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_string(),
-    }
+fn capped(text: &str) -> Cow<'_, str> {
+    crate::cold::capped(text, MESSAGE_CAP)
 }
 
 /// A reply whose body passed [`REPLY_LIMIT`] fails the exchange ([`REPLY_OVER_BOUND`]) after its
@@ -618,8 +622,7 @@ fn dropped(shown: &str, secrets: &[String], error: &ConnFailure) {
 }
 
 fn failure_text(error: &ConnFailure, secrets: &[String]) -> String {
-    let raw = zeroize::Zeroizing::new(error.to_string());
-    scrub(&raw, secrets)
+    crate::cold::failure_text(error, secrets)
 }
 
 /// `check`: an opened sink has no additional configuration limits. The host's trace producer

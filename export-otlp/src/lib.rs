@@ -74,7 +74,7 @@ mod seams {
     /// Nothing watches `bytes`.
     pub(crate) fn watch(_: &'static str, _: &[u8]) {}
     /// Nothing watches the parsed settings.
-    pub(crate) fn watch_settings_value(_: &serde_json::Value) {}
+    pub(crate) fn watch_settings_value<T>(_: &T) {}
 }
 
 /// The parsed serialization is an owned allocation, separately from the settings text.
@@ -85,6 +85,23 @@ fn parsed_url(text: &str) -> Result<owners::ParsedUrl, url::ParseError> {
 }
 
 pub(crate) mod config;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+pub(crate) mod doc;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -120,6 +137,7 @@ pub(crate) mod door;
 )]
 mod owners;
 // busbar:request-path
+mod cold;
 #[cfg_attr(
     not(test),
     deny(
@@ -136,7 +154,6 @@ mod owners;
     )
 )]
 pub(crate) mod proto;
-mod record;
 
 use busbar_contract::abi::sdk::mask::mask_url;
 use busbar_contract::abi::sdk::url::{self as sdk_url, cut_userinfo, Userinfo};
