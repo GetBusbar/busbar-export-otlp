@@ -494,7 +494,8 @@ pub fn batch_body(batch: &[u8]) -> Option<Vec<u8>> {
     proto::encode(spans)
 }
 
-/// `deliver`: the batch as one OTLP request, exchanged over the need.
+/// `deliver`: the batch as one OTLP request, exchanged over the need. A call on no ticket is REFUSED
+/// with the `NoTicket` text: its batch was never attempted.
 pub struct Deliver;
 
 impl SafeSlot for Deliver {
@@ -507,6 +508,12 @@ impl SafeSlot for Deliver {
         input: Lent<'_, DeliverIn>,
         mut out: Out<'_, OutHead>,
     ) -> Outcome {
+        // Every delivery exports through the connector, and a ticketless call cannot pend, so the
+        // batch could never be sent. REFUSED (deterministic, not retried) hands the drop to the
+        // host's audited shed path; answering READY would claim delivery of a dropped batch.
+        if instance.ticket().is_none() {
+            return out.fail(Refusal::refused(ConnFailure::NoTicket.to_string()));
+        }
         let Some(held) = instance.get() else {
             return out.fail(Refusal::refused(NO_INSTANCE));
         };
