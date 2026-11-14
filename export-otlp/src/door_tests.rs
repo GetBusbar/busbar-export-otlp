@@ -135,7 +135,7 @@ fn a_stale_reply_settles_nothing_but_reports_the_old_endpoints_collector() {
     let rejected = ExportTraceServiceResponse {
         partial_success: Some(ExportTracePartialSuccess {
             rejected_spans: 3,
-            error_message: "too old".into(),
+            error_message: "too old".to_owned(),
         }),
     }
     .encode_to_vec();

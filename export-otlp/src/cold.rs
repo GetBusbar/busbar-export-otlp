@@ -75,6 +75,6 @@ pub(crate) fn capped(text: &str, limit: usize) -> Cow<'_, str> {
 #[cold]
 #[inline(never)]
 pub(crate) fn failure_text(error: &ConnFailure, secrets: &[String]) -> String {
-    let raw = zeroize::Zeroizing::new(error.to_string());
+    let raw = busbar_contract::secure::SecureString::from_args(format_args!("{error}"));
     scrub(&raw, secrets)
 }
