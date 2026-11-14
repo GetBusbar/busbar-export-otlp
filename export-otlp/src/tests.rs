@@ -1165,3 +1165,33 @@ fn a_userinfo_beside_no_host_or_under_file_is_cut_as_unparsed() {
 #[cfg(test)]
 #[path = "loader_ownership_tests.rs"]
 mod loader_ownership_tests;
+
+/// A ticketless `deliver` cannot pend, so it can never reach the collector: it answers REFUSED with
+/// the SDK's `NoTicket` text, so the host drops the batch audibly, rather than READY (delivered)
+/// over a batch that was silently dropped.
+#[test]
+fn a_ticketless_delivery_is_refused_not_dropped_as_delivered() {
+    use crate::abi_tests_support::{connector, host, OtlpDoor};
+    use busbar_contract::abi::host::service::ServiceOut;
+    use busbar_contract::abi::mechanism::call::{Outcome, RawOutcome};
+    use busbar_contract::abi::mechanism::ticket::HostCtx;
+    use busbar_contract::abi::sdk::conn::ConnFailure;
+    #[allow(unsafe_code)]
+    extern "C" fn establish(
+        _: HostCtx,
+        _: *const std::ffi::c_void,
+        out: *mut ServiceOut,
+    ) -> RawOutcome {
+        // SAFETY: the SDK lends this exclusively writable host service answer.
+        let out = unsafe { &mut *out };
+        out.outcome = RawOutcome::of(Outcome::Ready);
+        out.outcome
+    }
+    let span = br#"{"trace_id":"0000000000000001","span_id":"0000000000000002","name":"n","start":1,"duration_us":1}"#;
+    let conns = connector(establish);
+    let host = host(&conns);
+    let instance = OtlpDoor::open(br#"{"url":"https://a.example/v1/traces"}"#, Some(&host));
+    let answer = instance.deliver_ticketless(span, 0);
+    assert_eq!(answer.outcome, Outcome::Refused);
+    assert_eq!(answer.error, Some(ConnFailure::NoTicket.to_string()));
+}
