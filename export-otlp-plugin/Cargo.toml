@@ -58,3 +58,5 @@ busbar-contract = { workspace = true, features = ["test-seal"] }
 cdylib = ["BUSBAR_TEST_EXPORT_OTLP_CDYLIB", "BUSBAR_TEST_OTLP_CDYLIB"]
 manifest = ["BUSBAR_TEST_EXPORT_OTLP_MANIFEST"]
 declares = ["BUSBAR_TEST_EXPORT_OTLP_DECLARES"]
+[lints]
+workspace = true
