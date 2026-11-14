@@ -20,7 +20,6 @@
 //!
 //! `deliver` and `check` refuse with [`NO_INSTANCE`] when no instance is open.
 
-use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Poll;
 
@@ -156,17 +155,6 @@ pub struct Endpoint {
     /// The parts of the settings' URL cut from the host's text before it is logged
     /// ([`secret_parts`]).
     pub secrets: Vec<String>,
-    /// The request every export starts from, and the name of the sealed `Authorization` field.
-    template: Template,
-}
-
-/// The request an endpoint's exports share, built once when the endpoint is: the plain fields of
-/// every request, and the name its sealed `Authorization` field carries (empty when the settings
-/// carry no credential).
-#[derive(Clone, PartialEq, Eq)]
-struct Template {
-    request: Request,
-    authorization_name: Vec<u8>,
 }
 
 impl Drop for Endpoint {
@@ -200,10 +188,6 @@ impl Endpoint {
         let shown = log_target(&settings.url);
 
         if let Some(value) = &authorization {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "config: the endpoint's secret parts are owned once, at open or refresh"
-            )]
             secrets.extend(value.strip_prefix("Basic ").map(str::to_owned));
             secrets.push(value.clone());
         } else if carries_userinfo(&settings.url) {
@@ -227,37 +211,14 @@ impl Endpoint {
                 })
                 .require_secure_if(secure)
         });
-        let path = request_target(&clean);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: the request frame is built once per endpoint, at open or refresh; the SDK's Request owns its bytes"
-        )]
-        let template = Template {
-            request: Request {
-                method: METHOD.to_vec(),
-                target: path.as_bytes().to_vec(),
-                fields: vec![(
-                    CONTENT_TYPE_FIELD.to_vec(),
-                    CONTENT_TYPE.as_bytes().to_vec(),
-                )],
-                body: Vec::new(),
-                timeout_ms: EXPORT_TIMEOUT_MS,
-            },
-            authorization_name: if authorization.is_some() {
-                AUTHORIZATION_FIELD.to_vec()
-            } else {
-                Vec::new()
-            },
-        };
         Self {
             shown,
             target: Target {
-                path,
+                path: request_target(&clean),
                 authorization,
             },
             collector: clean,
             secrets,
-            template,
         }
     }
 
@@ -266,16 +227,23 @@ impl Endpoint {
     /// the order it has always had on the wire.
     #[must_use]
     pub fn parts(&self, body: Vec<u8>) -> (Request, Vec<SealedField>) {
-        let Template {
-            mut request,
-            authorization_name,
-        } = self.template.clone();
-        request.body = body;
-        let at = request.fields.len();
-        let sealed = match &self.target.authorization {
-            Some(credential) => vec![(at, authorization_name, credential.field())],
-            None => Vec::new(),
+        let request = Request {
+            method: METHOD.to_vec(),
+            target: self.target.path.as_bytes().to_vec(),
+            fields: vec![(
+                CONTENT_TYPE_FIELD.to_vec(),
+                CONTENT_TYPE.as_bytes().to_vec(),
+            )],
+            body,
+            timeout_ms: EXPORT_TIMEOUT_MS,
         };
+        let at = request.fields.len();
+        let sealed = self
+            .target
+            .authorization
+            .iter()
+            .map(|c| (at, AUTHORIZATION_FIELD.to_vec(), c.field()))
+            .collect();
         (request, sealed)
     }
 
@@ -336,7 +304,10 @@ impl Otlp {
     /// answer is logged at warn as a dropped export; a stale 2xx still reports any collector
     /// rejection, warning or unreadable reply for the old endpoint.
     fn settle(&self, run: &Arc<Run>, result: &Result<ExchangeResponse, ConnFailure>) {
-        let stale = !Arc::ptr_eq(run, &self.run());
+        let stale = !Arc::ptr_eq(
+            run,
+            &self.run.read().unwrap_or_else(PoisonError::into_inner),
+        );
         run.settle(stale, result);
     }
 }
@@ -415,9 +386,7 @@ impl Run {
                     }
                 };
                 if let Some((rejected_spans, message)) = partial {
-                    let message = String::from_utf8_lossy(&message);
-                    let message = scrub(&message, secrets);
-                    let message = capped(&message);
+                    let message = capped(&scrub(&message, secrets));
                     if rejected_spans < 0 {
                         tracing::warn!(
                             diag = %PARTIAL_WARNING,
@@ -466,10 +435,6 @@ fn parsed(settings: &[u8]) -> Result<OtlpSettings, Refusal> {
         busbar_contract::abi::sdk::life::settings_value(settings)?,
     );
     crate::seams::watch_settings_value(&value);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal owns its text, rendered once on the refusal path"
-    )]
     let settings: OtlpSettings = serde::Deserialize::deserialize(&*value)
         .map_err(|e: serde_json::Error| Refusal::failed(format!("settings: {e}")))?;
     if let Some(refusal) = crate::ambiguous_url(&settings.url) {
@@ -502,35 +467,26 @@ impl Life for Otlp {
 /// The OTLP request a JSON-lines batch makes, each line that is no span skipped (one warn line per
 /// kind of skip and batch, `records` the lines it skipped, so a bad batch cannot flood the log): the
 /// one pipeline from a `traces` batch to its request, the door's delivery and the conformance
-/// driver both (a record encodes through [`proto::Batch`]).
+/// driver both. Each line is read in one pass into a borrowed view of its span and the request is
+/// written straight from the views (`crate::record`), byte for byte the request `proto::span` and
+/// `proto::encode` make of the same lines.
 pub fn batch_body(batch: &[u8]) -> Option<Vec<u8>> {
-    let mut request = proto::Batch::default();
-    let (mut not_json, mut no_identity) = (0usize, 0usize);
-    for line in batch
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-    {
-        match request.push_line(line) {
-            proto::Line::Span => {}
-            proto::Line::NotJson => not_json += 1,
-            proto::Line::NoIdentity => no_identity += 1,
-        }
-    }
-    if not_json > 0 {
+    let read = crate::record::Batch::read(batch);
+    if read.not_json > 0 {
         tracing::warn!(
             diag = %SKIPPED_RECORD,
-            records = not_json,
+            records = read.not_json,
             "OTLP span export skipped a line that is not JSON"
         );
     }
-    if no_identity > 0 {
+    if read.no_identity > 0 {
         tracing::warn!(
             diag = %SKIPPED_RECORD,
-            records = no_identity,
+            records = read.no_identity,
             "OTLP span export skipped a record with no span identity"
         );
     }
-    request.finish()
+    read.encode()
 }
 
 /// `deliver`: the batch as one OTLP request, exchanged over the need. A call on no ticket is REFUSED
@@ -612,16 +568,11 @@ impl SafeSlot for Deliver {
 const MESSAGE_CAP: usize = 256;
 
 /// `text` cut to [`MESSAGE_CAP`] characters, then `…`.
-fn capped(text: &str) -> Cow<'_, str> {
-    let Some((end, _)) = text.char_indices().nth(MESSAGE_CAP) else {
-        return Cow::Borrowed(text);
-    };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a collector's over-long rejection message is cut once, on the warn path"
-    )]
-    let cut = format!("{}…", &text[..end]);
-    Cow::Owned(cut)
+fn capped(text: &str) -> String {
+    match text.char_indices().nth(MESSAGE_CAP) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 /// A reply whose body passed [`REPLY_LIMIT`] fails the exchange ([`REPLY_OVER_BOUND`]) after its
@@ -667,10 +618,6 @@ fn dropped(shown: &str, secrets: &[String], error: &ConnFailure) {
 }
 
 fn failure_text(error: &ConnFailure, secrets: &[String]) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the host's failure text is rendered once, on the drop path, and wiped"
-    )]
     let raw = zeroize::Zeroizing::new(error.to_string());
     scrub(&raw, secrets)
 }
