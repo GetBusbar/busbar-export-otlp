@@ -9,15 +9,22 @@
 //! (`busbar`), one `Span` per record in batch order, from the record's projected fields.
 //! When a record carries a `span` object, `full_span` maps its nanosecond timestamps,
 //! events, status and typed attributes instead of the projected-field path.
+//!
+//! These messages are the `Value` path: the delivery path reads each line in one pass and writes
+//! the same bytes without them (`crate::record`), and takes this path only for a line it does not
+//! take apart itself (an array or object attribute value, or serde_json's private raw-value token).
+//! The suite encodes through this path as the reference the single pass must match byte for byte.
 
 use busbar_contract::abi::export::ExportField;
 use prost::Message as _;
 use serde_json::Value;
 
-/// The OTLP resource's `service.name`, and the instrumentation scope's name.
+/// The OTLP resource's `service.name`, and the instrumentation scope's name (the suite's
+/// reference encoder; the delivery path writes them as constant bytes, `crate::record`).
+#[cfg(test)]
 const SERVICE: &str = "busbar";
 /// The record fields that become span attributes, in the order they are written.
-const ATTRIBUTES: [&str; 6] = [
+pub(crate) const ATTRIBUTES: [&str; 6] = [
     ExportField::Pool.as_token(),
     ExportField::Ingress.as_token(),
     ExportField::Op.as_token(),
@@ -27,15 +34,15 @@ const ATTRIBUTES: [&str; 6] = [
 ];
 
 /// OpenTelemetry semantic conventions: the resource's service identity attribute.
+#[cfg(test)]
 const SERVICE_NAME_ATTRIBUTE: &str = "service.name";
 /// SI conversion from the host's projected epoch microseconds to OTLP nanoseconds.
-const NANOS_PER_MICROSECOND: u64 = 1_000;
+pub(crate) const NANOS_PER_MICROSECOND: u64 = 1_000;
 /// OTLP trace/v1 TraceId width. The host's u64 identity occupies its trailing bytes.
 const TRACE_ID_BYTES: usize = 16;
 /// Host span identities are u64 values written as fixed-width hexadecimal text.
 const RECORD_ID_BYTES: usize = std::mem::size_of::<u64>();
 const RECORD_ID_HEX_DIGITS: usize = RECORD_ID_BYTES * 2;
-const HEX_RADIX: u32 = 16;
 /// OTLP trace/v1 reserves an all-zero trace or span identity as invalid.
 const INVALID_RECORD_ID: u64 = 0;
 
@@ -43,25 +50,26 @@ const INVALID_RECORD_ID: u64 = 0;
 /// SpanRecord::finish, key_values and Producer::on_event, and the host's non-finite double marker
 /// (an exact one-member object). Projected fields use
 /// ExportField::as_token instead of duplicating the contract's vocabulary.
-mod span_record {
-    pub(super) const KEY: &str = "key";
-    pub(super) const VALUE: &str = "value";
-    pub(super) const ATTRIBUTES: &str = "attributes";
-    pub(super) const EVENTS: &str = "events";
-    pub(super) const TIME_NS: &str = "time_ns";
-    pub(super) const CODE: &str = "code";
-    pub(super) const STATUS: &str = "status";
-    pub(super) const MESSAGE: &str = "message";
-    pub(super) const ERROR: &str = "error";
-    pub(super) const START_NS: &str = "start_ns";
-    pub(super) const END_NS: &str = "end_ns";
-    pub(super) const NON_FINITE_F64: &str = "$busbar_f64";
+pub(crate) mod span_record {
+    pub(crate) const KEY: &str = "key";
+    pub(crate) const VALUE: &str = "value";
+    pub(crate) const ATTRIBUTES: &str = "attributes";
+    pub(crate) const EVENTS: &str = "events";
+    pub(crate) const TIME_NS: &str = "time_ns";
+    pub(crate) const CODE: &str = "code";
+    pub(crate) const STATUS: &str = "status";
+    pub(crate) const MESSAGE: &str = "message";
+    pub(crate) const ERROR: &str = "error";
+    pub(crate) const START_NS: &str = "start_ns";
+    pub(crate) const END_NS: &str = "end_ns";
+    pub(crate) const NON_FINITE_F64: &str = "$busbar_f64";
 }
 
 /// `SPAN_KIND_INTERNAL`.
 const SPAN_KIND_INTERNAL: i32 = 1;
 
 /// `ExportTraceServiceRequest` (collector/trace/v1).
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 struct ExportTraceServiceRequest {
     #[prost(message, repeated, tag = "1")]
@@ -69,6 +77,7 @@ struct ExportTraceServiceRequest {
 }
 
 /// `ResourceSpans` (trace/v1).
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 struct ResourceSpans {
     #[prost(message, optional, tag = "1")]
@@ -78,6 +87,7 @@ struct ResourceSpans {
 }
 
 /// `Resource` (resource/v1).
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 struct Resource {
     #[prost(message, repeated, tag = "1")]
@@ -85,6 +95,7 @@ struct Resource {
 }
 
 /// `ScopeSpans` (trace/v1).
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 struct ScopeSpans {
     #[prost(message, optional, tag = "1")]
@@ -94,6 +105,7 @@ struct ScopeSpans {
 }
 
 /// `InstrumentationScope` (common/v1).
+#[cfg(test)]
 #[derive(Clone, PartialEq, prost::Message)]
 struct InstrumentationScope {
     #[prost(string, tag = "1")]
@@ -187,7 +199,7 @@ const STATUS_CODE_ERROR: i32 = 2;
 
 /// The reserved member of a `traces` line carrying the full span record (the host hands it to a
 /// sink that takes span records).
-const SPAN_MEMBER: &str = "span";
+pub(crate) const SPAN_MEMBER: &str = "span";
 
 /// `ArrayValue` (common/v1).
 #[derive(Clone, PartialEq, prost::Message)]
@@ -230,6 +242,7 @@ enum AnyValueKind {
 }
 
 /// A `KeyValue { key, value: AnyValue { string_value } }`.
+#[cfg(test)]
 fn key_value(key: &str, value: &str) -> KeyValue {
     key_value_of(key, AnyValueKind::Text(value.to_string()))
 }
@@ -401,7 +414,8 @@ fn full_span(full: &Value) -> Option<Span> {
 }
 
 /// The encoded `ExportTraceServiceRequest` carrying `spans` (each built once by [`span`]), in order,
-/// or `None` when there are none.
+/// or `None` when there are none: the suite's reference for `crate::record`'s writer.
+#[cfg(test)]
 pub(crate) fn encode(spans: Vec<Span>) -> Option<Vec<u8>> {
     if spans.is_empty() {
         return None;
@@ -450,12 +464,23 @@ pub(crate) fn span(record: &Value) -> Option<Span> {
 /// A record's trace or span id — 16 hex digits — as its 8 big-endian bytes; `None` when it is not
 /// one, or is zero (the invalid id in OTLP).
 fn id(value: &Value) -> Option<[u8; RECORD_ID_BYTES]> {
-    let text = value.as_str()?;
-    if text.len() != RECORD_ID_HEX_DIGITS || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    id_of(value.as_str()?)
+}
+
+/// [`id`] of a record's string member.
+pub(crate) fn id_of(text: &str) -> Option<[u8; RECORD_ID_BYTES]> {
+    if text.len() != RECORD_ID_HEX_DIGITS {
         return None;
     }
-    let n = u64::from_str_radix(text, HEX_RADIX)
-        .ok()
-        .filter(|n| *n != INVALID_RECORD_ID)?;
-    Some(n.to_be_bytes())
+    // One pass: each byte must be a hex digit (either case), most significant first.
+    let n = text.bytes().try_fold(0u64, |n, b| {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        Some((n << 4) | u64::from(digit))
+    })?;
+    (n != INVALID_RECORD_ID).then(|| n.to_be_bytes())
 }
