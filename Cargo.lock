@@ -325,6 +325,7 @@ dependencies = [
  "busbar-contract",
  "flate2",
  "jsonschema",
+ "memchr",
  "opentelemetry-proto",
  "prost",
  "serde",
