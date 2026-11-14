@@ -978,7 +978,15 @@ fn the_linked_and_the_dropped_in_otlp_sink_are_one_plugin() {
     );
     assert_eq!(
         linked["deliver"],
-        json!(["Ready ", "Ready ", "Ready ", "Ready "])
+        json!([
+            "Ready ",
+            "Ready ",
+            "Ready ",
+            format!(
+                "Refused {}",
+                busbar_contract::abi::sdk::conn::ConnFailure::NoTicket
+            ),
+        ])
     );
     assert_eq!(linked["refresh"], "Ready ");
     assert_eq!(linked["moved"], "Ready ");
@@ -1071,8 +1079,8 @@ fn the_linked_and_the_dropped_in_otlp_sink_are_one_plugin() {
     assert_eq!(count("; disabling OTLP trace export"), 2, "{all}");
     assert_eq!(
         count("OTLP span export failed"),
-        1,
-        "the ticketless delivery: {all}"
+        0,
+        "the ticketless delivery is refused, not dropped: {all}"
     );
     assert!(
         lines
