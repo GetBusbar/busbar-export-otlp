@@ -130,6 +130,26 @@ impl<'a> OtlpDoor<'a> {
         }
         .outcome()
     }
+    /// `deliver` with no ticket (`Ticket::NONE`): the call may not pend.
+    pub fn deliver_ticketless(&self, batch: &[u8], flags: u32) -> Answer {
+        let mut input: DeliverIn = blank_in();
+        input.head.op = export::slot::DELIVER;
+        input.head.size = size_of::<DeliverIn>() as u32;
+        input.head.flags = flags;
+        input.head.ticket = Ticket::NONE;
+        input.batch = blob(batch, BLOB_JSONL);
+        let mut out = head();
+        // SAFETY: this instance and its typed batch/output loans remain live for the crossing.
+        let outcome = unsafe {
+            ops().deliver.expect("deliver")(
+                self.instance,
+                (&input as *const DeliverIn).cast(),
+                (&mut out as *mut OutHead).cast(),
+            )
+        }
+        .outcome();
+        answer(outcome, out)
+    }
     pub fn refresh(&self, settings: &[u8]) -> Answer {
         let mut input: RefreshIn = blank_in();
         input.head.op = slot::REFRESH;

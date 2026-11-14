@@ -304,7 +304,10 @@ impl Otlp {
     /// answer is logged at warn as a dropped export; a stale 2xx still reports any collector
     /// rejection, warning or unreadable reply for the old endpoint.
     fn settle(&self, run: &Arc<Run>, result: &Result<ExchangeResponse, ConnFailure>) {
-        let stale = !Arc::ptr_eq(run, &self.run());
+        let stale = !Arc::ptr_eq(
+            run,
+            &self.run.read().unwrap_or_else(PoisonError::into_inner),
+        );
         run.settle(stale, result);
     }
 }
@@ -461,40 +464,30 @@ impl Life for Otlp {
 /// The OTLP request a JSON-lines batch makes, each line that is no span skipped (one warn line per
 /// kind of skip and batch, `records` the lines it skipped, so a bad batch cannot flood the log): the
 /// one pipeline from a `traces` batch to its request, the door's delivery and the conformance
-/// driver both (a record encodes through [`proto::span`] and [`proto::encode`]).
+/// driver both. Each line is read in one pass into a borrowed view of its span and the request is
+/// written straight from the views (`crate::record`), byte for byte the request `proto::span` and
+/// `proto::encode` make of the same lines.
 pub fn batch_body(batch: &[u8]) -> Option<Vec<u8>> {
-    let mut spans = Vec::new();
-    let (mut not_json, mut no_identity) = (0usize, 0usize);
-    for line in batch
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-    {
-        match serde_json::from_slice::<serde_json::Value>(line) {
-            Ok(record) => match proto::span(&record) {
-                Some(span) => spans.push(span),
-                None => no_identity += 1,
-            },
-            Err(_) => not_json += 1,
-        }
-    }
-    if not_json > 0 {
+    let read = crate::record::Batch::read(batch);
+    if read.not_json > 0 {
         tracing::warn!(
             diag = %SKIPPED_RECORD,
-            records = not_json,
+            records = read.not_json,
             "OTLP span export skipped a line that is not JSON"
         );
     }
-    if no_identity > 0 {
+    if read.no_identity > 0 {
         tracing::warn!(
             diag = %SKIPPED_RECORD,
-            records = no_identity,
+            records = read.no_identity,
             "OTLP span export skipped a record with no span identity"
         );
     }
-    proto::encode(spans)
+    read.encode()
 }
 
-/// `deliver`: the batch as one OTLP request, exchanged over the need.
+/// `deliver`: the batch as one OTLP request, exchanged over the need. A call on no ticket is REFUSED
+/// with the `NoTicket` text: its batch was never attempted.
 pub struct Deliver;
 
 impl SafeSlot for Deliver {
@@ -507,6 +500,12 @@ impl SafeSlot for Deliver {
         input: Lent<'_, DeliverIn>,
         mut out: Out<'_, OutHead>,
     ) -> Outcome {
+        // Every delivery exports through the connector, and a ticketless call cannot pend, so the
+        // batch could never be sent. REFUSED (deterministic, not retried) hands the drop to the
+        // host's audited shed path; answering READY would claim delivery of a dropped batch.
+        if instance.ticket().is_none() {
+            return out.fail(Refusal::refused(ConnFailure::NoTicket.to_string()));
+        }
         let Some(held) = instance.get() else {
             return out.fail(Refusal::refused(NO_INSTANCE));
         };
