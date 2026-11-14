@@ -7,8 +7,9 @@
 //! `busbar_contract::abi::sdk::life::settings_value` (empty settings are `{}`, so they are refused
 //! for the missing `url`, not as JSON that ended early).
 
+use busbar_contract::secure::SecureString;
 use serde::Deserialize;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// `settings:` of an `export.<name>.module: otlp` instance. Its `Debug` names the url as every line
 /// the sink writes names it: userinfo, a non-OTLP path and the query masked. It is not `Serialize`:
@@ -25,17 +26,18 @@ pub struct OtlpSettings {
 #[serde(rename = "OtlpSettings", deny_unknown_fields)]
 struct ParsedSettings {
     #[serde(deserialize_with = "wiped_url")]
-    url: Zeroizing<String>,
+    url: SecureString,
 }
 
-fn wiped_url<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
-    url_string(d).map(Zeroizing::new)
+fn wiped_url<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SecureString, D::Error> {
+    url_string(d).map(SecureString::from)
 }
 
 impl From<ParsedSettings> for OtlpSettings {
-    fn from(mut parsed: ParsedSettings) -> Self {
+    fn from(parsed: ParsedSettings) -> Self {
         Self {
-            url: std::mem::take(&mut *parsed.url),
+            // Handed straight to the settings, which wipe it on drop.
+            url: parsed.url.into_string(),
         }
     }
 }
@@ -58,4 +60,10 @@ impl std::fmt::Debug for OtlpSettings {
             .field("url", &crate::log_target(&self.url))
             .finish()
     }
+}
+
+/// Wipe a parsed URL's own serialization as it is dropped: `Url` converts into its `String`
+/// without a copy, and custody wipes it. Off the request path (a parsed url drops once per use).
+pub(crate) fn wipe_url(url: url::Url) {
+    drop(SecureString::from(String::from(url)));
 }

@@ -157,8 +157,9 @@ pub(crate) mod proto;
 
 use busbar_contract::abi::sdk::mask::mask_url;
 use busbar_contract::abi::sdk::url::{self as sdk_url, cut_userinfo, Userinfo};
+use busbar_contract::secure::SecureString;
 pub(crate) use config::OtlpSettings;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// The plugin's canonical name.
 pub const NAME: &str = "busbar-export-otlp";
@@ -216,38 +217,37 @@ pub(crate) fn log_target(url: &str) -> String {
 pub(crate) fn secret_parts(url: &str) -> Vec<String> {
     let (clean, mut unused_authorization) = split_credentials(url);
     unused_authorization.zeroize();
-    let mut parts = Zeroizing::new(vec![url.to_string(), mask_url(url), clean]);
+    // Each part is held in custody (`SecureString`); the list's own block holds only pointers and
+    // lengths, so growing it frees no secret bytes unwiped.
+    let mut parts: Vec<SecureString> = Vec::with_capacity(8);
+    parts.push(SecureString::from(url));
+    parts.push(SecureString::from(mask_url(url)));
+    parts.push(SecureString::from(clean));
     if let Ok(u) = parsed_url(url) {
-        // Grown only through the SDK's one wiping growth path (LINT-RULES LR-117).
         if !matches!(u.path(), "" | "/" | OTLP_TRACES_PATH) {
-            busbar_contract::secure::push(&mut parts, u.path().to_string());
+            parts.push(SecureString::from(u.path()));
         }
         if let Some(q) = u.query().filter(|q| !q.is_empty()) {
-            busbar_contract::secure::push(&mut parts, q.to_string());
+            parts.push(SecureString::from(q));
         }
         if let Some(fragment) = u.fragment().filter(|fragment| !fragment.is_empty()) {
-            busbar_contract::secure::push(&mut parts, fragment.to_string());
+            parts.push(SecureString::from(fragment));
         }
         if let Some(p) = u.password() {
-            busbar_contract::secure::push(&mut parts, p.to_string());
+            parts.push(SecureString::from(p));
         }
-        busbar_contract::secure::push(&mut parts, u.username().to_string());
+        parts.push(SecureString::from(u.username()));
     }
-    let mut parts = Zeroizing::new(sdk_url::and_decoded(std::mem::take(&mut *parts)));
+    let decoded = sdk_url::and_decoded(parts.into_iter().map(SecureString::into_string).collect());
+    let mut parts: Vec<SecureString> = decoded.into_iter().map(SecureString::from).collect();
     parts.retain(|p| !p.is_empty());
     parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    parts.dedup_by(|removed, kept| {
-        if removed == kept {
-            removed.zeroize();
-            true
-        } else {
-            false
-        }
-    });
-    for part in parts.iter() {
+    parts.dedup();
+    for part in &parts {
         seams::watch("redaction part", part.as_bytes());
     }
-    std::mem::take(&mut *parts)
+    // Handed to the run, which wipes its secrets on drop.
+    parts.into_iter().map(SecureString::into_string).collect()
 }
 
 /// `text` (the host's failure words, which may quote the target) with each of `parts`
@@ -278,7 +278,7 @@ fn unparsed_target(url: &str) -> String {
 /// `<scheme>:***` ([`unparsed_target`]): the parser's host of an ambiguous url is the front of the
 /// credential, so no part of the text is echoed. The words are the SDK's (`sdk::url::ambiguous_url`).
 pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
-    let from_path = Zeroizing::new(match parsed_url(url) {
+    let from_path = SecureString::from(match parsed_url(url) {
         Ok(parsed) => parsed[url::Position::BeforePath..].to_string(),
         Err(_) if url.contains('@') => "@".to_string(),
         Err(_) => return None,

@@ -92,9 +92,12 @@ pub const MAX_INFLIGHT: u32 = 64;
 /// The module name an operator writes, as the alias the registry holds beside [`NAME`].
 const REWRITES: &[Rewrite] = &[alias(ALIAS)];
 
+/// The settings schema this plugin's Statement publishes.
+pub(crate) const SETTINGS_SCHEMA: &[u8] = include_bytes!("../settings.schema.json");
+
 /// This plugin's Statement: its name and version, the `traces` stream, the alias and the collector need.
 pub const STATEMENT: Statement = Statement {
-    settings_schema: Blob::json(include_bytes!("../settings.schema.json")),
+    settings_schema: Blob::json(SETTINGS_SCHEMA),
     extensions: EXTENSIONS,
     kind_tail: (&TAIL as *const Tail).cast::<KindTailHead>(),
     needs: NEEDS.as_ptr(),
