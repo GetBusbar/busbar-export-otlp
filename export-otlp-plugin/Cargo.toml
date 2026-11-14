@@ -8,9 +8,6 @@ rust-version.workspace = true
 description = "First-party signed kind:export plugin cdylib: the OTLP trace export sink (`module: otlp`), packaged as a droppable busbar plugin. Drop the signed tarball into `plugins/` and name it from an `export.<name>.module: otlp` block."
 license.workspace = true
 
-[lints]
-workspace = true
-
 [lib]
 # cdylib: the DROPPED-IN door, exporting `busbar_plugin_door` (a signed tarball in `plugins/`).
 # rlib: REQUIRED for `cargo test` to emit the cdylib artifact the conformance test loads (a
