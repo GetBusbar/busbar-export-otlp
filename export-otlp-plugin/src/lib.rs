@@ -35,10 +35,6 @@ pub use busbar_export_otlp::{door, ALIAS, DECLARES, MACRO_DOOR, NAME};
         clippy::allow_attributes_without_reason
     )
 )]
-#[expect(
-    unsafe_code,
-    reason = "boot: the macro's #[no_mangle] symbol is the one exemption"
-)]
 mod exported {
     busbar_contract::export_door!(busbar_export_otlp::door);
 }
