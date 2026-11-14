@@ -453,6 +453,9 @@ impl Run {
     }
 }
 
+/// [`ConnFailure::NoTicket`]'s text, the refusal of a call on no ticket (the suite pins it to the SDK's).
+const NO_TICKET: &str = "the call runs on no ticket and cannot pend";
+
 /// The error text of the door's REFUSED answer to `deliver` or `check` on no opened instance, so
 /// the host's line names why instead of a bare outcome.
 pub const NO_INSTANCE: &str = "no opened otlp instance";
@@ -548,7 +551,7 @@ impl SafeSlot for Deliver {
         // batch could never be sent. REFUSED (deterministic, not retried) hands the drop to the
         // host's audited shed path; answering READY would claim delivery of a dropped batch.
         if instance.ticket().is_none() {
-            return out.fail(Refusal::refused(ConnFailure::NoTicket.to_string()));
+            return out.fail(Refusal::refused(NO_TICKET));
         }
         let Some(held) = instance.get() else {
             return out.fail(Refusal::refused(NO_INSTANCE));

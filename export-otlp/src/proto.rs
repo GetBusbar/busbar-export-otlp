@@ -404,13 +404,21 @@ impl Name<'_> {
                 if rest.len() != digits + ORIGINAL_SUFFIX.len() * times {
                     return false;
                 }
-                let hex = key.bytes().zip(rest.chunks_exact(2)).all(|(byte, pair)| {
-                    pair[0] == HEX_DIGITS[usize::from(byte >> 4)]
-                        && pair[1] == HEX_DIGITS[usize::from(byte & 0x0f)]
-                });
-                hex && rest[digits..]
-                    .chunks_exact(ORIGINAL_SUFFIX.len())
-                    .all(|suffix| suffix == ORIGINAL_SUFFIX.as_bytes())
+                for (byte, pair) in key.bytes().zip(rest.chunks(2)) {
+                    if pair[0] != HEX_DIGITS[usize::from(byte >> 4)]
+                        || pair[1] != HEX_DIGITS[usize::from(byte & 0x0f)]
+                    {
+                        return false;
+                    }
+                }
+                let mut tail = &rest[digits..];
+                for _ in 0..times {
+                    match tail.strip_prefix(ORIGINAL_SUFFIX.as_bytes()) {
+                        Some(after) => tail = after,
+                        None => return false,
+                    }
+                }
+                tail.is_empty()
             }
         }
     }
