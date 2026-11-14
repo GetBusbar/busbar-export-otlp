@@ -1,0 +1,68 @@
+[
+  {
+    "code": "BUSBAR-busbar-export-otlp-7140",
+    "number": 7140,
+    "plugin": "busbar-export-otlp",
+    "slug": "otlp-exporter-disabled",
+    "title": "OTLP trace exporter disabled (target refused)",
+    "summary": "The host refused the OTLP exporter's first completed FETCH to the configured collector (its egress class does not allow the target, or no connector is armed), so trace export to it is disabled and no spans are delivered.",
+    "action": "Confirm that the host has a FETCH connector and run `busbar --validate` to check `settings.url`. Check the resolved addresses against the host's outbound policy. With `outbound.block_private_addresses: true` (the default), this exporter can reach loopback but cannot reach other private addresses, including private cluster IPs. Use HTTPS or a loopback collector with explicit plaintext acceptance in `insecure_transport`. Cloud metadata and the host's own listeners remain blocked. Restart or reload to re-enable export.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-export-otlp-7141",
+    "number": 7141,
+    "plugin": "busbar-export-otlp",
+    "slug": "otlp-export-non-2xx",
+    "title": "OTLP collector answered non-2xx",
+    "summary": "The collector answered an OTLP export with a non-2xx status. The sink answers the delivery as failed. On HTTP 429 or 503, it forwards a valid single Retry-After delay or an HTTP-date converted using the host clock. Core retries or drops the batch by its own policy.",
+    "action": "Check the collector's health and that the configured `url` path and credentials are accepted; the line names the status.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-export-otlp-7142",
+    "number": 7142,
+    "plugin": "busbar-export-otlp",
+    "slug": "otlp-export-transport-failure",
+    "title": "OTLP export could not be delivered",
+    "summary": "A FETCH failed, or the host refused a FETCH after the first one completed. This includes a size limit that prevents the host from returning an HTTP status, leaving collector acceptance unknown. The sink answers the delivery as failed and core retries or drops the batch by its own policy.",
+    "action": "Check the collector's reachability from the busbar host and the configured `url`. The line names the error. For a size limit, check the request and response sizes. The response body limit is 64 KiB.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-export-otlp-7143",
+    "number": 7143,
+    "plugin": "busbar-export-otlp",
+    "slug": "otlp-collector-partial-rejection",
+    "title": "OTLP collector rejected part of a batch",
+    "summary": "The collector accepted an OTLP export but its partial_success reply rejected some spans, which are lost.",
+    "action": "Read the collector's message on the line (the rejected count and reason) and fix what it rejects, such as span age or attributes.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-export-otlp-7144",
+    "number": 7144,
+    "plugin": "busbar-export-otlp",
+    "slug": "otlp-record-skipped",
+    "title": "OTLP exporter skipped a trace record",
+    "summary": "The exporter skipped a trace record because of invalid JSON, missing or invalid trace or span IDs, or an invalid full-span time interval.",
+    "action": "Check the traces producer. Each record needs valid trace and span IDs. Full spans also require unsigned nanosecond timestamps with `start_ns` less than or equal to `end_ns`.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-export-otlp-7145",
+    "number": 7145,
+    "plugin": "busbar-export-otlp",
+    "slug": "otlp-collector-warning",
+    "title": "OTLP collector feedback needs attention",
+    "summary": "The collector returned a 2xx status with a partial-success warning or an unreadable reply. With an unreadable reply, partial-success details are unavailable and the numbers of accepted and rejected spans are unknown.",
+    "action": "Read the warning and check the collector's response format and health. If it reports a partial-success message, fix what it warns about, such as span age or attributes.",
+    "since": "1.6.0",
+    "retired": false
+  }
+]
