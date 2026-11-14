@@ -233,7 +233,7 @@ impl Endpoint {
     /// the order it has always had on the wire.
     #[must_use]
     pub fn parts(&self, body: Vec<u8>) -> (Request, Vec<SealedField>) {
-        let Template {
+        let crate::cold::Template {
             mut request,
             authorization_name,
         } = self.template.clone();
