@@ -1,26 +1,28 @@
 use super::*;
-use crate::wipe_probe::{watch, Probe};
+use crate::wipe_probe::{probe, watch};
 
 #[test]
 fn endpoint_and_settings_destroy_their_owned_credential_copies() {
-    let probe = Probe::start();
-    let settings = OtlpSettings {
-        url: "https://operator:password-canary@collector.example/private-canary?key=query-canary"
-            .into(),
-    };
-    watch("settings url", settings.url.as_bytes());
-    let endpoint = door::Endpoint::of(&settings);
-    assert!(endpoint.target.authorization.is_some());
-    watch("collector", endpoint.collector.as_bytes());
-    watch("request target", endpoint.target.path.as_bytes());
-    for part in &endpoint.secrets {
-        watch("redaction part", part.as_bytes());
-    }
-    let masked = scrub("password-canary query-canary", &endpoint.secrets);
-    assert!(!masked.contains("password-canary"));
-    drop(endpoint);
-    drop(settings);
-    probe.finish().assert_wiped_on_linux(&[
+    probe(|| {
+        let settings = OtlpSettings {
+            url:
+                "https://operator:password-canary@collector.example/private-canary?key=query-canary"
+                    .into(),
+        };
+        watch("settings url", settings.url.as_bytes());
+        let endpoint = door::Endpoint::of(&settings);
+        assert!(endpoint.target.authorization.is_some());
+        watch("collector", endpoint.collector.as_bytes());
+        watch("request target", endpoint.target.path.as_bytes());
+        for part in &endpoint.secrets {
+            watch("redaction part", part.as_bytes());
+        }
+        let masked = scrub("password-canary query-canary", &endpoint.secrets);
+        assert!(!masked.contains("password-canary"));
+        drop(endpoint);
+        drop(settings);
+    })
+    .assert_wiped_on_linux(&[
         "settings url",
         "request target",
         "redaction part",
@@ -31,15 +33,14 @@ fn endpoint_and_settings_destroy_their_owned_credential_copies() {
 
 #[test]
 fn a_partly_deserialized_settings_url_is_wiped_on_refusal() {
-    let probe = Probe::start();
-    let result = <door::Otlp as busbar_contract::abi::sdk::life::Life>::validate(
-        br#"{"url":"https://operator:refused-canary@collector.example/","zz_unknown":true}"#,
-    );
-    assert!(result.is_err());
-    drop(result);
-    probe
-        .finish()
-        .assert_wiped_on_linux(&["decoded settings url", "settings JSON"]);
+    probe(|| {
+        let result = <door::Otlp as busbar_contract::abi::sdk::life::Life>::validate(
+            br#"{"url":"https://operator:refused-canary@collector.example/","zz_unknown":true}"#,
+        );
+        assert!(result.is_err());
+        drop(result);
+    })
+    .assert_wiped_on_linux(&["decoded settings url", "settings JSON"]);
 }
 
 pub(super) fn watch_settings_value(value: &serde_json::Value) {
