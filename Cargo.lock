@@ -401,6 +401,7 @@ version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
  "busbar-contract",
+ "busbar-plugin-test",
  "flate2",
  "jsonschema",
  "opentelemetry-proto",
@@ -578,6 +579,15 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "busbar-plugin-test"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=4bc1407507be84a986a9c4d2bd91c6060a27ce7c#4bc1407507be84a986a9c4d2bd91c6060a27ce7c"
+dependencies = [
+ "busbar-contract",
+ "busbar-plugin-loader",
 ]
 
 [[package]]
