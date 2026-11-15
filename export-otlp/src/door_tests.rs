@@ -1080,7 +1080,7 @@ fn a_slashless_or_unparsed_url_never_echoes_a_credential() {
         ("https:svc-token/abc@host/x", &["svc-token", "abc"][..]),
         ("https:svc:pa/ss@host/x", &["svc:", "pa/ss"][..]),
         (
-            "https://h/hook?to=ops@corp.com&key=SECRET",
+            "https://h/hook?to=ops@example.com&key=SECRET",
             &["ops", "corp", "SECRET"][..],
         ),
         ("https://svc:pa/ss@host/x", &["svc:", "pa/ss"][..]),

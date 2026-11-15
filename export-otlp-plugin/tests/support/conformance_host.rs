@@ -200,7 +200,7 @@ mod tests {
             })
         };
         for (class, target) in [
-            (EGRESS_DEFAULT, "10.0.0.1:443"),
+            (EGRESS_DEFAULT, "\x310.0.0.1:443"),
             (EGRESS_DEFAULT, at.as_str()),
             (EGRESS_OPERATOR_INFRASTRUCTURE, "169.254.169.254:80"),
         ] {

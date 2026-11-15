@@ -412,7 +412,7 @@ fn custom_registry(work: &Path, official: &Path) -> Res<(PathBuf, String)> {
     write(
         &directory.join("manifest.yaml"),
         json!({
-            "schema_url": "https://forge.example/schemas/otel/1.6.0",
+            "schema_url": "https://example.com/schemas/otel/1.6.0",
             "description": "Busbar custom dynamic metadata plus official OTel semantic conventions",
             "dependencies": [{"schema_url": "https://opentelemetry.io/schemas/1.45.0",
                               "registry_path": official.to_str().ok_or("non-UTF-8 registry path")?}],
