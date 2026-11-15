@@ -41,6 +41,7 @@ use busbar_contract::abi::sdk::export::tail;
 use busbar_contract::abi::sdk::export::NO_ROUTE;
 use busbar_contract::abi::sdk::life::{Held, Life, Refreshed, Refusal};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
+use busbar_contract::secure::SecureString;
 
 use crate::{
     carries_userinfo, log_target, proto, request_target, scrub, secret_parts, split_credentials,
@@ -140,7 +141,8 @@ pub struct Target {
 
 impl Drop for Target {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.path);
+        // Into custody, which wipes the text (and any spare room) as it drops.
+        drop(SecureString::from(std::mem::take(&mut self.path)));
     }
 }
 
@@ -165,8 +167,11 @@ pub struct Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.collector);
-        zeroize::Zeroize::zeroize(&mut self.secrets);
+        // Into custody, which wipes each text (and any spare room) as it drops.
+        drop(SecureString::from(std::mem::take(&mut self.collector)));
+        for part in self.secrets.drain(..) {
+            drop(SecureString::from(part));
+        }
     }
 }
 
