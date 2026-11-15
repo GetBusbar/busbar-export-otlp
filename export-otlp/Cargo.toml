@@ -47,7 +47,6 @@ base64 = { workspace = true }
 # The plugin test facade (SDK-SAFE-TEST-HOST): the one busbar test dependency; R131 (tests/abi_scan.rs)
 # and the `Watch` allocator the wipe proofs read.
 busbar-plugin-test = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }
 # The Weaver conformance rig (testing/weaver-conformance/rig.rs, compiled into this test target like
 # the collector driver): the SHA-256 pin of each instrument archive, its gzip layer, and member-by-member
 # tar validation before extraction. Test-only.
