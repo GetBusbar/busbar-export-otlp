@@ -340,7 +340,26 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        // With `serde_json`'s `arbitrary_precision` (core's workspace turns it on), a number that is
+        // not an `i64` / `u64` arrives as a one-member map named by this marker, holding its text.
+        let first = map.next_key_seed(KeySeed {
+            doc: &mut *self.doc,
+        })?;
+        if let Some(name) = first {
+            if self.doc.slice(name) == NUMBER_MARKER {
+                self.doc.text.truncate(name.at);
+                let kind = map.next_value_seed(NumberSeed)?;
+                self.doc.push(self.key, Text::default(), kind);
+                return Ok(());
+            }
+        }
         let at = self.doc.push(self.key, Text::default(), Kind::Object);
+        if let Some(name) = first {
+            map.next_value_seed(Seed {
+                doc: &mut *self.doc,
+                key: name,
+            })?;
+        }
         while let Some(key) = map.next_key_seed(KeySeed {
             doc: &mut *self.doc,
         })? {
@@ -351,6 +370,41 @@ impl<'de> Visitor<'de> for Seed<'_> {
         }
         self.doc.close(at);
         Ok(())
+    }
+}
+
+/// The member name `serde_json` gives a number under `arbitrary_precision`.
+const NUMBER_MARKER: &str = "$serde_json::private::Number";
+
+/// Reads a number's text as the kind `serde_json` would have reported without
+/// `arbitrary_precision`: an `i64`, a `u64` past `i64::MAX`, else an `f64`.
+struct NumberSeed;
+
+impl<'de> DeserializeSeed<'de> for NumberSeed {
+    type Value = Kind;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Kind, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for NumberSeed {
+    type Value = Kind;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a number")
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<Kind, E> {
+        if let Ok(i) = v.parse::<i64>() {
+            Ok(Kind::Int(i))
+        } else if let Ok(u) = v.parse::<u64>() {
+            Ok(Kind::Big(u))
+        } else {
+            v.parse::<f64>()
+                .map(Kind::Float)
+                .map_err(|_| E::custom("not a number"))
+        }
     }
 }
 
