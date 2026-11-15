@@ -600,7 +600,6 @@ fn a_parked_deliveries_answer_does_not_settle_a_refreshed_run() {
     use busbar_contract::abi::mechanism::ticket::HostCtx;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static ESTABLISHES: AtomicUsize = AtomicUsize::new(0);
-    #[allow(unsafe_code)]
     extern "C" fn establish(
         _: HostCtx,
         _: *const std::ffi::c_void,
@@ -649,7 +648,6 @@ fn a_refresh_over_unparsable_settings_is_refused_and_changes_nothing() {
     use busbar_contract::abi::mechanism::ticket::HostCtx;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static ESTABLISHES: AtomicUsize = AtomicUsize::new(0);
-    #[allow(unsafe_code)]
     extern "C" fn establish(
         _: HostCtx,
         _: *const std::ffi::c_void,
@@ -698,7 +696,6 @@ fn a_run_the_connector_refused_sends_no_later_batch() {
     use busbar_contract::abi::mechanism::ticket::HostCtx;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static ESTABLISHES: AtomicUsize = AtomicUsize::new(0);
-    #[allow(unsafe_code)]
     extern "C" fn establish(
         _: HostCtx,
         _: *const std::ffi::c_void,
@@ -1174,7 +1171,6 @@ fn a_ticketless_delivery_is_refused_not_dropped_as_delivered() {
     use busbar_contract::abi::mechanism::call::{Outcome, RawOutcome};
     use busbar_contract::abi::mechanism::ticket::HostCtx;
     use busbar_contract::abi::sdk::conn::ConnFailure;
-    #[allow(unsafe_code)]
     extern "C" fn establish(
         _: HostCtx,
         _: *const std::ffi::c_void,

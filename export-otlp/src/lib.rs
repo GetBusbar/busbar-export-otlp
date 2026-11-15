@@ -31,10 +31,8 @@
 //! `busbar-export-otlp-plugin` cdylib exports the same door as its one symbol.
 
 #![cfg_attr(not(test), forbid(unsafe_code))]
-#![deny(unsafe_code)]
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 #[path = "tests/abi.rs"]
 mod abi_tests_support;
 
@@ -42,7 +40,6 @@ mod abi_tests_support;
 #[path = "tests/ownership_tests.rs"]
 mod ownership_tests;
 #[cfg(test)]
-#[allow(unsafe_code)]
 #[path = "tests/wipe_probe.rs"]
 mod wipe_probe;
 

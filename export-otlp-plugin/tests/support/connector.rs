@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The real connector drives this repository's pinned TCP and HTTP transport doors.
+//! Core's real connector, driving this repository's own test-only TCP carrier and HTTP/1.1 framer
+//! doors (`tcp_carrier.rs`, `http_framer.rs`): the tests rely on core alone, no other plugin.
+#[path = "http_framer.rs"]
+mod http_framer;
+#[path = "tcp_carrier.rs"]
+mod tcp_carrier;
+
 use busbar_core_connector::registry::{Entry, Transports};
 use busbar_plugin_loader::dispatch::kinds::transport::Transport;
-use busbar_plugin_loader::dispatch::{
-    Bind, ConnTable, DispatchConfig, Dispatcher, LinkedRow, NoSink,
-};
+use busbar_plugin_loader::dispatch::{Bind, ConnTable, DispatchConfig, Dispatcher, NoSink};
 use rustls_pki_types::pem::PemObject;
 use std::sync::{Arc, OnceLock};
 
@@ -66,13 +70,10 @@ fn host_judged(
     }
     let tls =
         busbar_core_connector::tls::client::build_client_config(&trust).expect("connector TLS");
-    let doors = [
-        ("tcp", busbar_transport_tcp::linked::MACRO_DOOR),
-        ("http", busbar_transport_http::MACRO_DOOR),
-    ];
-    let entries = doors
+    let rows = [("tcp", tcp_carrier::row()), ("http", http_framer::row())];
+    let entries = rows
         .into_iter()
-        .map(|(name, door)| {
+        .map(|(name, row)| {
             let bind = Bind {
                 instance: Arc::from(name),
                 max_inflight_cap: 1024,
@@ -80,7 +81,6 @@ fn host_judged(
                 dispatcher: transport_dispatcher().adopter(),
                 conns: ConnTable::NoNeeds,
             };
-            let row = LinkedRow::of_macro(door).expect("transport statement");
             let plugin = busbar_plugin_loader::dispatch::load_linked::<Transport>(&row, bind)
                 .expect("load transport");
             let opened = busbar_core_connector::doors::Dispatched::open_on(
