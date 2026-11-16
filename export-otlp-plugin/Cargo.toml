@@ -2,58 +2,25 @@
 [package]
 name = "busbar-export-otlp-plugin"
 version = "1.6.0"
-publish.workspace = true # first-party signed cdylib, shipped as a packed/signed tarball, not to crates.io
+publish = false # first-party signed cdylib, shipped as a packed/signed tarball, not to crates.io
 edition.workspace = true
 rust-version.workspace = true
 description = "First-party signed kind:export plugin cdylib: the OTLP trace export sink (`module: otlp`), packaged as a droppable busbar plugin. Drop the signed tarball into `plugins/` and name it from an `export.<name>.module: otlp` block."
 license.workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door, exporting `busbar_plugin_door` (a signed tarball in `plugins/`).
-# rlib: REQUIRED for `cargo test` to emit the cdylib artifact the conformance test loads (a
-# cdylib-only package builds a trivial test harness and never produces the .so/.dylib).
+# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`). rlib: so `cargo test` can build the crate.
 crate-type = ["cdylib", "rlib"]
 
-[features]
-# THE DROPPED-IN DOOR: `export_door!` emits the one C symbol `busbar_plugin_door`, and ONLY the
-# dropped-in cdylib may export it (compiled in = dropped in, one table: a busbar build that links
-# this crate as a row, alone or beside others, must carry no door symbol, or two doors in one
-# binary multiply define it under `lto = "fat"`). OFF by default; the dropped-in artifact is built
-# `cargo build --release -p busbar-export-otlp-plugin --features dropped-in` (busbar's plugin-ci
-# passes it whenever the crate declares it), and `cargo test` names this crate below with it on so
-# the cdylib the conformance test opens carries the door.
-dropped-in = []
-
 [dependencies]
-# THE LOGIC, same repo: its `door::door` is the door this image exports.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-export-otlp = { path = "../export-otlp" }
-busbar-contract = { workspace = true }
+# `export!` (busbar-ffi's one macro, re-exported): the image's only `unsafe` token, in the SDK's own macro.
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# The conformance test opens this crate's own cdylib WITH its dropped-in door on (see `[features]`).
-busbar-export-otlp-plugin = { path = ".", features = ["dropped-in"] }
-# The conformance test loads the built cdylib and the linked door over the REAL loader and drives
-# both through the one dispatcher — dev-only, never in the shipped artifact. Same pinned rev as the
-# logic crate's busbar-contract, so one busbar source resolves.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-busbar-core-connector = { workspace = true }
-busbar-kernel = { workspace = true }
-tokio = { workspace = true, features = ["rt", "net", "time"] }
-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
-rcgen = { workspace = true, features = ["pem"] }
-serde_json = { workspace = true }
-# The OpenTelemetry project's own generated OTLP types, to decode what the host was asked to carry.
-opentelemetry-proto = { workspace = true }
-prost = { workspace = true, features = ["default"] }
-# The real connector drives this repo's own test-only TCP carrier and HTTP/1.1 framer doors
-# (tests/support/{tcp_carrier,http_framer}.rs); the framer reads target URLs with `http`.
-http = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }
+# The plugin test facade (SDK safe test host): the one busbar dev-dependency (IF §15 rule 1b).
+busbar-plugin-test = { workspace = true }
 
-[package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_EXPORT_OTLP_CDYLIB", "BUSBAR_TEST_OTLP_CDYLIB"]
-manifest = ["BUSBAR_TEST_EXPORT_OTLP_MANIFEST"]
-declares = ["BUSBAR_TEST_EXPORT_OTLP_DECLARES"]
 [lints]
 workspace = true

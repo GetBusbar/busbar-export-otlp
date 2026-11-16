@@ -5,19 +5,19 @@
 //!   driver body <batch.jsonl> <out.bin>      write the OTLP request body the sink builds
 //!   driver send <url> <batch.jsonl>          POST it with the sink's own headers and target
 //!
-//! Records that are no span are skipped, by the sink's own splitting (`door::batch_body`). Exit 0
+//! Records that are no span are skipped, by the sink's own splitting (`otlp::batch_body`). Exit 0
 //! iff the collector answered 2xx (send) or a body was built (body). The sink's `Endpoint`
-//! supplies the request target and headers, so what is sent is what the sink would send; only the
-//! host connector's socket is replaced by a plain HTTP/1.1 client.
+//! supplies the URL and headers, so what is sent is what the sink would send; only the host's
+//! FETCH is replaced by a plain HTTP/1.1 client.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use crate::door::{self, Endpoint};
+use crate::otlp::{batch_body, Endpoint};
 use crate::OtlpSettings;
 
 fn body(batch: &[u8]) -> Vec<u8> {
-    door::batch_body(batch).expect("the batch holds no span")
+    batch_body(batch).body.expect("the batch holds no span")
 }
 
 #[test]
@@ -35,14 +35,17 @@ fn driver() {
             std::fs::write(&args[3], b).expect("write body");
         }
         Some("send") if args.len() == 4 => {
-            let settings: OtlpSettings =
-                serde_json::from_value(serde_json::json!({ "url": args[2].as_str() }))
-                    .expect("settings");
-            let endpoint = Endpoint::of(&settings);
+            let settings = OtlpSettings::parse(
+                serde_json::json!({ "url": args[2].as_str() })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .expect("settings");
+            let (endpoint, _) = Endpoint::of(&settings);
             let payload = body(&std::fs::read(&args[3]).expect("read batch"));
-            let (request, sealed) = endpoint.parts(payload);
+            let headers = endpoint.headers();
             assert!(
-                sealed.is_empty(),
+                headers.iter().all(|(name, _)| *name != "authorization"),
                 "the suite's collector url carries no credential"
             );
             let collector = &endpoint.collector;
@@ -52,22 +55,22 @@ fn driver() {
                 .and_then(|r| r.split('/').next())
                 .expect("authority")
                 .to_string();
+            let target = url::Url::parse(collector)
+                .map(|u| u[url::Position::BeforePath..url::Position::AfterQuery].to_string())
+                .ok()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "/".to_string());
             let mut head = format!(
-                "POST {} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n",
-                String::from_utf8_lossy(&request.target),
-                request.body.len()
+                "POST {target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n",
+                payload.len()
             );
-            for (k, v) in &request.fields {
-                head.push_str(&format!(
-                    "{}: {}\r\n",
-                    String::from_utf8_lossy(k),
-                    String::from_utf8_lossy(v)
-                ));
+            for (k, v) in &headers {
+                head.push_str(&format!("{k}: {}\r\n", String::from_utf8_lossy(v)));
             }
             head.push_str("\r\n");
             let mut s = TcpStream::connect(&authority).expect("connect");
             s.write_all(head.as_bytes()).expect("write head");
-            s.write_all(&request.body).expect("write body");
+            s.write_all(&payload).expect("write body");
             let mut reply = Vec::new();
             s.read_to_end(&mut reply).expect("read reply");
             let text = String::from_utf8_lossy(&reply);

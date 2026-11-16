@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The plugin's private pieces, tested where they are private: what each delivery answers and logs
+//! (`Otlp::settle`), what a batch makes (`batch_body`), what a request carries (`Endpoint`) and what
+//! the settings refuse (`parsed`). The calls themselves (describe, check, open, deliver over a FETCH
+//! Need) run through the SDK's export suite in `busbar-export-otlp-plugin`'s `tests/suite.rs`.
+
+use super::*;
+use busbar_plugin_abi::fail::{failed, refused};
+use busbar_plugin_abi::host::level;
+
+/// An `ExportTraceServiceResponse` body carrying `partial_success`, encoded by the OpenTelemetry
+/// project's own types.
+fn partial_success_body(rejected_spans: i64, error_message: &str) -> Vec<u8> {
+    use opentelemetry_proto::tonic::collector::trace::v1::{
+        ExportTracePartialSuccess, ExportTraceServiceResponse,
+    };
+    use prost::Message as _;
+    ExportTraceServiceResponse {
+        partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans,
+            error_message: error_message.to_string(),
+        }),
+    }
+    .encode_to_vec()
+}
+
+fn fetched(status: u16, body: Vec<u8>) -> Result<Fetched, NeedErr> {
+    Ok(Fetched {
+        status,
+        headers: Vec::new(),
+        body,
+    })
+}
+
+fn endpoint(url: &str) -> Endpoint {
+    Endpoint::of(&OtlpSettings { url: url.into() }).0
+}
+
+/// An instance at `url` whose host has already carried one export, for the answers a 2xx carries.
+fn admitted(url: &str) -> Otlp {
+    let otlp = Otlp::new(endpoint(url));
+    let first = otlp.settle(&fetched(200, Vec::new()));
+    assert!(first.answer.is_ok());
+    assert_eq!(first.notes.len(), 1);
+    assert!(first.notes[0].text.ends_with("OTLP tracing enabled"));
+    otlp
+}
+
+/// The one line `settle` wrote for `result`.
+fn one_note(otlp: &Otlp, result: &Result<Fetched, NeedErr>) -> Note {
+    let mut settled = otlp.settle(result);
+    assert_eq!(settled.notes.len(), 1, "{settled:?}");
+    settled.notes.remove(0)
+}
+
+#[test]
+fn a_partial_success_reply_is_a_warn_line_and_an_empty_one_is_silent() {
+    let otlp = admitted("https://u:SECRETpw@c.example/v1/traces");
+    let note = one_note(
+        &otlp,
+        &fetched(200, partial_success_body(3, "too old SECRETpw")),
+    );
+    assert_eq!(note.level, level::WARN);
+    assert_eq!(note.error, 7143);
+    assert_eq!(
+        note.text,
+        "endpoint=https://***@c.example/v1/traces rejected_spans=3 OTLP collector rejected part \
+         of this batch: \"too old ***\""
+    );
+    // A rejection is the collector's verdict on those spans, not a failure: the batch is answered.
+    assert!(otlp
+        .settle(&fetched(200, partial_success_body(2, "")))
+        .answer
+        .is_ok());
+
+    for body in [partial_success_body(0, ""), Vec::new()] {
+        let settled = otlp.settle(&fetched(200, body.clone()));
+        assert!(settled.notes.is_empty(), "{body:?}: {settled:?}");
+    }
+}
+
+#[test]
+fn a_partial_success_warning_with_no_rejection_is_a_7145_line() {
+    let otlp = admitted("https://u:SECRETpw@c.example/v1/traces");
+    let note = one_note(
+        &otlp,
+        &fetched(200, partial_success_body(0, "slow down SECRETpw")),
+    );
+    assert_eq!((note.level, note.error), (level::WARN, 7145));
+    assert_eq!(
+        note.text,
+        "endpoint=https://***@c.example/v1/traces OTLP collector warned about this batch: \
+         \"slow down ***\""
+    );
+}
+
+#[test]
+fn a_negative_rejected_count_warns_that_partial_success_details_are_unavailable() {
+    let otlp = admitted("https://u:SECRETpw@c.example/v1/traces");
+    for (message, quoted) in [("", "\"\""), ("odd SECRETpw", "\"odd ***\"")] {
+        let note = one_note(&otlp, &fetched(200, partial_success_body(-3, message)));
+        assert_eq!((note.level, note.error), (level::WARN, 7145), "{message:?}");
+        assert_eq!(
+            note.text,
+            format!(
+                "endpoint=https://***@c.example/v1/traces rejected_spans=-3 OTLP collector reply \
+                 carries a negative rejected span count; partial-success details are \
+                 unavailable: {quoted}"
+            )
+        );
+    }
+}
+
+#[test]
+fn a_malformed_collector_response_warns_without_echoing_its_body() {
+    let otlp = admitted("https://c.example/v1/traces");
+    for body in [b"<html>SECRETpw</html>".to_vec(), vec![0x0a, 0x80]] {
+        let note = one_note(&otlp, &fetched(200, body));
+        assert_eq!((note.level, note.error), (level::WARN, 7145));
+        assert!(
+            note.text
+                .starts_with("endpoint=https://c.example/v1/traces status=200 error="),
+            "{}",
+            note.text
+        );
+        assert!(
+            note.text.ends_with(
+                "OTLP collector reply is not a valid protobuf response; partial-success details \
+                 are unavailable"
+            ),
+            "{}",
+            note.text
+        );
+        assert!(!note.text.contains("SECRETpw"));
+    }
+}
+
+#[test]
+fn collector_message_cap_counts_characters_and_scrubs_before_truncating() {
+    let otlp = admitted("https://opsuser:SECRETpassword@c.example/v1/traces");
+    for length in [255, 256, 257] {
+        let message = "é".repeat(length);
+        let note = one_note(&otlp, &fetched(200, partial_success_body(1, &message)));
+        let shown = if length > 256 {
+            format!("{}…", "é".repeat(256))
+        } else {
+            message
+        };
+        assert!(
+            note.text
+                .ends_with(&format!("rejected part of this batch: {shown:?}")),
+            "{length}"
+        );
+    }
+    let message = format!("{}SECRETpassword tail", "é".repeat(250));
+    let note = one_note(&otlp, &fetched(200, partial_success_body(1, &message)));
+    let shown = format!("{}*** ta…", "é".repeat(250));
+    assert!(note
+        .text
+        .ends_with(&format!("rejected part of this batch: {shown:?}")));
+}
+
+#[test]
+fn capped_cuts_at_the_exact_cap_on_a_char_boundary() {
+    assert_eq!(capped(&"é".repeat(300)), format!("{}…", "é".repeat(256)));
+    assert_eq!(capped(&"é".repeat(256)), "é".repeat(256));
+    let long = "é".repeat(257);
+    let over = capped(&long);
+    assert!(over.ends_with('…'), "{over:?}");
+    assert_eq!(over.chars().count(), 257);
+}
+
+#[test]
+fn a_partial_success_message_echoing_the_authorization_logs_no_token() {
+    let otlp = admitted("https://opsuser:hunter2@c.example/v1/traces");
+    let token = crate::tests::base64(b"opsuser:hunter2");
+    for echo in [format!("Basic {token}"), token.clone()] {
+        let note = one_note(
+            &otlp,
+            &fetched(
+                200,
+                partial_success_body(1, &format!("bad header authorization: {echo}")),
+            ),
+        );
+        assert!(
+            !note.text.contains(&token),
+            "the token was logged: {}",
+            note.text
+        );
+    }
+}
+
+#[test]
+fn a_partial_success_message_is_quoted_capped_and_need_not_be_utf8() {
+    let otlp = admitted("https://c.example/v1/traces");
+    let long = format!("a\nINJECTED{}", "x".repeat(400));
+    let note = one_note(&otlp, &fetched(200, partial_success_body(1, &long)));
+    assert!(!note.text.contains('\n'), "{:?}", note.text);
+    assert!(note.text.contains("a\\nINJECTED"), "{:?}", note.text);
+    assert!(note.text.ends_with("…\""), "{:?}", note.text);
+    assert!(note.text.chars().count() < 256 + 120, "{:?}", note.text);
+
+    // A message that is not UTF-8 (0xff) is read lossily, never refused.
+    let inner = [0x08, 0x04, 0x12, 0x02, 0xff, b'a'];
+    let mut body = vec![0x0a, inner.len() as u8];
+    body.extend_from_slice(&inner);
+    let note = one_note(&otlp, &fetched(200, body));
+    assert!(note.text.contains("rejected_spans=4"), "{:?}", note.text);
+}
+
+#[test]
+fn a_non_2xx_answer_is_a_failure_core_retries_by_its_policy() {
+    let otlp = admitted("https://c.example/v1/traces");
+    let settled = otlp.settle(&fetched(503, Vec::new()));
+    let fail = settled.answer.expect_err("a non-2xx is a failure");
+    assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
+    assert_eq!(
+        fail.facts().collect::<Vec<_>>(),
+        [(busbar_plugin_abi::fail::fact::FACT_BACKEND_STATUS, 503)]
+    );
+    assert_eq!(settled.notes.len(), 1);
+    assert_eq!(
+        settled.notes[0],
+        Note {
+            level: level::WARN,
+            error: 7141,
+            text: "endpoint=https://c.example/v1/traces status=503 OTLP span export returned a \
+                   non-2xx status"
+                .to_string()
+        }
+    );
+}
+
+#[test]
+fn a_failed_fetch_maps_to_its_failure_and_names_no_credential() {
+    let otlp = admitted("https://opsuser:SECRETpassword@c.example/v1/traces");
+    for (error, code) in [
+        (NeedErr::Unavailable, failed::F_UNAVAILABLE),
+        (NeedErr::Timeout, failed::F_TIMEOUT),
+        (NeedErr::Tls, failed::F_UNAVAILABLE),
+        (NeedErr::Limit, failed::F_LIMIT),
+    ] {
+        let settled = otlp.settle(&Err(error));
+        let fail = settled
+            .answer
+            .expect_err("a failed fetch fails the delivery");
+        assert_eq!((fail.code(), fail.error()), (code, 7142), "{error:?}");
+        assert_eq!(settled.notes.len(), 1);
+        assert_eq!(settled.notes[0].error, 7142);
+        assert!(
+            !format!("{settled:?}").contains("SECRET"),
+            "{error:?}: {settled:?}"
+        );
+    }
+}
+
+#[test]
+fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
+    let otlp = Otlp::new(endpoint("https://u:SECRETpw@c.example/v1/traces"));
+    assert!(!otlp.refused());
+    let settled = otlp.settle(&Err(NeedErr::Denied));
+    assert_eq!(settled.notes.len(), 1);
+    assert_eq!(settled.notes[0].level, level::ERROR);
+    assert_eq!(settled.notes[0].error, 7140);
+    assert_eq!(
+        settled.notes[0].text,
+        "endpoint=https://***@c.example/v1/traces \"the host refused the collector\"; disabling \
+         OTLP trace export"
+    );
+    let fail = settled.answer.expect_err("disabled");
+    assert_eq!((fail.code(), fail.error()), (refused::R_DENIED, 7140));
+    assert!(otlp.refused());
+    assert_eq!(fail.code(), Otlp::disabled().code());
+
+    // A refusal after an admitting answer is a failed export, not a verdict: the run stays enabled.
+    let admitted = admitted("https://c.example/v1/traces");
+    let note = one_note(&admitted, &Err(NeedErr::Denied));
+    assert_eq!((note.level, note.error), (level::WARN, 7142));
+    assert!(
+        note.text.ends_with("OTLP span export was refused"),
+        "{}",
+        note.text
+    );
+    assert!(!note.text.contains("disabling"));
+    assert!(!admitted.refused());
+    // And a 2xx after a verdict does not lift it.
+    assert!(otlp.settle(&fetched(200, Vec::new())).notes.is_empty());
+    assert!(otlp.refused());
+}
+
+#[test]
+fn a_userinfo_no_basic_credential_can_carry_is_cut_and_said() {
+    let url = "https://us%3Aer:s3cret@collector.example:4318/v1/traces";
+    let (endpoint, notes) = Endpoint::of(&OtlpSettings { url: url.into() });
+    assert_eq!(
+        endpoint.collector,
+        "https://collector.example:4318/v1/traces"
+    );
+    assert_eq!(endpoint.headers().len(), 1, "no Authorization is sent");
+    assert_eq!(
+        notes,
+        [Note {
+            level: level::WARN,
+            error: 0,
+            text:
+                "endpoint=https://***@collector.example:4318/v1/traces OTLP url's userinfo cannot \
+                   be an Authorization: Basic credential (its username holds a `:`); exports go \
+                   without it"
+                    .to_string()
+        }]
+    );
+    let text = format!("{notes:?} {endpoint:?}");
+    assert!(
+        !text.contains("s3cret") && !text.contains("us%3Aer"),
+        "{text}"
+    );
+
+    for url in [
+        "https://user:pass@collector.example/v1/traces",
+        "https://collector.example/v1/traces",
+    ] {
+        let (_, notes) = Endpoint::of(&OtlpSettings { url: url.into() });
+        assert!(
+            notes.is_empty(),
+            "a usable or absent userinfo says nothing: {notes:?}"
+        );
+    }
+}
+
+#[test]
+fn the_request_carries_the_credential_as_a_header_and_never_in_the_url() {
+    for url in [
+        "https://user:pass@collector.example/v1/traces",
+        "https:user:pass@collector.example/v1/traces",
+        " https://user:pass@collector.example/v1/traces",
+        "ht\ttps://user:pass@collector.example/v1/traces",
+    ] {
+        let endpoint = endpoint(url);
+        assert_eq!(
+            endpoint.collector, "https://collector.example/v1/traces",
+            "{url:?}"
+        );
+        assert_eq!(
+            endpoint.headers(),
+            [
+                ("content-type", &b"application/x-protobuf"[..]),
+                ("authorization", &b"Basic dXNlcjpwYXNz"[..]),
+            ]
+        );
+    }
+    let plain = endpoint("https://collector.example/v1/traces");
+    assert_eq!(plain.headers().len(), 1);
+}
+
+#[test]
+fn a_batch_is_split_into_its_span_lines() {
+    let (a, b, c) = (line(1), line(2), line(3));
+    let batches = [
+        (format!("{a}\n{b}\n"), vec![1, 2], 2),
+        (format!("{a}\n{b}"), vec![1, 2], 2),
+        (format!("{a}\r\n{b}\r\n"), vec![1, 2], 2),
+        (format!("\n\n{a}\n\n   \n{b}\n\n"), vec![1, 2], 2),
+        (format!("not json\n{a}\n"), vec![1], 2),
+        (
+            format!("{a}\n{{\"name\":\"no ids\"}}\nnot json\n{b}\n{c}"),
+            vec![1, 2, 3],
+            5,
+        ),
+    ];
+    for (batch, want, lines) in batches {
+        let made = batch_body(batch.as_bytes());
+        let body = made.body.unwrap_or_else(|| panic!("{batch:?}: no body"));
+        assert_eq!(span_ids(&body), want, "{batch:?}");
+        // Every non-blank line is answered: the ACK covers skipped records too (they are never retried).
+        assert_eq!(made.lines, lines, "{batch:?}");
+    }
+    for empty in [&b""[..], b"\n\r\n  \n"] {
+        let made = batch_body(empty);
+        assert!(made.body.is_none() && made.lines == 0 && made.notes.is_empty());
+    }
+}
+
+/// A `traces` line for the span with id `n`.
+fn line(n: u64) -> String {
+    format!(
+        r#"{{"trace_id":"{n:016x}","span_id":"{n:016x}","name":"s{n}","start":1,"duration_us":1}}"#
+    )
+}
+
+/// The span ids (as numbers) the request `body` carries, in order.
+fn span_ids(body: &[u8]) -> Vec<u64> {
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use prost::Message as _;
+    let request = ExportTraceServiceRequest::decode(body).expect("a request");
+    request.resource_spans[0].scope_spans[0]
+        .spans
+        .iter()
+        .map(|s| u64::from_be_bytes(s.span_id.clone().try_into().expect("8 bytes")))
+        .collect()
+}
+
+/// A batch of many bad lines writes one skipped-record line per kind of skip, counting the lines it
+/// skipped, not one line per record: a bad batch cannot flood the log. A line that is not JSON is
+/// logged as such, not as a record with no span identity.
+#[test]
+fn skipped_records_are_one_counted_line_per_kind_and_batch() {
+    let batch = format!(
+        "x\n{a}\n{{}}\ny\n{{\"name\":\"no ids\"}}\nz\n{b}\n",
+        a = line(1),
+        b = line(2)
+    );
+    let made = batch_body(batch.as_bytes());
+    assert_eq!(span_ids(&made.body.expect("the two spans")), [1, 2]);
+    assert_eq!(
+        made.notes,
+        [
+            Note {
+                level: level::WARN,
+                error: 7144,
+                text: "records=3 OTLP span export skipped a line that is not JSON".to_string()
+            },
+            Note {
+                level: level::WARN,
+                error: 7144,
+                text: "records=2 OTLP span export skipped a record with no span identity"
+                    .to_string()
+            },
+        ]
+    );
+    let none = batch_body(b"not json\n{\"name\":\"no ids\"}\n");
+    assert!(none.body.is_none());
+    assert_eq!((none.lines, none.notes.len()), (2, 2));
+}
+
+/// The declaration is exactly the six numbers the sink raises, ascending (`d.errors` needs that), and
+/// every one is carried by a line or a `Fail` some answer gives.
+#[test]
+fn every_declared_error_number_is_raised() {
+    assert_eq!(ERRORS, &[7140, 7141, 7142, 7143, 7144, 7145]);
+    assert!(ERRORS.windows(2).all(|w| w[0] < w[1]));
+
+    let mut raised: Vec<u16> = Vec::new();
+    let mut take = |settled: Settled| {
+        raised.extend(settled.notes.iter().map(|n| n.error));
+        raised.extend(settled.answer.err().map(|f| f.error()));
+    };
+    let otlp = admitted("https://c.example/v1/traces");
+    take(otlp.settle(&Err(NeedErr::Unavailable)));
+    take(otlp.settle(&fetched(500, Vec::new())));
+    take(otlp.settle(&fetched(200, partial_success_body(1, ""))));
+    take(otlp.settle(&fetched(200, partial_success_body(0, "slow down"))));
+    take(Otlp::new(endpoint("https://c.example/v1/traces")).settle(&Err(NeedErr::Denied)));
+    raised.extend(batch_body(b"not json\n{}\n").notes.iter().map(|n| n.error));
+    for number in ERRORS {
+        assert!(
+            raised.contains(number),
+            "{number} is declared but nothing raises it"
+        );
+    }
+    assert!(
+        raised.iter().all(|n| ERRORS.contains(n) || *n == 0),
+        "{raised:?}"
+    );
+}
+
+#[test]
+fn the_settings_refuse_in_the_grammars_words_and_say_why() {
+    let refused_text = |bag: &[u8]| {
+        let fail = parsed(bag).expect_err("refused");
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        fail.text().to_string()
+    };
+    let empty = refused_text(b"");
+    assert!(
+        empty.starts_with("settings: ") && empty.contains("missing field `url`"),
+        "{empty}"
+    );
+    assert!(refused_text(b"{}").contains("missing field `url`"));
+    assert!(refused_text(br#"{"url":"https://c.example/","extra":1}"#)
+        .contains("unknown field `extra`"));
+    assert!(refused_text(br#"{"url":7}"#).starts_with("settings: "));
+    let scheme = refused_text(br#"{"url":"ftp://c.example/v1/traces"}"#);
+    assert!(
+        scheme.contains("must be an http:// or https:// URL"),
+        "{scheme}"
+    );
+    let bad = refused_text(br#"{"url":"not a url"}"#);
+    assert!(bad.contains("must be an http:// or https:// URL"), "{bad}");
+
+    let ok = parsed(br#"{"url":"https://collector.example/v1/traces"}"#).expect("parses");
+    assert_eq!(ok.url, "https://collector.example/v1/traces");
+}
+
+#[test]
+fn an_ambiguous_url_is_refused_without_its_credential() {
+    for (url, secret) in [
+        ("https://tok/en@collector.example/v1/traces", "tok/en"),
+        ("https://u:123/x@collector.example/v1/traces", "u:123/x"),
+        ("https://collector.example/v1/traces?k=a@b", "k=a"),
+    ] {
+        let bag = format!(r#"{{"url":"{url}"}}"#);
+        let fail = parsed(bag.as_bytes()).expect_err(url);
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        let text = fail.text();
+        assert!(text.contains("is ambiguous"), "{text}");
+        assert!(text.contains("%2F"), "{text}");
+        assert!(!text.contains(secret), "{url}: {text}");
+    }
+    for url in [
+        "https://u:p@collector.example/v1/traces",
+        "https://tok%2Fen@collector.example/v1/traces",
+        "http://127.0.0.1:4318/v1/traces",
+        "https://collector.example/v1/%40traces",
+    ] {
+        let bag = format!(r#"{{"url":"{url}"}}"#);
+        assert!(parsed(bag.as_bytes()).is_ok(), "{url}");
+    }
+}
+
+#[test]
+fn the_ambiguous_url_refusal_cuts_the_path_and_query_it_echoes() {
+    for url in [
+        "https://tok/en@collector.example:4318/CANARYpath/x?key=CANARYquery",
+        "https://tok/en@collector.example/v1/traces?key=CANARYquery#CANARYfrag",
+        "https://svc:pa/ss@collector.example/CANARYpath",
+        "https://collector.example/v1/traces?k=CANARYq@b",
+    ] {
+        let bag = format!(r#"{{"url":"{url}"}}"#);
+        let fail = parsed(bag.as_bytes()).expect_err(url);
+        let text = fail.text();
+        assert!(text.contains("is ambiguous"), "{text}");
+        assert!(!text.contains("CANARY"), "{url}: {text}");
+        assert!(
+            text.contains("url `https:***` is ambiguous"),
+            "{url}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_slashless_or_unparsed_url_never_echoes_a_credential() {
+    for (url, secrets) in [
+        (
+            "https:user:pass@host/x?k=SECRET",
+            &["user", "pass", "SECRET"][..],
+        ),
+        ("https:svc-token/abc@host/x", &["svc-token", "abc"][..]),
+        ("https:svc:pa/ss@host/x", &["svc:", "pa/ss"][..]),
+        ("https://svc:pa/ss@host/x", &["svc:", "pa/ss"][..]),
+        (
+            "https://bad host:99999/x@y?k=SECRET",
+            &["SECRET", "bad host"][..],
+        ),
+    ] {
+        let bag = format!(r#"{{"url":"{url}"}}"#);
+        let parses = url::Url::parse(url).is_ok();
+        let verdict = parsed(bag.as_bytes());
+        if let Err(fail) = &verdict {
+            for s in secrets {
+                assert!(!fail.text().contains(s), "{url}: `{s}` in {}", fail.text());
+            }
+        }
+        if !parses {
+            let fail = verdict.expect_err(url);
+            assert!(
+                fail.text().contains("url `https:***` is ambiguous"),
+                "{url}: {}",
+                fail.text()
+            );
+        }
+        let shown = endpoint(url).shown.clone();
+        for s in secrets {
+            assert!(!shown.contains(s), "{url}: `{s}` in shown {shown}");
+        }
+    }
+}
+
+#[test]
+fn an_ambiguous_echo_shows_only_an_http_or_https_scheme() {
+    for url in [
+        "admin:secret@collector/x",
+        "ftp:svc/tok@collector/x?k=SECRET",
+    ] {
+        let bag = format!(r#"{{"url":"{url}"}}"#);
+        let fail = parsed(bag.as_bytes()).expect_err(url);
+        let text = fail.text();
+        assert!(text.contains("url `***` is ambiguous"), "{url}: {text}");
+        assert!(!text.contains("admin") && !text.contains("ftp"), "{text}");
+        assert_eq!(crate::log_target(url), "***", "{url}");
+    }
+}
+
+#[test]
+fn a_collector_credential_never_renders_through_debug() {
+    let otlp = Otlp::new(endpoint(
+        "https://opsuser:hunter2@c.example/v1/traces?api-key=KEY",
+    ));
+    let text = format!("{:?}", otlp.endpoint);
+    for secret in ["opsuser", "hunter2", "KEY", "dXNlcjpwYXNz"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    assert!(text.contains("<redacted>"), "{text}");
+    let settings = OtlpSettings {
+        url: "https://opsuser:hunter2@c.example/v1/traces?api-key=KEY".into(),
+    };
+    let text = format!("{settings:?}");
+    assert!(!text.contains("hunter2") && !text.contains("KEY"), "{text}");
+}
+
+/// The describe's schema is the file the repo publishes, with `url` a plain string (core resolves a
+/// module reference at the declared `D_REF_PATH` before the plugin reads the bag).
+#[test]
+fn the_settings_schema_states_url_as_a_plain_required_string() {
+    let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).expect("schema is JSON");
+    assert_eq!(schema["required"], serde_json::json!(["url"]));
+    assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+    assert_eq!(
+        schema["properties"]["url"]["type"],
+        serde_json::json!("string")
+    );
+    let validator = jsonschema::validator_for(&schema).expect("a valid schema");
+    for ok in [
+        serde_json::json!({"url": "https://collector.example/v1/traces"}),
+        serde_json::json!({"url": "http://localhost:4318/v1/traces"}),
+    ] {
+        assert!(validator.is_valid(&ok), "{ok}");
+        assert!(parsed(ok.to_string().as_bytes()).is_ok(), "{ok}");
+    }
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({"url": 7}),
+        serde_json::json!({"url": "https://c.example/", "extra": true}),
+    ] {
+        assert!(!validator.is_valid(&bad), "{bad}");
+        assert!(parsed(bad.to_string().as_bytes()).is_err(), "{bad}");
+    }
+}
