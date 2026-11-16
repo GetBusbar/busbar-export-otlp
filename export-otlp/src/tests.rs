@@ -2,13 +2,11 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The sink's own suite: the OTLP encoding (checked against the OpenTelemetry project's generated
-//! types), the settings refusals, and the request each delivery sends. The same crate through both
-//! doors is proven by `busbar-export-otlp-plugin`'s conformance test.
+//! types) and the URL credential helpers. What each delivery answers and logs, and what the settings
+//! refuse, is `otlp_tests.rs`; the SDK's export suite drives the plugin itself
+//! (`busbar-export-otlp-plugin`'s `tests/suite.rs`).
 
 use super::*;
-use busbar_contract::abi::sdk::exchange::Request;
-use busbar_contract::abi::sdk::life::{settings_as, Life};
-use door::{Endpoint, Otlp};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, InstrumentationScope, KeyValue};
 use opentelemetry_proto::tonic::resource::v1::Resource;
@@ -16,9 +14,14 @@ use opentelemetry_proto::tonic::trace::v1::{span::SpanKind, ResourceSpans, Scope
 use prost::Message as _;
 use serde_json::json;
 
-/// The suite's view of the SDK's percent-decoder (`sdk::url::percent_decode`), over text.
+/// The suite's view of the percent-decoder, over text.
 fn percent_decode(s: &str) -> Vec<u8> {
-    sdk_url::percent_decode(s.as_bytes())
+    userinfo::percent_decode(s.as_bytes()).to_vec()
+}
+
+/// The Basic value of a split, as plain text.
+fn authorization(split: (String, Option<Zeroizing<String>>)) -> (String, Option<String>) {
+    (split.0, split.1.map(|value| value.to_string()))
 }
 
 /// Standard base64 (RFC 4648 §4, `=`-padded) through the `base64` crate: the suite's independent
@@ -28,11 +31,11 @@ pub(crate) fn base64(input: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(input)
 }
 
-/// The request the sink's one pipeline ([`door::batch_body`]) builds for `records`, each its own
+/// The request the sink's one pipeline ([`otlp::batch_body`]) builds for `records`, each its own
 /// JSON line, as the host hands a `traces` batch.
 fn export_request<'a>(records: impl IntoIterator<Item = &'a serde_json::Value>) -> Option<Vec<u8>> {
     let batch: String = records.into_iter().map(|r| format!("{r}\n")).collect();
-    door::batch_body(batch.as_bytes())
+    otlp::batch_body(batch.as_bytes()).body
 }
 
 /// Whether the sink takes `record` as a span (it has a usable span identity).
@@ -45,7 +48,7 @@ fn parseable_url_fragments_stay_out_of_diagnostics_even_when_echoed_separately()
     let url = "https://collector.example/v1/traces#fragment%2Dcredential";
     assert!(ambiguous_url(url).is_none());
     assert_eq!(log_target(url), "https://collector.example/v1/traces");
-    let endpoint = Endpoint::of(&OtlpSettings { url: url.into() });
+    let endpoint = otlp::Endpoint::of(&OtlpSettings { url: url.into() }).0;
     assert!(!format!("{endpoint:?}").contains("fragment"));
     let parts = secret_parts(url);
     assert_eq!(
@@ -311,96 +314,11 @@ fn a_batch_is_one_request_carrying_each_span_in_order() {
     assert_eq!(export_request([&records[0]]), export_request(&records[..1]));
 }
 
-/// The settings' shape refuses in the configuration grammar's words.
-#[test]
-fn settings_refuse_in_the_grammars_words() {
-    let refusal = |s: &str| {
-        Otlp::validate(s.as_bytes())
-            .err()
-            .map(|r| r.text().map(String::from))
-    };
-    assert_eq!(
-        refusal(r#"{"url": "http://localhost:4318/v1/traces"}"#),
-        None
-    );
-    assert_eq!(
-        refusal(r#"{"url": "http://x/", "otlp_endpoint": "y"}"#),
-        Some(Some(
-            "settings: unknown field `otlp_endpoint`, expected `url`".to_string()
-        ))
-    );
-    assert_eq!(
-        refusal("{}"),
-        Some(Some("settings: missing field `url`".to_string()))
-    );
-}
-
-/// A delivery POSTs the batch's OTLP request — binary, to the endpoint's path, the userinfo riding
-/// as `Authorization: Basic` instead; every line names the endpoint masked.
-#[test]
-fn a_delivery_posts_the_request_with_the_credential_moved_to_a_header() {
-    let endpoint = Endpoint::of(
-        &settings_as::<OtlpSettings>(
-            br#"{"url":"https://us%40r:p%3Ass@collector.example:4318/v1/traces"}"#,
-        )
-        .expect("parses"),
-    );
-    assert_eq!(
-        endpoint.shown,
-        "https://***@collector.example:4318/v1/traces"
-    );
-
-    assert_eq!(
-        endpoint.collector,
-        "https://collector.example:4318/v1/traces"
-    );
-    let body = export_request([&json!({"trace_id": "0000000000000001",
-        "span_id": "0000000000000002", "name": "n", "start": 1, "duration_us": 1})])
-    .expect("a span");
-    let (request, sealed) = endpoint.parts(body.clone());
-    assert_eq!(
-        request,
-        Request {
-            method: b"POST".to_vec(),
-            target: b"/v1/traces".to_vec(),
-            // The `Authorization` rides sealed, after `content-type`.
-            fields: vec![(b"content-type".to_vec(), b"application/x-protobuf".to_vec())],
-            body,
-            timeout_ms: 10_000,
-        }
-    );
-    assert_eq!(sealed.len(), 1);
-    assert_eq!(
-        (sealed[0].0, sealed[0].1.as_slice()),
-        (1, &b"authorization"[..])
-    );
-
-    assert!(endpoint
-        .target
-        .authorization
-        .as_ref()
-        .expect("held")
-        .verify_eq(b"Basic dXNAcjpwOnNz"));
-}
-
-/// The request target is the endpoint's path and query.
-#[test]
-fn the_request_target_is_the_path_and_query() {
-    for (endpoint, target) in [
-        ("http://127.0.0.1:4318/v1/traces", "/v1/traces"),
-        ("https://h/v1/traces?tenant=a", "/v1/traces?tenant=a"),
-        ("http://localhost:4318", "/"),
-        ("not a url", "/"),
-    ] {
-        assert_eq!(request_target(endpoint), target, "{endpoint}");
-    }
-}
-
 #[test]
 fn a_plus_after_percent_is_not_an_escape() {
     assert_eq!(percent_decode("ab%+41cd"), b"ab%+41cd");
     assert_eq!(
-        split_credentials("https://u:ab%+41cd@collector.example/v1").1,
+        authorization(split_credentials("https://u:ab%+41cd@collector.example/v1")).1,
         Some(format!("Basic {}", base64(b"u:ab%+41cd")))
     );
 }
@@ -414,7 +332,7 @@ fn the_small_encoders_match_their_standards() {
     assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
     assert_eq!(percent_decode("a%20b%zz%4"), b"a b%zz%4");
     assert_eq!(
-        split_credentials("http://localhost:4318/v1/traces"),
+        authorization(split_credentials("http://localhost:4318/v1/traces")),
         ("http://localhost:4318/v1/traces".into(), None)
     );
     assert_eq!(
@@ -475,7 +393,7 @@ fn every_shape_of_userinfo_leaves_the_url_for_a_basic_header() {
         ),
     ];
     for (endpoint, clean, authorization) in cases {
-        let (got_clean, got_auth) = split_credentials(&endpoint);
+        let (got_clean, got_auth) = authorization(split_credentials(&endpoint));
         assert_eq!(
             (got_clean.as_str(), got_auth.as_deref()),
             (clean, authorization.as_deref()),
@@ -506,7 +424,7 @@ fn an_unescaped_delimiter_in_a_password_does_not_defeat_the_userinfo_cut() {
         assert!(!masked.contains(secret), "mask_url leaked: {masked}");
         let (clean, auth) = split_credentials(url);
         assert!(!clean.contains(secret), "split_credentials leaked: {clean}");
-        assert_eq!(auth, None);
+        assert!(auth.is_none());
         let debug = format!(
             "{:?}",
             config::OtlpSettings {
@@ -517,53 +435,11 @@ fn an_unescaped_delimiter_in_a_password_does_not_defeat_the_userinfo_cut() {
     }
 }
 
-/// The host owns one trace producer and fans out to independently configured sinks.
-#[test]
-fn the_statement_allows_multiple_collector_instances() {
-    use busbar_contract::abi::mechanism::door::MARK_ONE_INSTANCE;
-    assert_eq!(door::STATEMENT.marks & MARK_ONE_INSTANCE, 0);
-}
-
-#[test]
-fn the_need_is_pinned_to_the_url_setting() {
-    assert_eq!(door::NEEDS.len(), 1);
-
-    let target = door::NEEDS[0].target_from;
-    assert_eq!(door::TARGET_FROM, "settings.url");
-    assert_eq!(target.len, door::TARGET_FROM.len());
-    assert!(!target.ptr.is_null());
-}
-
-#[test]
-fn no_collector_credential_renders_through_debug() {
-    let raw = br#"{"url":"https://ops:hunter2@collector.example/v1/traces"}"#;
-    let settings = settings_as::<OtlpSettings>(raw).expect("parses");
-    let endpoint = crate::door::Endpoint::of(&settings);
-    assert!(
-        endpoint.target.authorization.is_some(),
-        "the userinfo became an Authorization"
-    );
-    for text in [
-        format!("{settings:?}"),
-        format!("{settings:#?}"),
-        format!("{endpoint:?}"),
-        format!("{endpoint:#?}"),
-    ] {
-        assert!(!text.contains("hunter2"), "the password leaked: {text}");
-        assert!(
-            !text.contains("b3BzOmh1bnRlcjI"),
-            "the Basic token leaked: {text}"
-        );
-        assert!(
-            text.contains("collector.example"),
-            "the host is kept: {text}"
-        );
-    }
-}
-
 #[test]
 fn a_userinfos_escaped_octets_reach_the_collector_as_they_are() {
-    let (clean, auth) = crate::split_credentials("https://u:p%FFw@collector.example/v1/traces");
+    let (clean, auth) = authorization(crate::split_credentials(
+        "https://u:p%FFw@collector.example/v1/traces",
+    ));
     assert_eq!(clean, "https://collector.example/v1/traces");
 
     assert_eq!(auth.as_deref(), Some("Basic dTpw/3c="));
@@ -579,157 +455,12 @@ fn an_unparsable_url_keeps_its_userinfo_out_of_lines_debug_and_the_target() {
     );
     let (collector, auth) = crate::split_credentials(url);
     assert!(!collector.contains("hunter2"), "{collector}");
-    assert_eq!(auth, None);
-    let raw = format!(r#"{{"url":"{url}"}}"#);
-    let settings = settings_as::<OtlpSettings>(raw.as_bytes()).expect("parses");
-    let endpoint = crate::door::Endpoint::of(&settings);
+    assert!(auth.is_none());
+    let settings = OtlpSettings { url: url.into() };
+    let (endpoint, _) = otlp::Endpoint::of(&settings);
     for text in [format!("{endpoint:?}"), format!("{settings:?}")] {
         assert!(!text.contains("hunter2"), "{text}");
     }
-}
-
-/// A refresh that lands while a delivery is parked on the host must not let that delivery's answer
-/// settle the NEW run (design A). The connector double pends the first ESTABLISH and refuses the
-/// resume of it; after a refresh to another collector, a fresh delivery must still reach the
-/// connector. RED before the fix: the stale refusal disabled the refreshed run, so no ESTABLISH.
-#[test]
-fn a_parked_deliveries_answer_does_not_settle_a_refreshed_run() {
-    use crate::abi_tests_support::{connector, host, OtlpDoor};
-    use busbar_contract::abi::host::service::ServiceOut;
-    use busbar_contract::abi::mechanism::call::{AbiStr, Outcome, RawOutcome, FLAG_RESUME};
-    use busbar_contract::abi::mechanism::ticket::HostCtx;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static ESTABLISHES: AtomicUsize = AtomicUsize::new(0);
-    extern "C" fn establish(
-        _: HostCtx,
-        _: *const std::ffi::c_void,
-        out: *mut ServiceOut,
-    ) -> RawOutcome {
-        let outcome = if ESTABLISHES.fetch_add(1, Ordering::SeqCst) == 0 {
-            Outcome::Pending
-        } else {
-            Outcome::Refused
-        };
-        // SAFETY: the SDK lends the exclusively writable host service answer for this crossing.
-        let out = unsafe { &mut *out };
-        let error = "the test connector refuses this target";
-        if outcome == Outcome::Refused {
-            out.error = AbiStr {
-                ptr: error.as_ptr(),
-                len: error.len(),
-            };
-        }
-        out.outcome = RawOutcome::of(outcome);
-        out.outcome
-    }
-    let batch=br#"{"trace_id":"0000000000000001","span_id":"0000000000000002","name":"n","start":1,"duration_us":1}"#;
-    let conns = connector(establish);
-    let host = host(&conns);
-    let instance = OtlpDoor::open(br#"{"url":"https://a.example/v1/traces"}"#, Some(&host));
-    assert_eq!(instance.deliver(batch, 1, 0), Outcome::Pending);
-    assert_eq!(
-        instance
-            .refresh(br#"{"url":"https://b.example/v1/traces"}"#)
-            .outcome,
-        Outcome::Ready
-    );
-    assert_eq!(instance.deliver(batch, 1, FLAG_RESUME), Outcome::Ready);
-    assert_eq!(ESTABLISHES.load(Ordering::SeqCst), 2);
-    let _ = instance.deliver(batch, 2, 0);
-    assert_eq!(ESTABLISHES.load(Ordering::SeqCst),3,"a fresh delivery after the refresh reached the connector (the stale answer left the refreshed run open)");
-}
-
-/// Bad refresh settings leave the previous run active, proven by its next actual connector call.
-#[test]
-fn a_refresh_over_unparsable_settings_is_refused_and_changes_nothing() {
-    use crate::abi_tests_support::{connector, host, OtlpDoor};
-    use busbar_contract::abi::host::service::ServiceOut;
-    use busbar_contract::abi::mechanism::call::{AbiStr, Outcome, RawOutcome};
-    use busbar_contract::abi::mechanism::ticket::HostCtx;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static ESTABLISHES: AtomicUsize = AtomicUsize::new(0);
-    extern "C" fn establish(
-        _: HostCtx,
-        _: *const std::ffi::c_void,
-        out: *mut ServiceOut,
-    ) -> RawOutcome {
-        ESTABLISHES.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: the SDK lends this exclusively writable host service answer.
-        let out = unsafe { &mut *out };
-        let error = "the test connector refuses this target";
-        out.error = AbiStr {
-            ptr: error.as_ptr(),
-            len: error.len(),
-        };
-        out.outcome = RawOutcome::of(Outcome::Refused);
-        out.outcome
-    }
-    let batch=br#"{"trace_id":"0000000000000001","span_id":"0000000000000002","name":"n","start":1,"duration_us":1}"#;
-    let conns = connector(establish);
-    let host = host(&conns);
-    let instance = OtlpDoor::open(br#"{"url":"https://a.example/v1/traces"}"#, Some(&host));
-    let refreshed = instance.refresh(b"{}");
-    assert_eq!(
-        refreshed.outcome,
-        Outcome::Failed,
-        "a refresh of bad settings"
-    );
-    assert_eq!(
-        refreshed.error.as_deref(),
-        Some("settings: missing field `url`")
-    );
-    assert_eq!(instance.deliver(batch, 1, 0), Outcome::Ready);
-    assert_eq!(
-        ESTABLISHES.load(Ordering::SeqCst),
-        1,
-        "the delivery after a refused refresh reached the connector"
-    );
-}
-
-/// BUSBAR-7140, the run disabled until reload: once the connector refused the run's first export,
-/// no later delivery reaches the connector again (each answers READY without dialling).
-#[test]
-fn a_run_the_connector_refused_sends_no_later_batch() {
-    use crate::abi_tests_support::{connector, host, OtlpDoor};
-    use busbar_contract::abi::host::service::ServiceOut;
-    use busbar_contract::abi::mechanism::call::{AbiStr, Outcome, RawOutcome};
-    use busbar_contract::abi::mechanism::ticket::HostCtx;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static ESTABLISHES: AtomicUsize = AtomicUsize::new(0);
-    extern "C" fn establish(
-        _: HostCtx,
-        _: *const std::ffi::c_void,
-        out: *mut ServiceOut,
-    ) -> RawOutcome {
-        ESTABLISHES.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: the SDK lends this exclusively writable host service answer.
-        let out = unsafe { &mut *out };
-        let error = "the test connector refuses this target";
-        out.error = AbiStr {
-            ptr: error.as_ptr(),
-            len: error.len(),
-        };
-        out.outcome = RawOutcome::of(Outcome::Refused);
-        out.outcome
-    }
-    let batch = br#"{"trace_id":"0000000000000001","span_id":"0000000000000002","name":"n","start":1,"duration_us":1}"#;
-    let conns = connector(establish);
-    let host = host(&conns);
-    let instance = OtlpDoor::open(br#"{"url":"https://a.example/v1/traces"}"#, Some(&host));
-    assert_eq!(instance.deliver(batch, 1, 0), Outcome::Ready);
-    assert_eq!(
-        ESTABLISHES.load(Ordering::SeqCst),
-        1,
-        "the first export dialled"
-    );
-    for ticket in 2..5 {
-        assert_eq!(instance.deliver(batch, ticket, 0), Outcome::Ready);
-    }
-    assert_eq!(
-        ESTABLISHES.load(Ordering::SeqCst),
-        1,
-        "a delivery on the disabled run reached the connector"
-    );
 }
 
 /// The `Span` the sink encodes `record` as, through the request it builds.
@@ -909,7 +640,7 @@ fn a_hostless_urls_scheme_word_stays_out_of_lines() {
         let shown = log_target(text);
         assert!(!shown.contains("admin"), "{text}: {shown}");
         assert_eq!(shown, "***", "{text}");
-        let endpoint = Endpoint::of(&OtlpSettings { url: text.into() });
+        let endpoint = otlp::Endpoint::of(&OtlpSettings { url: text.into() }).0;
         assert!(!format!("{endpoint:?}").contains("admin"), "{endpoint:?}");
     }
 }
@@ -1065,83 +796,6 @@ fn nonfinite_marker_support_preserves_finite_numbers() {
     }
 }
 
-/// Schema consumers and the lifecycle agree on literal settings and the host's declared
-/// reference shapes. URL admission remains the need's host policy, rather than a schema format.
-#[test]
-fn settings_schema_matches_lifecycle() {
-    use crate::door::{SETTINGS_SCHEMA, STATEMENT};
-    use busbar_contract::abi::mechanism::call::BLOB_JSON;
-    let blob = &STATEMENT.settings_schema;
-    assert_eq!(blob.fmt, BLOB_JSON);
-    assert_eq!(blob.flags, 0);
-    assert_eq!(blob.ptr, SETTINGS_SCHEMA.as_ptr());
-    assert_eq!(blob.len, SETTINGS_SCHEMA.len());
-    let bytes = SETTINGS_SCHEMA;
-    assert_eq!(bytes, include_bytes!("../settings.schema.json"));
-    let schema: serde_json::Value = serde_json::from_slice(bytes).expect("schema JSON");
-    let validator = jsonschema::validator_for(&schema).expect("valid JSON Schema");
-
-    assert_eq!(schema["required"], json!(["url"]));
-    for (settings, accepted) in [
-        (json!({"url":"http://localhost:4318/v1/traces"}), true),
-        (
-            json!({"url":"https://user:pass@collector.example/v1/traces"}),
-            true,
-        ),
-        (json!({"url":""}), true),
-        (json!({}), false),
-        (json!({"url":null}), false),
-        (json!({"url":2}), false),
-        (
-            json!({"url":"https://collector.example/", "extra":true}),
-            false,
-        ),
-    ] {
-        assert_eq!(
-            validator.is_valid(&settings),
-            accepted,
-            "schema: {settings}"
-        );
-        assert_eq!(
-            Otlp::validate(settings.to_string().as_bytes()).is_ok(),
-            accepted,
-            "lifecycle: {settings}"
-        );
-    }
-    for (reference, accepted) in [
-        (json!({"env":"OTLP_URL"}), false),
-        (json!({"file":"/run/secrets/otlp-url"}), false),
-        (
-            json!({"module":"fixture-source", "settings":{"key":"collector"}}),
-            true,
-        ),
-        (json!({"module":"fixture-source"}), true),
-        (json!({"env":" "}), false),
-        (json!({"module":""}), false),
-        (json!({"env":"X", "extra":true}), false),
-        (json!({"env":"X", "file":"Y"}), false),
-    ] {
-        let mut settings = json!({"url":reference});
-        assert_eq!(
-            validator.is_valid(&settings),
-            accepted,
-            "reference schema: {settings}"
-        );
-        busbar_contract::secret_fields::resolve_references(
-            &mut settings,
-            &[],
-            &["url".to_string()],
-            |_, _| Ok("http://localhost:4318/v1/traces".to_string()),
-        )
-        .expect("host resolves declared references");
-        assert_eq!(
-            Otlp::validate(settings.to_string().as_bytes()).is_ok(),
-            accepted,
-            "resolved lifecycle: {settings}"
-        );
-    }
-}
-
 /// The URL standard gives a userinfo no place beside an empty host or under `file:`, so such a url
 /// does not parse: its userinfo is cut as an unparsed url's is, and no `Authorization` is made.
 #[test]
@@ -1152,40 +806,11 @@ fn a_userinfo_beside_no_host_or_under_file_is_cut_as_unparsed() {
         ("file://u:CANARYpw@host/x", "file://host/x"),
     ] {
         assert!(url::Url::parse(text).is_err(), "{text}");
-        assert_eq!(split_credentials(text), (clean.to_string(), None), "{text}");
+        assert_eq!(
+            authorization(split_credentials(text)),
+            (clean.to_string(), None),
+            "{text}"
+        );
         assert!(!carries_userinfo(text), "{text}");
     }
-}
-
-#[cfg(test)]
-#[path = "loader_ownership_tests.rs"]
-mod loader_ownership_tests;
-
-/// A ticketless `deliver` cannot pend, so it can never reach the collector: it answers REFUSED with
-/// the SDK's `NoTicket` text, so the host drops the batch audibly, rather than READY (delivered)
-/// over a batch that was silently dropped.
-#[test]
-fn a_ticketless_delivery_is_refused_not_dropped_as_delivered() {
-    use crate::abi_tests_support::{connector, host, OtlpDoor};
-    use busbar_contract::abi::host::service::ServiceOut;
-    use busbar_contract::abi::mechanism::call::{Outcome, RawOutcome};
-    use busbar_contract::abi::mechanism::ticket::HostCtx;
-    use busbar_contract::abi::sdk::conn::ConnFailure;
-    extern "C" fn establish(
-        _: HostCtx,
-        _: *const std::ffi::c_void,
-        out: *mut ServiceOut,
-    ) -> RawOutcome {
-        // SAFETY: the SDK lends this exclusively writable host service answer.
-        let out = unsafe { &mut *out };
-        out.outcome = RawOutcome::of(Outcome::Ready);
-        out.outcome
-    }
-    let span = br#"{"trace_id":"0000000000000001","span_id":"0000000000000002","name":"n","start":1,"duration_us":1}"#;
-    let conns = connector(establish);
-    let host = host(&conns);
-    let instance = OtlpDoor::open(br#"{"url":"https://a.example/v1/traces"}"#, Some(&host));
-    let answer = instance.deliver_ticketless(span, 0);
-    assert_eq!(answer.outcome, Outcome::Refused);
-    assert_eq!(answer.error, Some(ConnFailure::NoTicket.to_string()));
 }
