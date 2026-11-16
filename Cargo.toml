@@ -53,10 +53,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-# TEMPORARY PIN (W1-P-EXPORT-OTLP): core branch min3/pin-w1-p-exports (A4 kind!/plugin!/stamp over A3 bridge, A9 export encoders; min3/w1-a4b was not on origin). The integrator re-pins to dev once the W1 SDK/ABI packages merge.
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "171557250641acd373c51a997e745d5e5bd189e2" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "f713454007ef02b08aa1e2d4b9691654a4e72eab" }
 # The plugin test facade (SDK safe test host): dev-dependency only (IF §15 rule 1b).
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "171557250641acd373c51a997e745d5e5bd189e2" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "f713454007ef02b08aa1e2d4b9691654a4e72eab" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
