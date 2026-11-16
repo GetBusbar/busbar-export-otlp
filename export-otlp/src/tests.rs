@@ -392,11 +392,11 @@ fn every_shape_of_userinfo_leaves_the_url_for_a_basic_header() {
             None,
         ),
     ];
-    for (endpoint, clean, authorization) in cases {
+    for (endpoint, clean, want_auth) in cases {
         let (got_clean, got_auth) = authorization(split_credentials(&endpoint));
         assert_eq!(
             (got_clean.as_str(), got_auth.as_deref()),
-            (clean, authorization.as_deref()),
+            (clean, want_auth.as_deref()),
             "{endpoint}"
         );
     }

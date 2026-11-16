@@ -245,6 +245,7 @@ fn a_failed_fetch_maps_to_its_failure_and_names_no_credential() {
         let settled = otlp.settle(&Err(error));
         let fail = settled
             .answer
+            .as_ref()
             .expect_err("a failed fetch fails the delivery");
         assert_eq!((fail.code(), fail.error()), (code, 7142), "{error:?}");
         assert_eq!(settled.notes.len(), 1);
