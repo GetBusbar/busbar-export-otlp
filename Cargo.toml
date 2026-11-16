@@ -53,9 +53,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "f713454007ef02b08aa1e2d4b9691654a4e72eab" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "7026828c8858b528c13ecfafd630daa46b38a65b" }
 # The plugin test facade (SDK safe test host): dev-dependency only (IF §15 rule 1b).
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "f713454007ef02b08aa1e2d4b9691654a4e72eab" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "7026828c8858b528c13ecfafd630daa46b38a65b" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
