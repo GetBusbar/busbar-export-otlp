@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-export-otlp-plugin"
+version = "1.6.0"
+publish = false # first-party signed cdylib, shipped as a packed/signed tarball, not to crates.io
+edition.workspace = true
+rust-version.workspace = true
+description = "First-party signed kind:export plugin cdylib: the OTLP trace export sink (`module: otlp`), packaged as a droppable busbar plugin. Drop the signed tarball into `plugins/` and name it from an `export.<name>.module: otlp` block."
+license.workspace = true
+
+[lib]
+# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`). rlib: so `cargo test` can build the crate.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# THE DROPPED-IN ENTRY: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (compiled in = dropped in, one table: a busbar build that links this crate as a row must carry no
+# entry symbol). OFF by default; CI's release step builds the artifact with `--features dropped-in`.
+dropped-in = []
+
+[dependencies]
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
+busbar-export-otlp = { path = "../export-otlp" }
+# `export!` (busbar-ffi's one macro, re-exported): the image's only `unsafe` token, in the SDK's own macro.
+busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) needs the logic crate's `golden` feature: the SDK's host side.
+busbar-export-otlp = { path = "../export-otlp", features = ["golden"] }
+
+[lints]
+workspace = true
