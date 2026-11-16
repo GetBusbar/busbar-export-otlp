@@ -4,9 +4,9 @@
 //! ONE JSON LINE, PARSED INTO REUSED BUFFERS. A `traces` line becomes a flat list of nodes (kind,
 //! key, subtree size) over one text pool, both cleared and refilled for the next line, so reading a
 //! record allocates nothing once the buffers have grown to the batch's largest line. A [`V`] is a
-//! cheap view of one node. The grammar, the nesting limit and every refusal are `serde_json`'s own
-//! (the line is driven through its deserializer), and the numbers keep its `i64` / `u64` / `f64`
-//! split.
+//! cheap view of one node. The grammar, the nesting limit and every refusal are `sonic-rs`'s own
+//! (the line is driven through its serde deserializer, AGREED 223), and the numbers keep the
+//! `i64` / `u64` / `f64` split.
 
 use std::fmt;
 
@@ -59,7 +59,7 @@ impl Doc {
     pub(crate) fn parse(&mut self, line: &[u8]) -> bool {
         self.nodes.clear();
         self.text.clear();
-        let mut de = serde_json::Deserializer::from_slice(line);
+        let mut de = sonic_rs::Deserializer::from_slice(line);
         let seed = Seed {
             doc: &mut *self,
             key: Text::default(),
@@ -197,9 +197,9 @@ impl<'d> V<'d> {
     }
 
     /// Appends the node as compact JSON with its object members in key order, a repeated key once
-    /// (its last value), as `serde_json` writes a parsed map. `false` if the write failed.
+    /// (its last value), as a parsed map is written. `false` if the write failed.
     pub(crate) fn canonical(self, out: &mut Vec<u8>) -> bool {
-        serde_json::to_writer(&mut *out, &Canon(self)).is_ok()
+        sonic_rs::to_writer(&mut *out, &Canon(self)).is_ok()
     }
 }
 
@@ -224,7 +224,7 @@ impl<'d> Iterator for Children<'d> {
     }
 }
 
-/// A node as `serde_json` writes the value it parses to: members in key order, a repeated key once.
+/// A node as a parsed value is written: members in key order, a repeated key once.
 struct Canon<'d>(V<'d>);
 
 impl Serialize for Canon<'_> {
@@ -340,26 +340,7 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        // With `serde_json`'s `arbitrary_precision` (core's workspace turns it on), a number that is
-        // not an `i64` / `u64` arrives as a one-member map named by this marker, holding its text.
-        let first = map.next_key_seed(KeySeed {
-            doc: &mut *self.doc,
-        })?;
-        if let Some(name) = first {
-            if self.doc.slice(name) == NUMBER_MARKER {
-                self.doc.text.truncate(name.at);
-                let kind = map.next_value_seed(NumberSeed)?;
-                self.doc.push(self.key, Text::default(), kind);
-                return Ok(());
-            }
-        }
         let at = self.doc.push(self.key, Text::default(), Kind::Object);
-        if let Some(name) = first {
-            map.next_value_seed(Seed {
-                doc: &mut *self.doc,
-                key: name,
-            })?;
-        }
         while let Some(key) = map.next_key_seed(KeySeed {
             doc: &mut *self.doc,
         })? {
@@ -370,41 +351,6 @@ impl<'de> Visitor<'de> for Seed<'_> {
         }
         self.doc.close(at);
         Ok(())
-    }
-}
-
-/// The member name `serde_json` gives a number under `arbitrary_precision`.
-const NUMBER_MARKER: &str = "$serde_json::private::Number";
-
-/// Reads a number's text as the kind `serde_json` would have reported without
-/// `arbitrary_precision`: an `i64`, a `u64` past `i64::MAX`, else an `f64`.
-struct NumberSeed;
-
-impl<'de> DeserializeSeed<'de> for NumberSeed {
-    type Value = Kind;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Kind, D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl Visitor<'_> for NumberSeed {
-    type Value = Kind;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a number")
-    }
-
-    fn visit_str<E: Error>(self, v: &str) -> Result<Kind, E> {
-        if let Ok(i) = v.parse::<i64>() {
-            Ok(Kind::Int(i))
-        } else if let Ok(u) = v.parse::<u64>() {
-            Ok(Kind::Big(u))
-        } else {
-            v.parse::<f64>()
-                .map(Kind::Float)
-                .map_err(|_| E::custom("not a number"))
-        }
     }
 }
 
