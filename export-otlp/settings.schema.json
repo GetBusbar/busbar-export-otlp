@@ -8,33 +8,8 @@
   ],
   "properties": {
     "url": {
-      "oneOf": [
-        {
-          "type": "string"
-        },
-        {
-          "$ref": "#/$defs/reference"
-        }
-      ],
-      "description": "Required OTLP/HTTP traces endpoint URL (e.g. https://collector.example:4318/v1/traces), posted to exactly as written: no /v1/traces is appended. Literal or module reference resolved by the host. Ambiguous credential-bearing URLs are refused by validate/open; URL and destination admission belong to the host."
-    }
-  },
-  "$defs": {
-    "reference": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "module"
-      ],
-      "properties": {
-        "module": {
-          "type": "string",
-          "pattern": "\\S"
-        },
-        "settings": {
-          "type": "object"
-        }
-      }
+      "type": "string",
+      "description": "Required OTLP/HTTP traces endpoint URL (e.g. https://collector.example:4318/v1/traces), posted to exactly as written: no /v1/traces is appended. Literal or module reference resolved by the host before this schema is checked (the url position is a D_REF_PATH). Ambiguous credential-bearing URLs are refused by validate/open; URL and destination admission belong to the host."
     }
   }
 }
