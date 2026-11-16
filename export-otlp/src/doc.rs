@@ -59,7 +59,7 @@ impl Doc {
     pub(crate) fn parse(&mut self, line: &[u8]) -> bool {
         self.nodes.clear();
         self.text.clear();
-        let mut de = sonic_rs::Deserializer::from_slice(line);
+        let mut de = sonic_rs::Deserializer::from_slice(line).use_rawnumber();
         let seed = Seed {
             doc: &mut *self,
             key: Text::default(),
@@ -340,18 +340,62 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let at = self.doc.push(self.key, Text::default(), Kind::Object);
-        while let Some(key) = map.next_key_seed(KeySeed {
+        let mut next = map.next_key_seed(KeySeed {
             doc: &mut *self.doc,
-        })? {
+        })?;
+        if let Some(Key::Number) = next {
+            // A number as sonic-rs hands it with `use_rawnumber`: its own text, so `-0.0` keeps
+            // its sign (the parsed float path reads it as `0.0`).
+            let lexeme: String = map.next_value()?;
+            let kind = number_kind(&lexeme).ok_or_else(|| A::Error::custom("invalid number"))?;
+            self.doc.push(self.key, Text::default(), kind);
+            return Ok(());
+        }
+        let at = self.doc.push(self.key, Text::default(), Kind::Object);
+        while let Some(key) = next {
+            let Key::Name(key) = key else {
+                return Err(A::Error::custom("unexpected number token"));
+            };
             map.next_value_seed(Seed {
                 doc: &mut *self.doc,
                 key,
+            })?;
+            next = map.next_key_seed(KeySeed {
+                doc: &mut *self.doc,
             })?;
         }
         self.doc.close(at);
         Ok(())
     }
+}
+
+/// The node kind of a JSON number's text: an integer keeps the `i64` / `u64` split, anything else
+/// (a fraction, an exponent, an integer past `u64`) is an `f64`; `None` when it is not finite.
+fn number_kind(lexeme: &str) -> Option<Kind> {
+    if !lexeme.contains(['.', 'e', 'E']) {
+        if let Ok(i) = lexeme.parse::<i64>() {
+            // `-0` is a float zero, as the parser reads it.
+            return Some(if i == 0 && lexeme.starts_with('-') {
+                Kind::Float(0.0)
+            } else {
+                Kind::Int(i)
+            });
+        }
+        if let Ok(u) = lexeme.parse::<u64>() {
+            return Some(Kind::Big(u));
+        }
+    }
+    lexeme
+        .parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .map(Kind::Float)
+}
+
+/// An object member's name, or the token of a raw number.
+enum Key {
+    Name(Text),
+    Number,
 }
 
 /// Reads an object member's name into the text pool.
@@ -360,21 +404,28 @@ struct KeySeed<'d> {
 }
 
 impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
-    type Value = Text;
+    type Value = Key;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Text, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Key, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
 
-impl Visitor<'_> for KeySeed<'_> {
-    type Value = Text;
+impl<'de> Visitor<'de> for KeySeed<'_> {
+    type Value = Key;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a member name")
     }
 
-    fn visit_str<E: Error>(self, v: &str) -> Result<Text, E> {
-        Ok(self.doc.intern(v))
+    fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<Key, E> {
+        if sonic_rs::is_number_token(v) {
+            return Ok(Key::Number);
+        }
+        Ok(Key::Name(self.doc.intern(v)))
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<Key, E> {
+        Ok(Key::Name(self.doc.intern(v)))
     }
 }
