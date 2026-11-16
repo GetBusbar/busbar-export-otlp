@@ -14,7 +14,6 @@
 //! by field in tag order with each proto3 default left out, which is the byte layout `prost`'s
 //! derive writes for these messages. Only the collector's reply is decoded with `prost`.
 
-use busbar_contract::abi::export::ExportField;
 use prost::Message as _;
 
 use crate::doc::{Children, Doc, Kind, V};
@@ -23,12 +22,12 @@ use crate::doc::{Children, Doc, Kind, V};
 const SERVICE: &str = "busbar";
 /// The record fields that become span attributes, in the order they are written.
 const ATTRIBUTES: [&str; 6] = [
-    ExportField::Pool.as_token(),
-    ExportField::Ingress.as_token(),
-    ExportField::Op.as_token(),
-    ExportField::Lane.as_token(),
-    ExportField::Provider.as_token(),
-    ExportField::Model.as_token(),
+    field::POOL,
+    field::INGRESS,
+    field::OP,
+    field::LANE,
+    field::PROVIDER,
+    field::MODEL,
 ];
 
 /// OpenTelemetry semantic conventions: the resource's service identity attribute.
@@ -44,10 +43,26 @@ const HEX_RADIX: u32 = 16;
 /// OTLP trace/v1 reserves an all-zero trace or span identity as invalid.
 const INVALID_RECORD_ID: u64 = 0;
 
+/// The projected fields of a `traces` line (core's frozen `fields:` vocabulary, as its `ExportField`
+/// tokens spell them): the plugin names no core crate, so it states the ones it reads.
+mod field {
+    pub(super) const TRACE_ID: &str = "trace_id";
+    pub(super) const SPAN_ID: &str = "span_id";
+    pub(super) const PARENT_SPAN_ID: &str = "parent_span_id";
+    pub(super) const NAME: &str = "name";
+    pub(super) const START: &str = "start";
+    pub(super) const DURATION_US: &str = "duration_us";
+    pub(super) const POOL: &str = "pool";
+    pub(super) const INGRESS: &str = "ingress";
+    pub(super) const OP: &str = "op";
+    pub(super) const LANE: &str = "lane";
+    pub(super) const PROVIDER: &str = "provider";
+    pub(super) const MODEL: &str = "model";
+}
+
 /// Full-span JSON vocabulary emitted by busbar-kernel's export/traces.rs
 /// SpanRecord::finish, key_values and Producer::on_event, and the host's non-finite double marker
-/// (an exact one-member object). Projected fields use
-/// ExportField::as_token instead of duplicating the contract's vocabulary.
+/// (an exact one-member object).
 mod span_record {
     pub(super) const KEY: &str = "key";
     pub(super) const VALUE: &str = "value";
@@ -231,11 +246,9 @@ struct Ids {
 
 /// The ids `source` states; `None` when it has no usable trace or span id.
 fn ids(source: V<'_>) -> Option<Ids> {
-    let trace_id = id(source.get(ExportField::TraceId.as_token())?)?;
-    let span = id(source.get(ExportField::SpanId.as_token())?)?;
-    let parent = source
-        .get(ExportField::ParentSpanId.as_token())
-        .and_then(id);
+    let trace_id = id(source.get(field::TRACE_ID)?)?;
+    let span = id(source.get(field::SPAN_ID)?)?;
+    let parent = source.get(field::PARENT_SPAN_ID).and_then(id);
     let mut trace = [0u8; TRACE_ID_BYTES];
     trace[TRACE_ID_BYTES - RECORD_ID_BYTES..].copy_from_slice(&trace_id);
     Some(Ids {
@@ -263,11 +276,10 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
     let Some(ids) = ids(record) else {
         return false;
     };
-    let start = nanos(record, ExportField::Start.as_token()).saturating_mul(NANOS_PER_MICROSECOND);
-    let end = start.saturating_add(
-        nanos(record, ExportField::DurationUs.as_token()).saturating_mul(NANOS_PER_MICROSECOND),
-    );
-    let name = text(record, ExportField::Name.as_token());
+    let start = nanos(record, field::START).saturating_mul(NANOS_PER_MICROSECOND);
+    let end = start
+        .saturating_add(nanos(record, field::DURATION_US).saturating_mul(NANOS_PER_MICROSECOND));
+    let name = text(record, field::NAME);
     nested(out, fld::SECOND, |span| {
         head(span, &ids, name);
         fixed64_field(span, fld::START, start);
@@ -290,7 +302,7 @@ fn full_span(out: &mut Vec<u8>, full: V<'_>) -> bool {
         return false;
     };
     nested(out, fld::SECOND, |span| {
-        head(span, &ids, text(full, ExportField::Name.as_token()));
+        head(span, &ids, text(full, field::NAME));
         fixed64_field(span, fld::START, nanos(full, span_record::START_NS));
         fixed64_field(span, fld::END, nanos(full, span_record::END_NS));
         key_values(span, fld::ATTRIBUTES, full.get(span_record::ATTRIBUTES));
@@ -298,7 +310,7 @@ fn full_span(out: &mut Vec<u8>, full: V<'_>) -> bool {
             for event in events {
                 nested(span, fld::EVENTS, |body| {
                     fixed64_field(body, fld::FIRST, nanos(event, span_record::TIME_NS));
-                    string_field(body, fld::SECOND, text(event, ExportField::Name.as_token()));
+                    string_field(body, fld::SECOND, text(event, field::NAME));
                     key_values(body, fld::THIRD, event.get(span_record::ATTRIBUTES));
                 });
             }
