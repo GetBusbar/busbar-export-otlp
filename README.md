@@ -19,8 +19,8 @@ The host's exact one-member JSON markers `{"$busbar_f64":"NaN"}`,
 `{"$busbar_f64":"inf"}` and `{"$busbar_f64":"-inf"}` become OTLP double values,
 preserving non-finite attributes. Ordinary strings and other objects keep their existing encoding.
 
-Exports are never retried. A connector refusal on the first delivery disables the run until
-reload; a transport failure or non-2xx response drops that batch. `OTLP tracing enabled` means
+Core owns retries, backoff and the drop policy: a transport failure or non-2xx response is answered as a failed delivery. A connector refusal on the first delivery disables the run until
+reload. `OTLP tracing enabled` means
 the host admitted the connection, and can accompany a collector error status. Collector partial
 rejections report the rejected count; collector warnings report their message. Malformed or
 oversized 2xx replies warn that partial-success details are unavailable, without assuming the
