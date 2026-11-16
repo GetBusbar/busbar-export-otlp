@@ -32,6 +32,11 @@ busbar-contract = { workspace = true }
 [dev-dependencies]
 # The conformance test opens this crate's own cdylib WITH its dropped-in door on (see `[features]`).
 busbar-export-otlp-plugin = { path = ".", features = ["dropped-in"] }
+# NOT YET ON THE SAFE TEST HOST (SDK-SAFE-TEST-HOST §6): tests/conformance.rs (and its support/) and
+# tests/reference_url.rs need test-host rows that busbar-plugin-test does not have at the pin (an
+# envelope sink, the ticketed submit, lifecycle crossings, the loaded plugin's facts, a Statement view,
+# an outbound connector without core-connector), so they keep the loader, connector and kernel edges
+# below until those rows land; tests/abi_scan.rs (R131) names them meanwhile.
 # The conformance test loads the built cdylib and the linked door over the REAL loader and drives
 # both through the one dispatcher — dev-only, never in the shipped artifact. Same pinned rev as the
 # logic crate's busbar-contract, so one busbar source resolves.
