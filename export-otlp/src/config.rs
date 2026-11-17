@@ -7,7 +7,6 @@
 //! missing `url` is refused in serde's words (`unknown field …` / `missing field `url``).
 
 use serde::Deserialize;
-use zeroize::Zeroize;
 
 /// `settings:` of an `export.<name>.module: otlp` instance. Its `Debug` names the url as every line
 /// the sink writes names it: userinfo, a non-OTLP path and the query masked. It is not `Serialize`:
@@ -33,7 +32,7 @@ impl OtlpSettings {
 
 impl Drop for OtlpSettings {
     fn drop(&mut self) {
-        self.url.zeroize();
+        crate::owners::wipe(&mut self.url);
     }
 }
 
