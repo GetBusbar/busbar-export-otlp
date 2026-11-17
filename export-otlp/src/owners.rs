@@ -3,7 +3,13 @@
 
 use std::ops::Deref;
 
-use zeroize::Zeroize;
+use busbar_plugin_abi::secure::SecureVec;
+
+/// Hand an owned text to the shared ABI owner, which wipes its bytes as it drops (adopted without a
+/// copy); `text` is left empty.
+pub(crate) fn wipe(text: &mut String) {
+    drop(SecureVec::from(std::mem::take(text).into_bytes()));
+}
 
 /// The URL parser owns a serialization separate from the operator's setting. Consume it through
 /// Url's safe From<Url> implementation before wiping; never mutate Url's private representation.
@@ -25,8 +31,7 @@ impl Deref for ParsedUrl {
 impl Drop for ParsedUrl {
     fn drop(&mut self) {
         if let Some(url) = self.0.take() {
-            let mut text = String::from(url);
-            text.zeroize();
+            drop(SecureVec::from(String::from(url).into_bytes()));
         }
     }
 }
