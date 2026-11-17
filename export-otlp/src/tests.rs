@@ -814,3 +814,24 @@ fn a_userinfo_beside_no_host_or_under_file_is_cut_as_unparsed() {
         assert!(!carries_userinfo(text), "{text}");
     }
 }
+
+#[test]
+fn credential_results_keep_the_shared_secure_owner() {
+    use busbar_plugin_abi::secure::SecureVec;
+
+    let _: SecureVec = userinfo::percent_decode(b"owned%FFoctets");
+    let _: Option<SecureVec> = userinfo::basic_authorization("owned", Some("credential"));
+    let _: (String, Option<SecureVec>) = split_credentials("https://owned:credential@host/");
+    let _: Vec<SecureVec> = secret_parts("https://owned:credential@host/");
+}
+
+#[test]
+fn secure_scrubbing_preserves_longest_first_and_lossy_octets() {
+    let parts = secret_parts("https://user:token%FFsuffix@collector.example/v1/traces");
+    assert_eq!(
+        scrub("token%FFsuffix token\u{fffd}suffix", &parts),
+        "*** ***"
+    );
+    let parts = secret_parts("https://prefix:prefix-tail@collector.example/v1/traces");
+    assert_eq!(scrub("prefix-tail prefix", &parts), "*** ***");
+}
