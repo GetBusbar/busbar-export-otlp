@@ -20,8 +20,11 @@ fn percent_decode(s: &str) -> Vec<u8> {
 }
 
 /// The Basic value of a split, as plain text.
-fn authorization(split: (String, Option<Zeroizing<String>>)) -> (String, Option<String>) {
-    (split.0, split.1.map(|value| value.to_string()))
+fn authorization(split: (String, Option<SecureVec>)) -> (String, Option<String>) {
+    (
+        split.0,
+        split.1.map(|value| userinfo::text(&value).to_string()),
+    )
 }
 
 /// Standard base64 (RFC 4648 §4, `=`-padded) through the `base64` crate: the suite's independent
@@ -813,4 +816,49 @@ fn a_userinfo_beside_no_host_or_under_file_is_cut_as_unparsed() {
         );
         assert!(!carries_userinfo(text), "{text}");
     }
+}
+
+#[test]
+fn credential_results_keep_the_shared_secure_owner() {
+    use busbar_plugin_abi::secure::SecureVec;
+
+    let _: SecureVec = userinfo::percent_decode(b"owned%FFoctets");
+    let _: Option<SecureVec> = userinfo::basic_authorization("owned", Some("credential"));
+    let _: (String, Option<SecureVec>) = split_credentials("https://owned:credential@host/");
+    let _: Vec<SecureVec> = secret_parts("https://owned:credential@host/");
+}
+
+#[test]
+fn secure_scrubbing_preserves_longest_first_and_lossy_octets() {
+    let parts = secret_parts("https://user:token%FFsuffix@collector.example/v1/traces");
+    assert_eq!(
+        scrub("token%FFsuffix token\u{fffd}suffix", &parts),
+        "*** ***"
+    );
+    let parts = secret_parts("https://prefix:prefix-tail@collector.example/v1/traces");
+    assert_eq!(scrub("prefix-tail prefix", &parts), "*** ***");
+}
+
+#[test]
+fn guarded_lossy_text_matches_utf8_replacement_boundaries() {
+    for bytes in [
+        &b"valid"[..],
+        &[0xff, b'a', 0xe2, 0x82],
+        &[0xc0, 0xaf, b'b', 0xed, 0xa0, 0x80],
+        &[0xf0, 0x90, 0x80, b'c', 0xe2, 0x82, 0xac],
+    ] {
+        assert_eq!(
+            userinfo::text(&userinfo::lossy_text(bytes)),
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+#[test]
+fn quoted_scrub_scratch_keeps_debug_escape_semantics() {
+    let credential = "quoted\n\"credential\\tail";
+    let parts = vec![SecureVec::from(credential.as_bytes())];
+    let escaped = format!("{credential:?}");
+    assert_eq!(userinfo::scrub(&escaped, &parts, true), "\"***\"");
+    assert_eq!(userinfo::scrub(credential, &parts, false), "***");
 }
