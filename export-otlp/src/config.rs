@@ -43,3 +43,21 @@ impl std::fmt::Debug for OtlpSettings {
             .finish()
     }
 }
+
+/// serde's words for `e`, without the ` at line L column C` and input fragment sonic-rs appends: the
+/// refusal is one line the host prefixes with the instance, and the fragment would echo the bag and
+/// any credential its url carries.
+pub(crate) fn words(e: &sonic_rs::Error) -> String {
+    let text = e.to_string();
+    if e.line() == 0 {
+        return text;
+    }
+    let position = format!(" at line {} column {}", e.line(), e.column());
+    text.match_indices(&position)
+        .map(|(at, _)| at)
+        .find(|&at| {
+            let rest = &text[at + position.len()..];
+            rest.is_empty() || rest.starts_with("\n\n\t")
+        })
+        .map_or_else(|| text.clone(), |at| text[..at].to_owned())
+}
