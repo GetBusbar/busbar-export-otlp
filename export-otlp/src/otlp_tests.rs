@@ -638,3 +638,20 @@ fn the_settings_schema_states_url_as_a_plain_required_string() {
         assert!(parsed(bad.to_string().as_bytes()).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn a_settings_refusal_never_echoes_the_bag() {
+    for bag in [
+        &br#"{"url":"https://u:S3CR@h/"x"#[..],
+        br#"{"url":"https://u:S3CR@h/","x":1}"#,
+        br#"{"url":"https://u:S3CR@h/","url":2}"#,
+    ] {
+        let fail = parsed(bag).expect_err("refused");
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        let text = fail.text();
+        assert!(text.starts_with("settings: "), "{text}");
+        assert!(!text.contains("S3CR"), "the refusal echoes the bag: {text}");
+        assert!(!text.contains('\n'), "the refusal is one line: {text}");
+        assert!(!text.contains(" at line "), "{text}");
+    }
+}
