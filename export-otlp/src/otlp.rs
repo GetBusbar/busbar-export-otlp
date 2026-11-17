@@ -29,7 +29,6 @@ use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{Reply, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::Export;
-use zeroize::Zeroize;
 
 use crate::{
     carries_userinfo, log_target, proto, scrub, secret_parts, split_credentials, OtlpSettings,
@@ -106,7 +105,7 @@ pub(crate) struct Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.collector.zeroize();
+        crate::owners::wipe(&mut self.collector);
     }
 }
 

@@ -315,7 +315,6 @@ dependencies = [
  "sonic-rs",
  "tar",
  "url",
- "zeroize",
 ]
 
 [[package]]

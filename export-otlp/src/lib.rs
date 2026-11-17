@@ -47,7 +47,6 @@ pub(crate) use config::OtlpSettings;
 use mask::mask_url;
 use url::Position;
 use userinfo::{ambiguous_url as ambiguous_words, basic_authorization, cut_userinfo};
-use zeroize::Zeroize;
 
 pub use otlp::{Otlp, ERRORS, PLUGIN};
 
@@ -106,15 +105,12 @@ pub(crate) fn log_target(url: &str) -> String {
 /// query, fragment, password and username, each also percent-decoded; longest first. Each part is
 /// wiped when the list is.
 pub(crate) fn secret_parts(url: &str) -> Vec<SecureVec> {
-    let (mut clean, unused_authorization) = split_credentials(url);
+    let (clean, unused_authorization) = split_credentials(url);
     drop(unused_authorization);
     let mut parts: Vec<SecureVec> = Vec::with_capacity(8);
     parts.push(SecureVec::from(url.as_bytes()));
-    let mut masked = mask_url(url);
-    parts.push(SecureVec::from(masked.as_bytes()));
-    masked.zeroize();
-    parts.push(SecureVec::from(clean.as_bytes()));
-    clean.zeroize();
+    parts.push(SecureVec::from(mask_url(url).into_bytes()));
+    parts.push(SecureVec::from(clean.into_bytes()));
     if let Ok(u) = parsed_url(url) {
         if !matches!(u.path(), "" | "/" | OTLP_TRACES_PATH) {
             parts.push(SecureVec::from(u.path().as_bytes()));
