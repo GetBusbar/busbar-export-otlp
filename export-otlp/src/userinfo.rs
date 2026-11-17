@@ -4,11 +4,12 @@
 //! A CONFIGURED URL'S CREDENTIAL, KEPT TO ITS ONE USE: the userinfo of the operator's `url` becomes an
 //! `Authorization: Basic` header value and leaves the URL; every piece of the URL that can carry a
 //! credential is cut from foreign text (a collector's reply) before a line carries it. Every
-//! intermediate that holds a credential is a `Zeroizing` buffer, wiped when it drops.
+//! intermediate that holds a credential is a `SecureVec` buffer, wiped when it drops.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use zeroize::{Zeroize, Zeroizing};
+use busbar_plugin_abi::secure::SecureVec;
+use std::io::Write as _;
 
 /// What a cut part reads as.
 const CUT: &str = "***";
@@ -16,14 +17,14 @@ const CUT: &str = "***";
 /// `%XX` (two hex digits, either case) decoded to its octet; any other byte, a `%` not followed by two
 /// hex digits included, stays as it is. A `+` is not a space.
 #[must_use]
-pub(crate) fn percent_decode(s: &[u8]) -> Zeroizing<Vec<u8>> {
+pub(crate) fn percent_decode(s: &[u8]) -> SecureVec {
     let hex = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     };
-    let mut out = Zeroizing::new(Vec::with_capacity(s.len()));
+    let mut out = SecureVec::with_capacity(s.len()).expect("percent-decoded credential allocation");
     let mut i = 0;
     while let Some(&c) = s.get(i) {
         if c == b'%' {
@@ -31,12 +32,12 @@ pub(crate) fn percent_decode(s: &[u8]) -> Zeroizing<Vec<u8>> {
                 s.get(i + 1).copied().and_then(hex),
                 s.get(i + 2).copied().and_then(hex),
             ) {
-                out.push((hi << 4) | lo);
+                out.extend_from_slice(&[(hi << 4) | lo]);
                 i += 3;
                 continue;
             }
         }
-        out.push(c);
+        out.extend_from_slice(&[c]);
         i += 1;
     }
     out
@@ -47,10 +48,7 @@ pub(crate) fn percent_decode(s: &[u8]) -> Zeroizing<Vec<u8>> {
 /// holds a `:` (no Basic credential can carry it) or the userinfo is empty. A missing password is an
 /// empty one.
 #[must_use]
-pub(crate) fn basic_authorization(
-    username: &str,
-    password: Option<&str>,
-) -> Option<Zeroizing<String>> {
+pub(crate) fn basic_authorization(username: &str, password: Option<&str>) -> Option<SecureVec> {
     let username = percent_decode(username.as_bytes());
     if username.contains(&b':') {
         return None;
@@ -60,13 +58,18 @@ pub(crate) fn basic_authorization(
         return None;
     }
     let pass: &[u8] = password.as_ref().map_or(&[][..], |p| &p[..]);
-    let mut user_pass = Zeroizing::new(Vec::with_capacity(username.len() + 1 + pass.len()));
+    let mut user_pass = SecureVec::with_capacity(username.len() + 1 + pass.len())
+        .expect("Basic credential allocation");
     user_pass.extend_from_slice(&username);
-    user_pass.push(b':');
+    user_pass.extend_from_slice(b":");
     user_pass.extend_from_slice(pass);
-    let mut encoded = STANDARD.encode(&*user_pass);
-    let value = Zeroizing::new(format!("Basic {encoded}"));
-    encoded.zeroize();
+    let encoded_length =
+        base64::encoded_len(user_pass.len(), true).expect("Basic credential length");
+    let mut value = SecureVec::zeroed(6 + encoded_length);
+    value[..6].copy_from_slice(b"Basic ");
+    STANDARD
+        .encode_slice(&user_pass, &mut value[6..])
+        .expect("exact Basic credential output length");
     Some(value)
 }
 
@@ -111,47 +114,74 @@ pub(crate) fn ambiguous_url(shown: &str, from_path: &str) -> Option<String> {
 
 /// `parts` and each part percent-decoded (a credential written escaped may be echoed unescaped).
 #[must_use]
-pub(crate) fn and_decoded(mut parts: Vec<Zeroizing<String>>) -> Vec<Zeroizing<String>> {
+pub(crate) fn and_decoded(mut parts: Vec<SecureVec>) -> Vec<SecureVec> {
     let given = parts.len();
     parts.reserve(given);
     for at in 0..given {
-        let decoded = percent_decode(parts[at].as_bytes());
-        parts.push(Zeroizing::new(
-            String::from_utf8_lossy(&decoded).into_owned(),
-        ));
+        let decoded = percent_decode(&parts[at]);
+        parts.push(lossy_text(&decoded));
     }
     parts
 }
 
-/// `text` with every occurrence of each of `parts` replaced by `***`, longest part first so a
-/// part that is a prefix of another never leaves the rest of it showing. With `quoted`, each part is
-/// also cut in its `{:?}` spelling (a message that will be written quoted).
+/// Borrow text that was constructed from UTF-8 without transferring its secure owner.
+pub(crate) fn text(bytes: &SecureVec) -> &str {
+    std::str::from_utf8(bytes).expect("credential text is UTF-8")
+}
+
+/// String::from_utf8_lossy's replacement semantics, written directly into guarded storage.
+pub(crate) fn lossy_text(mut bytes: &[u8]) -> SecureVec {
+    let mut out = SecureVec::new();
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(_) => {
+                out.extend_from_slice(bytes);
+                return out;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                out.extend_from_slice(&bytes[..valid]);
+                out.extend_from_slice("\u{fffd}".as_bytes());
+                match error.error_len() {
+                    Some(len) => bytes = &bytes[valid + len..],
+                    None => return out,
+                }
+            }
+        }
+    }
+}
+
+/// `text` with every occurrence of each part replaced by `***`, longest first so a prefix never
+/// leaves its suffix showing. With `quoted`, also cut the interior of each part's Debug spelling.
 #[must_use]
-pub(crate) fn scrub(text: &str, parts: &[String], quoted: bool) -> String {
-    let mut needles: Vec<Zeroizing<String>> = Vec::with_capacity(parts.len() * 2);
+pub(crate) fn scrub(input: &str, parts: &[SecureVec], quoted: bool) -> String {
+    let mut needles: Vec<SecureVec> = Vec::with_capacity(parts.len() * 2);
     for part in parts {
-        needles.push(Zeroizing::new(part.clone()));
+        needles.push(SecureVec::from(part.as_slice()));
         if quoted {
-            let escaped = format!("{part:?}");
-            needles.push(Zeroizing::new(escaped[1..escaped.len() - 1].to_string()));
+            let mut escaped = SecureVec::new();
+            write!(&mut escaped, "{:?}", text(part)).expect("quoted credential allocation");
+            escaped.truncate(escaped.len() - 1);
+            escaped.consume(1);
+            needles.push(escaped);
         }
     }
     needles.retain(|n| !n.is_empty());
     needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    needles.dedup();
-    let mut out = Zeroizing::new(text.to_string());
+    needles.dedup_by(|a, b| a.as_slice() == b.as_slice());
+    let mut out = SecureVec::from(input.as_bytes());
     for needle in &needles {
-        if out.contains(needle.as_str()) {
-            let mut cut = Zeroizing::new(String::with_capacity(out.len()));
+        if text(&out).contains(text(needle)) {
+            let mut cut = SecureVec::new();
             let mut from = 0;
-            for (at, _) in out.match_indices(needle.as_str()) {
-                cut.push_str(&out[from..at]);
-                cut.push_str(CUT);
+            for (at, _) in text(&out).match_indices(text(needle)) {
+                cut.extend_from_slice(&out[from..at]);
+                cut.extend_from_slice(CUT.as_bytes());
                 from = at + needle.len();
             }
-            cut.push_str(&out[from..]);
+            cut.extend_from_slice(&out[from..]);
             out = cut;
         }
     }
-    std::mem::take(&mut *out)
+    text(&out).to_string()
 }

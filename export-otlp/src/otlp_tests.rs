@@ -30,7 +30,7 @@ fn fetched(status: u16, body: Vec<u8>) -> Result<Fetched, NeedErr> {
     Ok(Fetched {
         status,
         headers: Vec::new(),
-        body,
+        body: SecureVec::from(body),
     })
 }
 

@@ -42,11 +42,12 @@ mod owners;
 pub(crate) mod proto;
 mod userinfo;
 
+use busbar_plugin_abi::secure::SecureVec;
 pub(crate) use config::OtlpSettings;
 use mask::mask_url;
 use url::Position;
 use userinfo::{ambiguous_url as ambiguous_words, basic_authorization, cut_userinfo};
-use zeroize::Zeroizing;
+use zeroize::Zeroize;
 
 pub use otlp::{Otlp, ERRORS, PLUGIN};
 
@@ -104,40 +105,42 @@ pub(crate) fn log_target(url: &str) -> String {
 /// as written and masked ([`mask_url`]), the URL without userinfo, its path (unless OTLP's own),
 /// query, fragment, password and username, each also percent-decoded; longest first. Each part is
 /// wiped when the list is.
-pub(crate) fn secret_parts(url: &str) -> Vec<String> {
-    let (clean, unused_authorization) = split_credentials(url);
+pub(crate) fn secret_parts(url: &str) -> Vec<SecureVec> {
+    let (mut clean, unused_authorization) = split_credentials(url);
     drop(unused_authorization);
-    let mut parts: Vec<Zeroizing<String>> = Vec::with_capacity(8);
-    parts.push(Zeroizing::new(url.to_string()));
-    parts.push(Zeroizing::new(mask_url(url)));
-    parts.push(Zeroizing::new(clean));
+    let mut parts: Vec<SecureVec> = Vec::with_capacity(8);
+    parts.push(SecureVec::from(url.as_bytes()));
+    let mut masked = mask_url(url);
+    parts.push(SecureVec::from(masked.as_bytes()));
+    masked.zeroize();
+    parts.push(SecureVec::from(clean.as_bytes()));
+    clean.zeroize();
     if let Ok(u) = parsed_url(url) {
         if !matches!(u.path(), "" | "/" | OTLP_TRACES_PATH) {
-            parts.push(Zeroizing::new(u.path().to_string()));
+            parts.push(SecureVec::from(u.path().as_bytes()));
         }
         if let Some(q) = u.query().filter(|q| !q.is_empty()) {
-            parts.push(Zeroizing::new(q.to_string()));
+            parts.push(SecureVec::from(q.as_bytes()));
         }
         if let Some(fragment) = u.fragment().filter(|fragment| !fragment.is_empty()) {
-            parts.push(Zeroizing::new(fragment.to_string()));
+            parts.push(SecureVec::from(fragment.as_bytes()));
         }
         if let Some(p) = u.password() {
-            parts.push(Zeroizing::new(p.to_string()));
+            parts.push(SecureVec::from(p.as_bytes()));
         }
-        parts.push(Zeroizing::new(u.username().to_string()));
+        parts.push(SecureVec::from(u.username().as_bytes()));
     }
     let mut parts = userinfo::and_decoded(parts);
     parts.retain(|p| !p.is_empty());
     parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    parts.dedup();
-    // Handed to the run, which wipes its secrets on drop.
-    parts.into_iter().map(|part| part.to_string()).collect()
+    parts.dedup_by(|a, b| a.as_slice() == b.as_slice());
+    parts
 }
 
 /// `text` (a collector's words, which may quote the target) with each of `parts` ([`secret_parts`])
 /// replaced by `***`.
 #[must_use]
-pub(crate) fn scrub(text: &str, parts: &[String]) -> String {
+pub(crate) fn scrub(text: &str, parts: &[SecureVec]) -> String {
     userinfo::scrub(text, parts, false)
 }
 
@@ -162,12 +165,11 @@ fn unparsed_target(url: &str) -> String {
 /// `<scheme>:***` ([`unparsed_target`]): the parser's host of an ambiguous url is the front of the
 /// credential, so no part of the text is echoed.
 pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
-    let from_path = Zeroizing::new(match parsed_url(url) {
-        Ok(parsed) => parsed[Position::BeforePath..].to_string(),
-        Err(_) if url.contains('@') => "@".to_string(),
-        Err(_) => return None,
-    });
-    ambiguous_words(&unparsed_target(url), &from_path)
+    match parsed_url(url) {
+        Ok(parsed) => ambiguous_words(&unparsed_target(url), &parsed[Position::BeforePath..]),
+        Err(_) if url.contains('@') => ambiguous_words(&unparsed_target(url), "@"),
+        Err(_) => None,
+    }
 }
 
 /// Split any userinfo OUT of `endpoint`: `(the endpoint without it, Some(Authorization: Basic
@@ -175,7 +177,7 @@ pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
 /// carries none or is not a URL. A userinfo no Basic credential can carry (a username holding a
 /// `:`, `%3A`) is cut all the same, with no `Authorization`: `(the endpoint without it, None)`.
 /// What the request carries never holds the secret in its URL.
-pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<Zeroizing<String>>) {
+pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     let Ok(parsed) = parsed_url(endpoint) else {
         return (cut_userinfo(endpoint, ""), None);
     };

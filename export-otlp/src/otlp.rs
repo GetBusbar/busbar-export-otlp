@@ -27,8 +27,9 @@ use busbar_plugin_abi::need::need::{fetch, Fetch, Fetched, NeedErr};
 use busbar_plugin_abi::need::{egress, ChainBytes, TrustHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::Export;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::{
     carries_userinfo, log_target, proto, scrub, secret_parts, split_credentials, OtlpSettings,
@@ -97,18 +98,15 @@ pub(crate) struct Endpoint {
     /// states as the FETCH endpoint.
     pub(crate) collector: String,
     /// The `Authorization` the settings' userinfo became, if it carried one.
-    authorization: Option<Zeroizing<String>>,
+    authorization: Option<SecureVec>,
     /// The parts of the settings' URL cut from a collector's text before it is logged
     /// ([`secret_parts`]).
-    pub(crate) secrets: Vec<String>,
+    pub(crate) secrets: Vec<SecureVec>,
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.collector.zeroize();
-        for part in &mut self.secrets {
-            part.zeroize();
-        }
     }
 }
 
@@ -135,10 +133,10 @@ impl Endpoint {
         let mut notes = Vec::new();
 
         if let Some(value) = &authorization {
-            if let Some(token) = value.strip_prefix("Basic ") {
-                secrets.push(token.to_string());
+            if let Some(token) = value.strip_prefix(b"Basic ") {
+                secrets.push(SecureVec::from(token));
             }
-            secrets.push(value.to_string());
+            secrets.push(SecureVec::from(value.as_slice()));
         } else if carries_userinfo(&settings.url) {
             notes.push(Note::new(
                 level::WARN,
@@ -165,7 +163,7 @@ impl Endpoint {
     pub(crate) fn headers(&self) -> Vec<(&str, &[u8])> {
         let mut fields: Vec<(&str, &[u8])> = vec![(CONTENT_TYPE_FIELD, CONTENT_TYPE.as_bytes())];
         if let Some(authorization) = &self.authorization {
-            fields.push((AUTHORIZATION_FIELD, authorization.as_bytes()));
+            fields.push((AUTHORIZATION_FIELD, authorization.as_slice()));
         }
         fields
     }
@@ -310,7 +308,7 @@ impl Otlp {
 
 /// The lines a delivered 2xx's reply writes: a `partial_success` the collector reported (a rejection,
 /// a warning, a negative count), or a reply that is not a valid protobuf response.
-fn partial_success(shown: &str, secrets: &[String], reply: &Fetched, notes: &mut Vec<Note>) {
+fn partial_success(shown: &str, secrets: &[SecureVec], reply: &Fetched, notes: &mut Vec<Note>) {
     let partial = match proto::collector_response(&reply.body) {
         Ok(partial) => partial,
         Err(decode) => {
