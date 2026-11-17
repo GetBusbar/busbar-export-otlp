@@ -414,8 +414,12 @@ pub(crate) fn batch_body(batch: &[u8]) -> Batched {
 /// The settings as [`OtlpSettings`], or the one refusal `check` and `open` both give: serde's words,
 /// a url that is not `http://` or `https://`, or an ambiguous credential-bearing url.
 pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
-    let settings = OtlpSettings::parse(bag)
-        .map_err(|error| Fail::refused_because(refused::R_CONFIG, format!("settings: {error}")))?;
+    let settings = OtlpSettings::parse(bag).map_err(|error| {
+        Fail::refused_because(
+            refused::R_CONFIG,
+            format!("settings: {}", crate::config::words(&error)),
+        )
+    })?;
     if let Some(refusal) = crate::ambiguous_url(&settings.url) {
         return Err(Fail::refused_because(refused::R_CONFIG, refusal));
     }
