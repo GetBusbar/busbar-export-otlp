@@ -52,9 +52,6 @@ pub use otlp::{Otlp, ERRORS, PLUGIN};
 
 /// The plugin's canonical name.
 pub const NAME: &str = "busbar-export-otlp";
-/// The module name an `export:` instance names it by (a former name the stamp carries).
-pub const ALIAS: &str = "otlp";
-
 /// OTLP/HTTP's binary protobuf encoding.
 pub(crate) const CONTENT_TYPE: &str = "application/x-protobuf";
 /// The OTLP/HTTP traces path (the specification's default), kept in a log line: it is not a secret.
