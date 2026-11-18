@@ -5,7 +5,7 @@
 //!   driver body <batch.jsonl> <out.bin>      write the OTLP request body the sink builds
 //!   driver send <url> <batch.jsonl>          POST it with the sink's own headers and target
 //!
-//! Records that are no span are skipped, by the sink's own splitting (`otlp::batch_body`). Exit 0
+//! Records that are no span are skipped, by the sink's own reading of the records (`otlp::batch_body`). Exit 0
 //! iff the collector answered 2xx (send) or a body was built (body). The sink's `Endpoint`
 //! supplies the URL and headers, so what is sent is what the sink would send; only the host's
 //! FETCH is replaced by a plain HTTP/1.1 client.
@@ -16,8 +16,17 @@ use std::net::TcpStream;
 use crate::otlp::{batch_body, Endpoint};
 use crate::OtlpSettings;
 
+/// The request the sink builds for the JSON lines of a batch file: each non-blank line is one record, as the host
+/// writes a delivered batch.
 fn body(batch: &[u8]) -> Vec<u8> {
-    batch_body(batch).body.expect("the batch holds no span")
+    let lines = batch
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace));
+    let records = crate::tests::records(lines);
+    batch_body(&records)
+        .expect("records")
+        .body
+        .expect("the batch holds no span")
 }
 
 #[test]
