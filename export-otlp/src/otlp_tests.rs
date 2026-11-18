@@ -383,6 +383,22 @@ fn a_batch_is_split_into_its_span_lines() {
     }
 }
 
+/// PIN, written before the batch is read as records: the request body three span lines make, as hex (the same
+/// constant is `PINNED_REQUEST_HEX` in `tests/records.rs`, through a whole delivery).
+const PINNED_REQUEST_HEX: &str = "0acb010a1a0a180a0c736572766963652e6e616d6512080a0662757362617212ac010a080a0662757362617212340a1000000000000000000000000000000001120800000000000000012a027331300139e80300000000000041d00700000000000012340a1000000000000000000000000000000002120800000000000000022a027332300139e80300000000000041d00700000000000012340a1000000000000000000000000000000003120800000000000000032a027333300139e80300000000000041d007000000000000";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn pinned_request_bytes_of_a_clean_batch() {
+    let batch: String = (1..=3).map(|n| format!("{}\n", line(n))).collect();
+    let made = batch_body(batch.as_bytes());
+    assert_eq!(made.lines, 3);
+    assert_eq!(hex(&made.body.expect("a body")), PINNED_REQUEST_HEX);
+}
+
 /// A `traces` line for the span with id `n`.
 fn line(n: u64) -> String {
     format!(
