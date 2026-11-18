@@ -34,11 +34,29 @@ pub(crate) fn base64(input: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(input)
 }
 
+/// A delivered batch as the host writes it: one generic `TEXT` record per line, the body exactly the line.
+pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut batch = Vec::new();
+    for line in lines {
+        batch.extend_from_slice(&1u16.to_le_bytes());
+        batch.extend_from_slice(&[0, 0]);
+        batch.extend_from_slice(
+            &u32::try_from(line.len())
+                .expect("a short line")
+                .to_le_bytes(),
+        );
+        batch.extend_from_slice(line);
+        batch.resize(batch.len().next_multiple_of(8), 0);
+    }
+    batch
+}
+
 /// The request the sink's one pipeline ([`otlp::batch_body`]) builds for `records`, each its own
-/// JSON line, as the host hands a `traces` batch.
+/// record, as the host hands a `traces` batch.
 fn export_request<'a>(records: impl IntoIterator<Item = &'a serde_json::Value>) -> Option<Vec<u8>> {
-    let batch: String = records.into_iter().map(|r| format!("{r}\n")).collect();
-    otlp::batch_body(batch.as_bytes()).body
+    let lines: Vec<String> = records.into_iter().map(ToString::to_string).collect();
+    let batch = self::records(lines.iter().map(String::as_bytes));
+    otlp::batch_body(&batch).expect("records").body
 }
 
 /// Whether the sink takes `record` as a span (it has a usable span identity).
