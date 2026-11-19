@@ -9,7 +9,6 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_plugin_abi::secure::SecureVec;
-use std::io::Write as _;
 
 /// What a cut part reads as.
 const CUT: &str = "***";
@@ -151,30 +150,17 @@ pub(crate) fn lossy_text(mut bytes: &[u8]) -> SecureVec {
     }
 }
 
-/// `text` with every occurrence of each part replaced by `***`, longest first so a prefix never
-/// leaves its suffix showing. With `quoted`, also cut the interior of each part's Debug spelling.
+/// `input` (a collector's words, which may quote the target) with every occurrence of each of
+/// `parts` replaced by `***`. The parts are a credential-bearing URL's own
+/// (`crate::secret_parts`): none empty, longest first so a prefix never leaves its suffix showing.
 #[must_use]
-pub(crate) fn scrub(input: &str, parts: &[SecureVec], quoted: bool) -> String {
-    let mut needles: Vec<SecureVec> = Vec::with_capacity(parts.len() * 2);
-    for part in parts {
-        needles.push(SecureVec::from(part.as_slice()));
-        if quoted {
-            let mut escaped = SecureVec::new();
-            write!(&mut escaped, "{:?}", text(part)).expect("quoted credential allocation");
-            escaped.truncate(escaped.len() - 1);
-            escaped.consume(1);
-            needles.push(escaped);
-        }
-    }
-    needles.retain(|n| !n.is_empty());
-    needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    needles.dedup_by(|a, b| a.as_slice() == b.as_slice());
+pub(crate) fn scrub(input: &str, parts: &[SecureVec]) -> String {
     let mut out = SecureVec::from(input.as_bytes());
-    for needle in &needles {
-        if text(&out).contains(text(needle)) {
+    for needle in parts.iter().map(text) {
+        if text(&out).contains(needle) {
             let mut cut = SecureVec::new();
             let mut from = 0;
-            for (at, _) in text(&out).match_indices(text(needle)) {
+            for (at, _) in text(&out).match_indices(needle) {
                 cut.extend_from_slice(&out[from..at]);
                 cut.extend_from_slice(CUT.as_bytes());
                 from = at + needle.len();

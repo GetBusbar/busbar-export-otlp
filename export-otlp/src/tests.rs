@@ -34,6 +34,12 @@ pub(crate) fn base64(input: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(input)
 }
 
+/// The parts an endpoint cuts from foreign text for `url`, as `Endpoint::of` asks for them.
+fn secret_parts(url: &str) -> Vec<SecureVec> {
+    let (clean, authorization) = split_credentials(url);
+    super::secret_parts(url, &clean, authorization.as_deref())
+}
+
 /// A delivered batch as the host writes it: one generic `TEXT` record per line, the body exactly the line.
 pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut batch = Vec::new();
@@ -945,13 +951,4 @@ fn guarded_lossy_text_matches_utf8_replacement_boundaries() {
             String::from_utf8_lossy(bytes)
         );
     }
-}
-
-#[test]
-fn quoted_scrub_scratch_keeps_debug_escape_semantics() {
-    let credential = "quoted\n\"credential\\tail";
-    let parts = vec![SecureVec::from(credential.as_bytes())];
-    let escaped = format!("{credential:?}");
-    assert_eq!(userinfo::scrub(&escaped, &parts, true), "\"***\"");
-    assert_eq!(userinfo::scrub(credential, &parts, false), "***");
 }
