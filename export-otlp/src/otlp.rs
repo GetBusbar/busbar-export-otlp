@@ -18,7 +18,7 @@
 //!   declares no `M_CONFIRM`.
 
 use std::borrow::Cow;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use busbar_plugin_abi::export::{self, Ack};
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
@@ -26,7 +26,7 @@ use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::need::{fetch, Fetch, Fetched, NeedErr};
 use busbar_plugin_abi::need::{egress, ChainBytes, TrustHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::Export;
 
@@ -127,16 +127,11 @@ impl Endpoint {
     /// can carry is cut from the collector all the same, and a warn line says its exports go without it.
     pub(crate) fn of(settings: &OtlpSettings) -> (Self, Vec<Note>) {
         let (collector, authorization) = split_credentials(&settings.url);
-        let mut secrets = secret_parts(&settings.url);
+        let secrets = secret_parts(&settings.url, &collector, authorization.as_deref());
         let shown = log_target(&settings.url);
         let mut notes = Vec::new();
 
-        if let Some(value) = &authorization {
-            if let Some(token) = value.strip_prefix(b"Basic ") {
-                secrets.push(SecureVec::from(token));
-            }
-            secrets.push(SecureVec::from(value.as_slice()));
-        } else if carries_userinfo(&settings.url) {
+        if authorization.is_none() && carries_userinfo(&settings.url) {
             notes.push(Note::new(
                 level::WARN,
                 0,
@@ -159,12 +154,26 @@ impl Endpoint {
 
     /// The request's header fields: the plain `content-type`, then the `Authorization` the
     /// settings' userinfo became, when it carried one.
-    pub(crate) fn headers(&self) -> Vec<(&str, &[u8])> {
-        let mut fields: Vec<(&str, &[u8])> = vec![(CONTENT_TYPE_FIELD, CONTENT_TYPE.as_bytes())];
-        if let Some(authorization) = &self.authorization {
-            fields.push((AUTHORIZATION_FIELD, authorization.as_slice()));
-        }
-        fields
+    pub(crate) fn headers(&self) -> Headers<'_> {
+        let authorization = self.authorization.as_deref();
+        Headers(
+            [
+                (CONTENT_TYPE_FIELD, CONTENT_TYPE.as_bytes()),
+                (AUTHORIZATION_FIELD, authorization.unwrap_or_default()),
+            ],
+            1 + usize::from(authorization.is_some()),
+        )
+    }
+}
+
+/// A request's header fields, held in place: the first one or both of two.
+pub(crate) struct Headers<'a>([(&'a str, &'a [u8]); 2], usize);
+
+impl<'a> std::ops::Deref for Headers<'a> {
+    type Target = [(&'a str, &'a [u8])];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0[..self.1]
     }
 }
 
@@ -193,22 +202,34 @@ pub(crate) struct Settled {
 /// One opened instance: its endpoint and whether the host's first answer admitted it.
 pub struct Otlp {
     endpoint: Endpoint,
-    /// Whether this instance takes spans, once the host's first answer settled it.
-    admitted: Mutex<Option<bool>>,
+    /// Whether this instance takes spans: [`UNSETTLED`] until the host's first answer makes it
+    /// [`ADMITTED`] or [`REFUSED`].
+    admitted: AtomicU8,
 }
+
+const UNSETTLED: u8 = 0;
+const ADMITTED: u8 = 1;
+const REFUSED: u8 = 2;
 
 impl Otlp {
     pub(crate) fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
-            admitted: Mutex::new(None),
+            admitted: AtomicU8::new(UNSETTLED),
         }
     }
 
     /// Whether the host refused this instance's exports: its connector refused the first one (the
     /// egress class's verdict on the target).
     pub(crate) fn refused(&self) -> bool {
-        *self.admitted.lock().unwrap_or_else(PoisonError::into_inner) == Some(false)
+        self.admitted.load(Ordering::Relaxed) == REFUSED
+    }
+
+    /// Settles an unsettled instance as `verdict`; whether this call was the one that did.
+    fn settled_as(&self, verdict: u8) -> bool {
+        self.admitted
+            .compare_exchange(UNSETTLED, verdict, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// The answer a refused instance gives every batch.
@@ -227,22 +248,8 @@ impl Otlp {
         let shown = self.endpoint.shown.as_str();
         let secrets = self.endpoint.secrets.as_slice();
         let mut notes = Vec::new();
-        let announcement = {
-            let mut admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
-            match (result, *admitted) {
-                (Err(NeedErr::Denied), None) => {
-                    *admitted = Some(false);
-                    Some(false)
-                }
-                (Ok(_), None) => {
-                    *admitted = Some(true);
-                    Some(true)
-                }
-                _ => None,
-            }
-        };
-        match (announcement, result) {
-            (Some(false), Err(error)) => {
+        match result {
+            Err(error @ NeedErr::Denied) if self.settled_as(REFUSED) => {
                 notes.push(Note::new(
                     level::ERROR,
                     DISABLED,
@@ -256,7 +263,7 @@ impl Otlp {
                     answer: Err(Self::disabled()),
                 };
             }
-            (Some(true), _) => notes.push(Note::new(
+            Ok(_) if self.settled_as(ADMITTED) => notes.push(Note::new(
                 level::INFO,
                 0,
                 format!("endpoint={shown} OTLP tracing enabled"),
@@ -371,17 +378,53 @@ pub(crate) struct Batched {
     pub(crate) notes: Vec<Note>,
 }
 
-/// The OTLP request a JSON-lines batch makes, each line that is no span skipped: the one pipeline
-/// from a `traces` batch to its request (a record encodes through [`proto::Batch`]).
-pub(crate) fn batch_body(batch: &[u8]) -> Batched {
+/// Why a delivered batch cannot be read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Unreadable {
+    /// A record head or body that does not lie inside the batch.
+    Framing,
+    /// A record that is not generic `TEXT` (the tag is given).
+    Tag(u16),
+}
+
+impl Unreadable {
+    /// The refusal `deliver` answers: the batch is the host's, and nothing of it was sent.
+    pub(crate) fn fail(self) -> Fail {
+        match self {
+            Unreadable::Framing => Fail::refused_because(
+                refused::R_INVALID,
+                "a delivered batch is one TEXT record per line; its records do not frame",
+            ),
+            Unreadable::Tag(found) => Fail::refused_because(
+                refused::R_INVALID,
+                format!(
+                    "a delivered batch is one TEXT record per line; found record tag {found:#06x}"
+                ),
+            ),
+        }
+    }
+}
+
+/// The OTLP request a delivered batch makes: one generic `TEXT` record per line, the body exactly the line
+/// (busbar-ports `codec::export`, ruling p3-1), read in place, each line that is no span skipped. A newline
+/// byte inside a record is part of that record. Every record counts as a line of the batch (the answer accepts
+/// a prefix of the host's lines); a blank one is nothing to skip and is not logged. A record that is not
+/// `TEXT`, or that does not frame, refuses the whole batch: nothing has been sent.
+///
+/// The one pipeline from a `traces` batch to its request (a record encodes through [`proto::Batch`]).
+pub(crate) fn batch_body(batch: &[u8]) -> Result<Batched, Unreadable> {
     let mut request = proto::Batch::default();
     let (mut not_json, mut no_identity, mut lines) = (0usize, 0usize, 0u64);
-    for line in batch
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-    {
+    for read in Records::new(batch) {
+        let record = read.map_err(|_| Unreadable::Framing)?;
+        if record.tag != tag::TEXT {
+            return Err(Unreadable::Tag(record.tag));
+        }
         lines += 1;
-        match request.push_line(line) {
+        if record.body.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match request.push_line(record.body) {
             proto::Line::Span => {}
             proto::Line::NotJson => not_json += 1,
             proto::Line::NoIdentity => no_identity += 1,
@@ -404,11 +447,11 @@ pub(crate) fn batch_body(batch: &[u8]) -> Batched {
             ),
         ));
     }
-    Batched {
+    Ok(Batched {
         body: request.finish(),
         lines,
         notes,
-    }
+    })
 }
 
 /// The settings as [`OtlpSettings`], or the one refusal `check` and `open` both give: serde's words,
@@ -494,7 +537,7 @@ impl Export for Otlp {
         if self.refused() {
             return Err(Self::disabled());
         }
-        let batched = batch.with(batch_body);
+        let batched = batch.with(batch_body).map_err(Unreadable::fail)?;
         for note in &batched.notes {
             note.emit(h);
         }

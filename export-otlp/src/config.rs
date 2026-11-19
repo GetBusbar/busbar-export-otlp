@@ -11,7 +11,7 @@ use serde::Deserialize;
 /// `settings:` of an `export.<name>.module: otlp` instance. Its `Debug` names the url as every line
 /// the sink writes names it: userinfo, a non-OTLP path and the query masked. It is not `Serialize`:
 /// the url can carry a credential. The url is wiped when the settings drop.
-#[derive(Deserialize, Clone, PartialEq)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpSettings {
     /// OTLP/HTTP traces endpoint URL (e.g. `http://localhost:4318/v1/traces`) — REQUIRED. When an
@@ -48,16 +48,15 @@ impl std::fmt::Debug for OtlpSettings {
 /// refusal is one line the host prefixes with the instance, and the fragment would echo the bag and
 /// any credential its url carries.
 pub(crate) fn words(e: &sonic_rs::Error) -> String {
-    let text = e.to_string();
+    let mut text = e.to_string();
     if e.line() == 0 {
         return text;
     }
     let position = format!(" at line {} column {}", e.line(), e.column());
-    text.match_indices(&position)
-        .map(|(at, _)| at)
-        .find(|&at| {
-            let rest = &text[at + position.len()..];
-            rest.is_empty() || rest.starts_with("\n\n\t")
-        })
-        .map_or_else(|| text.clone(), |at| text[..at].to_owned())
+    let end = text.match_indices(&position).map(|(at, _)| at).find(|&at| {
+        let rest = &text[at + position.len()..];
+        rest.is_empty() || rest.starts_with("\n\n\t")
+    });
+    text.truncate(end.unwrap_or(text.len()));
+    text
 }

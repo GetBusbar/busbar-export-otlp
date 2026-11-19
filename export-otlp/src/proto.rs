@@ -10,16 +10,21 @@
 //! When a record carries a `span` object, `full_span` maps its nanosecond timestamps,
 //! events, status and typed attributes instead of the projected-field path.
 //!
-//! The request is written straight into one reused buffer from the parsed line ([`Batch`]), field
-//! by field in tag order with each proto3 default left out, which is the byte layout `prost`'s
-//! derive writes for these messages. Only the collector's reply is decoded with `prost`.
+//! The request is written straight into one buffer from the parsed line ([`Batch`]), field by field
+//! in tag order with each proto3 default left out, which is the byte layout `prost`'s derive writes
+//! for these messages. Only the collector's reply is decoded with `prost`.
 
 use prost::Message as _;
 
 use crate::doc::{Children, Doc, Kind, V};
 
-/// The OTLP resource's `service.name`, and the instrumentation scope's name.
-const SERVICE: &str = "busbar";
+/// `ResourceSpans.resource`, encoded: the resource whose one attribute is `service.name = busbar`.
+const RESOURCE: &[u8] = b"\x0a\x1a\x0a\x18\x0a\x0cservice.name\x12\x08\x0a\x06busbar";
+/// `ScopeSpans.scope`, encoded: the instrumentation scope named `busbar`.
+const SCOPE: &[u8] = b"\x0a\x08\x0a\x06busbar";
+/// The room a request's head takes at most: [`RESOURCE`], [`SCOPE`] and the tag and length of the
+/// two messages that hold them.
+const HEAD_ROOM: usize = RESOURCE.len() + SCOPE.len() + 2 * (1 + 10);
 /// The record fields that become span attributes, in the order they are written.
 const ATTRIBUTES: [&str; 6] = [
     field::POOL,
@@ -30,8 +35,6 @@ const ATTRIBUTES: [&str; 6] = [
     field::MODEL,
 ];
 
-/// OpenTelemetry semantic conventions: the resource's service identity attribute.
-const SERVICE_NAME_ATTRIBUTE: &str = "service.name";
 /// SI conversion from the host's projected epoch microseconds to OTLP nanoseconds.
 const NANOS_PER_MICROSECOND: u64 = 1_000;
 /// OTLP trace/v1 TraceId width. The host's u64 identity occupies its trailing bytes.
@@ -163,7 +166,6 @@ pub(crate) fn collector_response(
 }
 
 /// What one line of a batch was.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Line {
     /// A span, now in the request.
     Span,
@@ -173,13 +175,12 @@ pub(crate) enum Line {
     NoIdentity,
 }
 
-/// One batch becoming one request: the parsed line, the spans written so far, and the request.
+/// One batch becoming one request: the parsed line, and the request's spans written after
+/// [`HEAD_ROOM`] bytes, where the head goes once their length is known.
 #[derive(Default)]
 pub(crate) struct Batch {
     doc: Doc,
-    spans: Vec<u8>,
-    request: Vec<u8>,
-    count: usize,
+    out: Vec<u8>,
 }
 
 impl Batch {
@@ -191,8 +192,10 @@ impl Batch {
         let Some(record) = self.doc.root() else {
             return Line::NoIdentity;
         };
-        if span(&mut self.spans, record) {
-            self.count += 1;
+        if self.out.is_empty() {
+            self.out.resize(HEAD_ROOM, 0);
+        }
+        if span(&mut self.out, record) {
             Line::Span
         } else {
             Line::NoIdentity
@@ -201,30 +204,31 @@ impl Batch {
 
     /// The encoded `ExportTraceServiceRequest` carrying the spans taken, in order, or `None` when
     /// there are none: one resource (`service.name = busbar`), one scope (`busbar`), the spans.
-    pub(crate) fn finish(mut self) -> Option<Vec<u8>> {
-        if self.count == 0 {
+    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+        let mut out = self.out;
+        if out.len() <= HEAD_ROOM {
             return None;
         }
-        let text = string_len(SERVICE.len());
-        let key_value = string_len(SERVICE_NAME_ATTRIBUTE.len()) + framed_len(text);
-        let resource = framed_len(key_value);
-        let scope_spans = framed_len(text) + self.spans.len();
-        let resource_spans = framed_len(resource) + framed_len(scope_spans);
-
-        let out = &mut self.request;
-        out.reserve_exact(framed_len(resource_spans));
-        frame(out, fld::FIRST, resource_spans);
-        frame(out, fld::FIRST, resource);
-        frame(out, fld::FIRST, key_value);
-        string_field(out, fld::FIRST, SERVICE_NAME_ATTRIBUTE);
-        frame(out, fld::SECOND, text);
-        string_field(out, fld::FIRST, SERVICE);
-        frame(out, fld::SECOND, scope_spans);
-        frame(out, fld::FIRST, text);
-        string_field(out, fld::FIRST, SERVICE);
-        out.extend_from_slice(&self.spans);
-        Some(self.request)
+        // Back from the spans: the scope, the `ScopeSpans` that holds it and them, the resource,
+        // the `ResourceSpans` that holds it all.
+        let mut from = HEAD_ROOM - SCOPE.len();
+        out[from..HEAD_ROOM].copy_from_slice(SCOPE);
+        from = frame_before(&mut out, from, fld::SECOND);
+        out[from - RESOURCE.len()..from].copy_from_slice(RESOURCE);
+        from = frame_before(&mut out, from - RESOURCE.len(), fld::FIRST);
+        out.drain(..from);
+        Some(out)
     }
+}
+
+/// The tag and length of the message `field` whose body is `out[at..]`, written to end at `at`;
+/// where they start.
+fn frame_before(out: &mut [u8], at: usize, field: u32) -> usize {
+    let mut digits = [0u8; 10];
+    let width = varint_digits((out.len() - at) as u64, &mut digits);
+    out[at - width..at].copy_from_slice(&digits[..width]);
+    out[at - width - 1] = (field << 3 | WIRE_LEN) as u8;
+    at - width - 1
 }
 
 /// The span a record (or its full span record) makes, written to `out` as a `ScopeSpans.spans`
@@ -437,10 +441,18 @@ impl Name<'_> {
 }
 
 /// A `KeyValue` entry of an attribute list, as the host states it: a member `key` that is a string
-/// and a `value` that is not null. Anything else is skipped.
+/// and a `value` that is not null (the last of each, when the item repeats one). Anything else is
+/// skipped. The item's members are read once.
 fn entry(item: V<'_>) -> Option<(&str, V<'_>)> {
-    let key = item.get(span_record::KEY)?.as_str()?;
-    let value = item.get(span_record::VALUE)?;
+    let (mut key, mut value) = (None, None);
+    for member in item.children() {
+        match member.key() {
+            span_record::KEY => key = Some(member),
+            span_record::VALUE => value = Some(member),
+            _ => {}
+        }
+    }
+    let (key, value) = (key?.as_str()?, value?);
     (!value.is_null()).then_some((key, value))
 }
 
@@ -463,6 +475,14 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
     let Some(items) = list.and_then(V::array) else {
         return;
     };
+    // A bare name's `busbar.` and `busbar.original.` names can be taken only by a key of the list
+    // that is in Busbar's namespace already; a list with none (the usual one) is not searched.
+    let mut all = items;
+    let namespaced =
+        all.any(|item| entry(item).is_some_and(|(key, _)| key.starts_with(BUSBAR_NAMESPACE)));
+    // The bare keys met so far, each as one bit by a one-byte hash: a key whose bit is clear has no
+    // earlier namesake, so only a key whose bit is set is looked for among the entries before it.
+    let mut met = [0u64; 4];
     for item in items {
         let Some((key, value)) = entry(item) else {
             continue;
@@ -473,17 +493,24 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
         }
         // The names already given out are every qualified key of the list, and what each earlier
         // entry took: its bare name when nothing held it, else its `original` name.
+        let hash = key
+            .bytes()
+            .fold(0u8, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte));
+        let (word, bit) = (usize::from(hash >> 6), 1u64 << (hash & 63));
         let mut earlier = 0usize;
-        for before in items {
-            if before.index() == item.index() {
-                break;
-            }
-            if entry(before).is_some_and(|(taken, _)| taken == key) {
-                earlier += 1;
+        if met[word] & bit != 0 {
+            for before in items {
+                if before.index() == item.index() {
+                    break;
+                }
+                if entry(before).is_some_and(|(taken, _)| taken == key) {
+                    earlier += 1;
+                }
             }
         }
+        met[word] |= bit;
         let bare = Name::Busbar(key);
-        let qualified = names_taken(items, &bare);
+        let qualified = namespaced && names_taken(items, &bare);
         if !qualified && earlier == 0 {
             attribute(out, field, &bare, value);
             continue;
@@ -492,7 +519,7 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
         let mut skip = if qualified { earlier } else { earlier - 1 };
         let mut times = 0usize;
         loop {
-            if !names_taken(items, &Name::Original(key, times)) {
+            if !(namespaced && names_taken(items, &Name::Original(key, times))) {
                 if skip == 0 {
                     break;
                 }
@@ -595,7 +622,7 @@ fn tag(out: &mut Vec<u8>, field: u32, wire: u32) {
     varint(out, u64::from((field << 3) | wire));
 }
 
-/// `n` as a base-128 varint, its bytes at the start of `digits`; how many there are.
+/// `n` as a base-128 varint, its bytes at the start of `digits`; how many there are (one or more).
 fn varint_digits(mut n: u64, digits: &mut [u8; 10]) -> usize {
     let mut len = 0;
     while n >= 0x80 {
@@ -614,30 +641,10 @@ fn varint(out: &mut Vec<u8>, n: u64) {
     out.extend_from_slice(&digits[..len]);
 }
 
-/// How many bytes `n` takes as a varint.
-fn varint_len(n: u64) -> usize {
-    varint_digits(n, &mut [0u8; 10])
-}
-
-/// The tag and length of a message or string field whose body is `len` bytes.
-fn frame(out: &mut Vec<u8>, field: u32, len: usize) {
-    tag(out, field, WIRE_LEN);
-    varint(out, len as u64);
-}
-
-/// The size of a field (its one-byte tag, length and body) whose body is `len` bytes.
-fn framed_len(len: usize) -> usize {
-    1 + varint_len(len as u64) + len
-}
-
-/// The size of a string field of `len` bytes.
-fn string_len(len: usize) -> usize {
-    framed_len(len)
-}
-
 /// A bytes field, always written.
 fn bytes_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
-    frame(out, field, bytes.len());
+    tag(out, field, WIRE_LEN);
+    varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
 
@@ -656,13 +663,16 @@ fn fixed64_field(out: &mut Vec<u8>, field: u32, value: u64) {
     }
 }
 
-/// A message field of `out`: its tag, then its length once `body` has written it.
+/// A message field of `out`: its tag, then its length once `body` has written it. One byte is kept
+/// for the length, so only a body of 128 bytes or more is moved (to make room for the rest of it).
 fn nested(out: &mut Vec<u8>, field: u32, body: impl FnOnce(&mut Vec<u8>)) {
     tag(out, field, WIRE_LEN);
-    let start = out.len();
+    let at = out.len();
+    out.push(0);
     body(out);
     let mut digits = [0u8; 10];
-    let width = varint_digits((out.len() - start) as u64, &mut digits);
-    out.extend_from_slice(&digits[..width]);
-    out[start..].rotate_right(width);
+    let width = varint_digits((out.len() - at - 1) as u64, &mut digits);
+    out.extend_from_slice(&digits[1..width]);
+    out[at + 1..].rotate_right(width - 1);
+    out[at..at + width].copy_from_slice(&digits[..width]);
 }
