@@ -21,12 +21,12 @@ const SECRET_WORDS: &[&str] = &[
     "code",
 ];
 
-/// `url` with its userinfo and every secret-looking query or fragment value masked (the module
+/// `url` with its userinfo and every secret-looking query or fragment value masked; text with no
+/// `://` is returned as it is.
 #[must_use]
 pub(crate) fn mask_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        let unmasked = url.to_string();
-        return unmasked;
+        return url.to_string();
     };
     let mut out = String::with_capacity(url.len() + MASK.len());
     out.push_str(scheme);

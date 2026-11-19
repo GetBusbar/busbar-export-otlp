@@ -166,7 +166,6 @@ pub(crate) fn collector_response(
 }
 
 /// What one line of a batch was.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Line {
     /// A span, now in the request.
     Span,

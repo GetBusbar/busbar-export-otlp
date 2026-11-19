@@ -50,8 +50,6 @@ use userinfo::{ambiguous_url as ambiguous_words, basic_authorization, cut_userin
 
 pub use otlp::{Otlp, ERRORS, PLUGIN};
 
-/// The plugin's canonical name.
-pub const NAME: &str = "busbar-export-otlp";
 /// OTLP/HTTP's binary protobuf encoding.
 pub(crate) const CONTENT_TYPE: &str = "application/x-protobuf";
 /// The OTLP/HTTP traces path (the specification's default), kept in a log line: it is not a secret.
