@@ -46,14 +46,9 @@ use busbar_plugin_abi::secure::SecureVec;
 pub(crate) use config::OtlpSettings;
 use mask::mask_url;
 use url::Position;
-use userinfo::{ambiguous_url as ambiguous_words, basic_authorization, cut_userinfo};
+use userinfo::{ambiguous_url as ambiguous_words, basic_authorization, cut_userinfo, scrub};
 
 pub use otlp::{Otlp, ERRORS, PLUGIN};
-
-/// The plugin's canonical name.
-pub const NAME: &str = "busbar-export-otlp";
-/// The module name an `export:` instance names it by (a former name the stamp carries).
-pub const ALIAS: &str = "otlp";
 
 /// OTLP/HTTP's binary protobuf encoding.
 pub(crate) const CONTENT_TYPE: &str = "application/x-protobuf";
@@ -101,16 +96,15 @@ pub(crate) fn log_target(url: &str) -> String {
 }
 
 /// The parts of `url` that can carry a credential, as [`scrub`] cuts them from foreign text: the URL
-/// as written and masked ([`mask_url`]), the URL without userinfo, its path (unless OTLP's own),
-/// query, fragment, password and username, each also percent-decoded; longest first. Each part is
-/// wiped when the list is.
-pub(crate) fn secret_parts(url: &str) -> Vec<SecureVec> {
-    let (clean, unused_authorization) = split_credentials(url);
-    drop(unused_authorization);
-    let mut parts: Vec<SecureVec> = Vec::with_capacity(8);
+/// as written and masked ([`mask_url`]), the URL without userinfo (`clean`), its path (unless
+/// OTLP's own), query, fragment, password and username, each also percent-decoded, then the
+/// `authorization` its userinfo became ([`split_credentials`]) and that value's token; longest
+/// first. Each part is wiped when the list is.
+pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>) -> Vec<SecureVec> {
+    let mut parts: Vec<SecureVec> = Vec::with_capacity(18);
     parts.push(SecureVec::from(url.as_bytes()));
     parts.push(SecureVec::from(mask_url(url).into_bytes()));
-    parts.push(SecureVec::from(clean.into_bytes()));
+    parts.push(SecureVec::from(clean.as_bytes()));
     if let Ok(u) = parsed_url(url) {
         if !matches!(u.path(), "" | "/" | OTLP_TRACES_PATH) {
             parts.push(SecureVec::from(u.path().as_bytes()));
@@ -127,17 +121,16 @@ pub(crate) fn secret_parts(url: &str) -> Vec<SecureVec> {
         parts.push(SecureVec::from(u.username().as_bytes()));
     }
     let mut parts = userinfo::and_decoded(parts);
+    if let Some(value) = authorization {
+        if let Some(token) = value.strip_prefix(b"Basic ") {
+            parts.push(SecureVec::from(token));
+        }
+        parts.push(SecureVec::from(value));
+    }
     parts.retain(|p| !p.is_empty());
     parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
     parts.dedup_by(|a, b| a.as_slice() == b.as_slice());
     parts
-}
-
-/// `text` (a collector's words, which may quote the target) with each of `parts` ([`secret_parts`])
-/// replaced by `***`.
-#[must_use]
-pub(crate) fn scrub(text: &str, parts: &[SecureVec]) -> String {
-    userinfo::scrub(text, parts, false)
 }
 
 /// What a line shows of url text that does not parse: `<scheme>:***` when it opens with `http` or

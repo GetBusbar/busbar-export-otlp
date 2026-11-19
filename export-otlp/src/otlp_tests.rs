@@ -344,7 +344,7 @@ fn the_request_carries_the_credential_as_a_header_and_never_in_the_url() {
             "{url:?}"
         );
         assert_eq!(
-            endpoint.headers(),
+            endpoint.headers()[..],
             [
                 ("content-type", &b"application/x-protobuf"[..]),
                 ("authorization", &b"Basic dXNlcjpwYXNz"[..]),
@@ -371,16 +371,63 @@ fn a_batch_is_split_into_its_span_lines() {
         ),
     ];
     for (batch, want, lines) in batches {
-        let made = batch_body(batch.as_bytes());
+        let made = batch_of(batch.as_bytes());
         let body = made.body.unwrap_or_else(|| panic!("{batch:?}: no body"));
         assert_eq!(span_ids(&body), want, "{batch:?}");
         // Every non-blank line is answered: the ACK covers skipped records too (they are never retried).
         assert_eq!(made.lines, lines, "{batch:?}");
     }
     for empty in [&b""[..], b"\n\r\n  \n"] {
-        let made = batch_body(empty);
+        let made = batch_of(empty);
         assert!(made.body.is_none() && made.lines == 0 && made.notes.is_empty());
     }
+}
+
+/// What `batch_body` makes of the non-blank lines of `text`, each one record as the host writes them.
+fn batch_of(text: &[u8]) -> Batched {
+    let lines = text
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace));
+    batch_body(&crate::tests::records(lines)).expect("records")
+}
+
+/// A newline byte inside a record is part of that one record: a span spread over lines is one line of the
+/// batch and one span, and a blank record is a line of the batch that is nothing to skip and logs nothing.
+#[test]
+fn a_newline_inside_a_record_does_not_split_it() {
+    let spread = "{\"trace_id\":\"0000000000000001\",\n\"span_id\":\"0000000000000001\",\n\"name\":\"s1\",\n\"start\":1,\n\"duration_us\":1}";
+    let batch = crate::tests::records([spread.as_bytes(), b"", b"  ", line(2).as_bytes()]);
+    let made = batch_body(&batch).expect("records");
+    assert_eq!(span_ids(&made.body.expect("two spans")), [1, 2]);
+    assert_eq!(made.lines, 4);
+    assert!(made.notes.is_empty());
+}
+
+/// A record that is not generic TEXT, or a batch that does not frame, is refused whole.
+#[test]
+fn a_record_that_is_not_text_or_does_not_frame_is_refused() {
+    let mut other = crate::tests::records([line(1).as_bytes()]);
+    other[0] = 2; // generic FAIL, not TEXT
+    assert_eq!(batch_body(&other).err(), Some(Unreadable::Tag(2)));
+    let mut cut = crate::tests::records([line(1).as_bytes(), line(2).as_bytes()]);
+    cut.truncate(cut.len() - 1);
+    assert_eq!(batch_body(&cut).err(), Some(Unreadable::Framing));
+}
+
+/// PIN, written before the batch is read as records: the request body three span lines make, as hex (the same
+/// constant is `PINNED_REQUEST_HEX` in `tests/records.rs`, through a whole delivery).
+const PINNED_REQUEST_HEX: &str = "0acb010a1a0a180a0c736572766963652e6e616d6512080a0662757362617212ac010a080a0662757362617212340a1000000000000000000000000000000001120800000000000000012a027331300139e80300000000000041d00700000000000012340a1000000000000000000000000000000002120800000000000000022a027332300139e80300000000000041d00700000000000012340a1000000000000000000000000000000003120800000000000000032a027333300139e80300000000000041d007000000000000";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn pinned_request_bytes_of_a_clean_batch() {
+    let batch: String = (1..=3).map(|n| format!("{}\n", line(n))).collect();
+    let made = batch_of(batch.as_bytes());
+    assert_eq!(made.lines, 3);
+    assert_eq!(hex(&made.body.expect("a body")), PINNED_REQUEST_HEX);
 }
 
 /// A `traces` line for the span with id `n`.
@@ -412,7 +459,7 @@ fn skipped_records_are_one_counted_line_per_kind_and_batch() {
         a = line(1),
         b = line(2)
     );
-    let made = batch_body(batch.as_bytes());
+    let made = batch_of(batch.as_bytes());
     assert_eq!(span_ids(&made.body.expect("the two spans")), [1, 2]);
     assert_eq!(
         made.notes,
@@ -430,7 +477,7 @@ fn skipped_records_are_one_counted_line_per_kind_and_batch() {
             },
         ]
     );
-    let none = batch_body(b"not json\n{\"name\":\"no ids\"}\n");
+    let none = batch_of(b"not json\n{\"name\":\"no ids\"}\n");
     assert!(none.body.is_none());
     assert_eq!((none.lines, none.notes.len()), (2, 2));
 }
@@ -453,7 +500,7 @@ fn every_declared_error_number_is_raised() {
     take(otlp.settle(&fetched(200, partial_success_body(1, ""))));
     take(otlp.settle(&fetched(200, partial_success_body(0, "slow down"))));
     take(Otlp::new(endpoint("https://c.example/v1/traces")).settle(&Err(NeedErr::Denied)));
-    raised.extend(batch_body(b"not json\n{}\n").notes.iter().map(|n| n.error));
+    raised.extend(batch_of(b"not json\n{}\n").notes.iter().map(|n| n.error));
     for number in ERRORS {
         assert!(
             raised.contains(number),

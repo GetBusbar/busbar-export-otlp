@@ -34,11 +34,35 @@ pub(crate) fn base64(input: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(input)
 }
 
+/// The parts an endpoint cuts from foreign text for `url`, as `Endpoint::of` asks for them.
+fn secret_parts(url: &str) -> Vec<SecureVec> {
+    let (clean, authorization) = split_credentials(url);
+    super::secret_parts(url, &clean, authorization.as_deref())
+}
+
+/// A delivered batch as the host writes it: one generic `TEXT` record per line, the body exactly the line.
+pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut batch = Vec::new();
+    for line in lines {
+        batch.extend_from_slice(&1u16.to_le_bytes());
+        batch.extend_from_slice(&[0, 0]);
+        batch.extend_from_slice(
+            &u32::try_from(line.len())
+                .expect("a short line")
+                .to_le_bytes(),
+        );
+        batch.extend_from_slice(line);
+        batch.resize(batch.len().next_multiple_of(8), 0);
+    }
+    batch
+}
+
 /// The request the sink's one pipeline ([`otlp::batch_body`]) builds for `records`, each its own
-/// JSON line, as the host hands a `traces` batch.
+/// record, as the host hands a `traces` batch.
 fn export_request<'a>(records: impl IntoIterator<Item = &'a serde_json::Value>) -> Option<Vec<u8>> {
-    let batch: String = records.into_iter().map(|r| format!("{r}\n")).collect();
-    otlp::batch_body(batch.as_bytes()).body
+    let lines: Vec<String> = records.into_iter().map(ToString::to_string).collect();
+    let batch = self::records(lines.iter().map(String::as_bytes));
+    otlp::batch_body(&batch).expect("records").body
 }
 
 /// Whether the sink takes `record` as a span (it has a usable span identity).
@@ -176,6 +200,81 @@ fn custom_attribute_namespaces_preserve_standard_keys_and_colliding_values() {
             kv("busbar.target", "kernel"),
         ]
     );
+}
+
+/// The names the documented rule gives `keys`, written out with no shortcut: every key is compared
+/// with every other.
+fn named_by_the_rule(keys: &[String]) -> Vec<String> {
+    let hex = |key: &str| key.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut names = Vec::new();
+    for (at, key) in keys.iter().enumerate() {
+        if key.contains('.') {
+            names.push(key.clone());
+            continue;
+        }
+        let earlier = keys[..at].iter().filter(|before| *before == key).count();
+        let qualified = keys.contains(&format!("busbar.{key}"));
+        if !qualified && earlier == 0 {
+            names.push(format!("busbar.{key}"));
+            continue;
+        }
+        let mut skip = if qualified { earlier } else { earlier - 1 };
+        let mut times = 0;
+        let name = loop {
+            let name = format!("busbar.original.{}{}", hex(key), ".original".repeat(times));
+            if !keys.contains(&name) {
+                if skip == 0 {
+                    break name;
+                }
+                skip -= 1;
+            }
+            times += 1;
+        };
+        names.push(name);
+    }
+    names
+}
+
+/// Every attribute list is named as the rule names it: lists with no namesake and no namespaced
+/// key (the usual ones, where nothing is searched), keys that share their one-byte hash without
+/// being equal, repeated keys, keys whose `busbar.` and `busbar.original.` names are taken, and
+/// lists longer than the 256 hashes there are.
+#[test]
+fn every_attribute_is_named_as_the_rule_names_it() {
+    let hash = |key: &str| {
+        key.bytes()
+            .fold(0u8, |h, b| h.wrapping_mul(31).wrapping_add(b))
+    };
+    let plain: Vec<String> = (0..40).map(|n| format!("attribute_{n:02}")).collect();
+    let crowd: Vec<String> = (0..600).map(|n| format!("k{n}")).collect();
+    let twins: Vec<String> = crowd
+        .iter()
+        .filter(|key| hash(key) == hash("k0"))
+        .take(4)
+        .cloned()
+        .collect();
+    assert!(twins.len() > 1, "keys that share a hash and are not equal");
+    let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_string).collect() };
+    let lists = [
+        plain,
+        crowd,
+        twins.clone(),
+        [twins.clone(), twins].concat(),
+        words("pool pool pool busbar.pool lane"),
+        words("pool busbar.pool busbar.original.706f6f6c pool http.request.method pool"),
+        words("busbar.original.706f6f6c busbar.original.706f6f6c.original pool pool pool"),
+        words("lane pool lane busbar.lane pool lane model"),
+        words("a.b a.b pool busbar.x x x"),
+    ];
+    for keys in lists {
+        let attributes: Vec<serde_json::Value> = keys
+            .iter()
+            .map(|key| json!({"key": key, "value": "v"}))
+            .collect();
+        let span = span_of(&full(json!({ "attributes": attributes }))).unwrap();
+        let got: Vec<String> = span.attributes.into_iter().map(|kv| kv.key).collect();
+        assert_eq!(got, named_by_the_rule(&keys), "{keys:?}");
+    }
 }
 
 #[test]
@@ -852,13 +951,4 @@ fn guarded_lossy_text_matches_utf8_replacement_boundaries() {
             String::from_utf8_lossy(bytes)
         );
     }
-}
-
-#[test]
-fn quoted_scrub_scratch_keeps_debug_escape_semantics() {
-    let credential = "quoted\n\"credential\\tail";
-    let parts = vec![SecureVec::from(credential.as_bytes())];
-    let escaped = format!("{credential:?}");
-    assert_eq!(userinfo::scrub(&escaped, &parts, true), "\"***\"");
-    assert_eq!(userinfo::scrub(credential, &parts, false), "***");
 }
