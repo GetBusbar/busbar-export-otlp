@@ -18,7 +18,7 @@
 //!   declares no `M_CONFIRM`.
 
 use std::borrow::Cow;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use busbar_plugin_abi::export::{self, Ack};
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
@@ -207,22 +207,34 @@ pub(crate) struct Settled {
 /// One opened instance: its endpoint and whether the host's first answer admitted it.
 pub struct Otlp {
     endpoint: Endpoint,
-    /// Whether this instance takes spans, once the host's first answer settled it.
-    admitted: Mutex<Option<bool>>,
+    /// Whether this instance takes spans: [`UNSETTLED`] until the host's first answer makes it
+    /// [`ADMITTED`] or [`REFUSED`].
+    admitted: AtomicU8,
 }
+
+const UNSETTLED: u8 = 0;
+const ADMITTED: u8 = 1;
+const REFUSED: u8 = 2;
 
 impl Otlp {
     pub(crate) fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
-            admitted: Mutex::new(None),
+            admitted: AtomicU8::new(UNSETTLED),
         }
     }
 
     /// Whether the host refused this instance's exports: its connector refused the first one (the
     /// egress class's verdict on the target).
     pub(crate) fn refused(&self) -> bool {
-        *self.admitted.lock().unwrap_or_else(PoisonError::into_inner) == Some(false)
+        self.admitted.load(Ordering::Relaxed) == REFUSED
+    }
+
+    /// Settles an unsettled instance as `verdict`; whether this call was the one that did.
+    fn settled_as(&self, verdict: u8) -> bool {
+        self.admitted
+            .compare_exchange(UNSETTLED, verdict, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// The answer a refused instance gives every batch.
@@ -241,22 +253,8 @@ impl Otlp {
         let shown = self.endpoint.shown.as_str();
         let secrets = self.endpoint.secrets.as_slice();
         let mut notes = Vec::new();
-        let announcement = {
-            let mut admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
-            match (result, *admitted) {
-                (Err(NeedErr::Denied), None) => {
-                    *admitted = Some(false);
-                    Some(false)
-                }
-                (Ok(_), None) => {
-                    *admitted = Some(true);
-                    Some(true)
-                }
-                _ => None,
-            }
-        };
-        match (announcement, result) {
-            (Some(false), Err(error)) => {
+        match result {
+            Err(error @ NeedErr::Denied) if self.settled_as(REFUSED) => {
                 notes.push(Note::new(
                     level::ERROR,
                     DISABLED,
@@ -270,7 +268,7 @@ impl Otlp {
                     answer: Err(Self::disabled()),
                 };
             }
-            (Some(true), _) => notes.push(Note::new(
+            Ok(_) if self.settled_as(ADMITTED) => notes.push(Note::new(
                 level::INFO,
                 0,
                 format!("endpoint={shown} OTLP tracing enabled"),
