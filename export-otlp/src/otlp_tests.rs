@@ -344,7 +344,7 @@ fn the_request_carries_the_credential_as_a_header_and_never_in_the_url() {
             "{url:?}"
         );
         assert_eq!(
-            endpoint.headers(),
+            endpoint.headers()[..],
             [
                 ("content-type", &b"application/x-protobuf"[..]),
                 ("authorization", &b"Basic dXNlcjpwYXNz"[..]),

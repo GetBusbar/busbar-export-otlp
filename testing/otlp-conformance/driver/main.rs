@@ -73,7 +73,7 @@ fn driver() {
                 "POST {target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n",
                 payload.len()
             );
-            for (k, v) in &headers {
+            for (k, v) in headers.iter() {
                 head.push_str(&format!("{k}: {}\r\n", String::from_utf8_lossy(v)));
             }
             head.push_str("\r\n");

@@ -159,12 +159,26 @@ impl Endpoint {
 
     /// The request's header fields: the plain `content-type`, then the `Authorization` the
     /// settings' userinfo became, when it carried one.
-    pub(crate) fn headers(&self) -> Vec<(&str, &[u8])> {
-        let mut fields: Vec<(&str, &[u8])> = vec![(CONTENT_TYPE_FIELD, CONTENT_TYPE.as_bytes())];
-        if let Some(authorization) = &self.authorization {
-            fields.push((AUTHORIZATION_FIELD, authorization.as_slice()));
-        }
-        fields
+    pub(crate) fn headers(&self) -> Headers<'_> {
+        let authorization = self.authorization.as_deref();
+        Headers(
+            [
+                (CONTENT_TYPE_FIELD, CONTENT_TYPE.as_bytes()),
+                (AUTHORIZATION_FIELD, authorization.unwrap_or_default()),
+            ],
+            1 + usize::from(authorization.is_some()),
+        )
+    }
+}
+
+/// A request's header fields, held in place: the first one or both of two.
+pub(crate) struct Headers<'a>([(&'a str, &'a [u8]); 2], usize);
+
+impl<'a> std::ops::Deref for Headers<'a> {
+    type Target = [(&'a str, &'a [u8])];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0[..self.1]
     }
 }
 
