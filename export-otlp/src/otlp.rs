@@ -127,16 +127,11 @@ impl Endpoint {
     /// can carry is cut from the collector all the same, and a warn line says its exports go without it.
     pub(crate) fn of(settings: &OtlpSettings) -> (Self, Vec<Note>) {
         let (collector, authorization) = split_credentials(&settings.url);
-        let mut secrets = secret_parts(&settings.url);
+        let secrets = secret_parts(&settings.url, &collector, authorization.as_deref());
         let shown = log_target(&settings.url);
         let mut notes = Vec::new();
 
-        if let Some(value) = &authorization {
-            if let Some(token) = value.strip_prefix(b"Basic ") {
-                secrets.push(SecureVec::from(token));
-            }
-            secrets.push(SecureVec::from(value.as_slice()));
-        } else if carries_userinfo(&settings.url) {
+        if authorization.is_none() && carries_userinfo(&settings.url) {
             notes.push(Note::new(
                 level::WARN,
                 0,
