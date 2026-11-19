@@ -345,9 +345,10 @@ impl<'de> Visitor<'de> for Seed<'_> {
         })?;
         if let Some(Key::Number) = next {
             // A number as sonic-rs hands it with `use_rawnumber`: its own text, so `-0.0` keeps
-            // its sign (the parsed float path reads it as `0.0`).
-            let lexeme: String = map.next_value()?;
-            let kind = number_kind(&lexeme).ok_or_else(|| A::Error::custom("invalid number"))?;
+            // its sign (the parsed float path reads it as `0.0`). It is lent from the line, never
+            // copied.
+            let lexeme: &str = map.next_value()?;
+            let kind = number_kind(lexeme).ok_or_else(|| A::Error::custom("invalid number"))?;
             self.doc.push(self.key, Text::default(), kind);
             return Ok(());
         }
