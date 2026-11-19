@@ -437,10 +437,18 @@ impl Name<'_> {
 }
 
 /// A `KeyValue` entry of an attribute list, as the host states it: a member `key` that is a string
-/// and a `value` that is not null. Anything else is skipped.
+/// and a `value` that is not null (the last of each, when the item repeats one). Anything else is
+/// skipped. The item's members are read once.
 fn entry(item: V<'_>) -> Option<(&str, V<'_>)> {
-    let key = item.get(span_record::KEY)?.as_str()?;
-    let value = item.get(span_record::VALUE)?;
+    let (mut key, mut value) = (None, None);
+    for member in item.children() {
+        match member.key() {
+            span_record::KEY => key = Some(member),
+            span_record::VALUE => value = Some(member),
+            _ => {}
+        }
+    }
+    let (key, value) = (key?.as_str()?, value?);
     (!value.is_null()).then_some((key, value))
 }
 
@@ -463,6 +471,14 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
     let Some(items) = list.and_then(V::array) else {
         return;
     };
+    // A bare name's `busbar.` and `busbar.original.` names can be taken only by a key of the list
+    // that is in Busbar's namespace already; a list with none (the usual one) is not searched.
+    let mut all = items;
+    let namespaced =
+        all.any(|item| entry(item).is_some_and(|(key, _)| key.starts_with(BUSBAR_NAMESPACE)));
+    // The bare keys met so far, each as one bit by a one-byte hash: a key whose bit is clear has no
+    // earlier namesake, so only a key whose bit is set is looked for among the entries before it.
+    let mut met = [0u64; 4];
     for item in items {
         let Some((key, value)) = entry(item) else {
             continue;
@@ -473,17 +489,24 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
         }
         // The names already given out are every qualified key of the list, and what each earlier
         // entry took: its bare name when nothing held it, else its `original` name.
+        let hash = key
+            .bytes()
+            .fold(0u8, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte));
+        let (word, bit) = (usize::from(hash >> 6), 1u64 << (hash & 63));
         let mut earlier = 0usize;
-        for before in items {
-            if before.index() == item.index() {
-                break;
-            }
-            if entry(before).is_some_and(|(taken, _)| taken == key) {
-                earlier += 1;
+        if met[word] & bit != 0 {
+            for before in items {
+                if before.index() == item.index() {
+                    break;
+                }
+                if entry(before).is_some_and(|(taken, _)| taken == key) {
+                    earlier += 1;
+                }
             }
         }
+        met[word] |= bit;
         let bare = Name::Busbar(key);
-        let qualified = names_taken(items, &bare);
+        let qualified = namespaced && names_taken(items, &bare);
         if !qualified && earlier == 0 {
             attribute(out, field, &bare, value);
             continue;
@@ -492,7 +515,7 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
         let mut skip = if qualified { earlier } else { earlier - 1 };
         let mut times = 0usize;
         loop {
-            if !names_taken(items, &Name::Original(key, times)) {
+            if !(namespaced && names_taken(items, &Name::Original(key, times))) {
                 if skip == 0 {
                     break;
                 }
