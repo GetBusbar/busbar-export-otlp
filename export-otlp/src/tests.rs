@@ -131,8 +131,8 @@ fn a_traces_record_is_one_otlp_span_every_field_in_its_place() {
         "trace_id": "000000000000002a", "span_id": "00000000000000ff",
         "parent_span_id": "000000000000002a", "name": "adhoc",
         "start": 1_700_000_000_123_456u64, "duration_us": 250,
-        "pool": "p1", "ingress": "openai", "op": "chat", "lane": "l0",
-        "provider": "mock", "model": "m1",
+        "zone": "p1", "source": "alpha", "op": "run", "lane": "l0",
+        "backend": "mock", "label": "m1",
     });
     let bytes = export_request([&record]).expect("a span");
     let mut trace_id = vec![0u8; 15];
@@ -146,12 +146,12 @@ fn a_traces_record_is_one_otlp_span_every_field_in_its_place() {
         start_time_unix_nano: 1_700_000_000_123_456_000,
         end_time_unix_nano: 1_700_000_000_123_706_000,
         attributes: vec![
-            kv("busbar.pool", "p1"),
-            kv("busbar.ingress", "openai"),
-            kv("busbar.op", "chat"),
+            kv("busbar.backend", "mock"),
+            kv("busbar.label", "m1"),
             kv("busbar.lane", "l0"),
-            kv("busbar.provider", "mock"),
-            kv("busbar.model", "m1"),
+            kv("busbar.op", "run"),
+            kv("busbar.source", "alpha"),
+            kv("busbar.zone", "p1"),
         ],
         ..Default::default()
     };
@@ -172,7 +172,7 @@ fn a_root_span_has_no_parent_and_only_its_own_attributes() {
     assert!(span.parent_span_id.is_empty());
     assert_eq!(
         span.attributes,
-        vec![kv("busbar.pool", ""), kv("busbar.op", "chat")]
+        vec![kv("busbar.op", "chat"), kv("busbar.pool", "")]
     );
     assert_eq!(
         (span.start_time_unix_nano, span.end_time_unix_nano),
@@ -295,12 +295,12 @@ fn an_attribute_keeps_the_type_the_record_states() {
     assert_eq!(
         span.attributes,
         vec![
-            kv("busbar.pool", "p"),
             typed("busbar.ingress", any_value::Value::BoolValue(true)),
-            typed("busbar.op", any_value::Value::DoubleValue(0.5)),
             typed("busbar.lane", any_value::Value::IntValue(3)),
-            typed("busbar.provider", any_value::Value::IntValue(0)),
             typed("busbar.model", any_value::Value::IntValue(-2)),
+            typed("busbar.op", any_value::Value::DoubleValue(0.5)),
+            kv("busbar.pool", "p"),
+            typed("busbar.provider", any_value::Value::IntValue(0)),
         ]
     );
 }
@@ -952,3 +952,6 @@ fn guarded_lossy_text_matches_utf8_replacement_boundaries() {
         );
     }
 }
+
+#[path = "tests/generic_attrs.rs"]
+mod generic_attrs;
