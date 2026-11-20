@@ -702,3 +702,22 @@ fn a_settings_refusal_never_echoes_the_bag() {
         assert!(!text.contains(" at line "), "{text}");
     }
 }
+
+/// export 4.0: `deliver` states its line count. The count and the batch are one fact said twice, so a batch
+/// that holds another number of lines is refused whole (R_INVALID), naming both numbers, before anything is sent.
+#[test]
+fn a_stated_line_count_the_batch_does_not_hold_is_refused_naming_both() {
+    let fail = Unreadable::Count {
+        stated: 3,
+        found: 2,
+    }
+    .fail();
+    assert_eq!(fail.code(), refused::R_INVALID);
+    assert_eq!(
+        fail.text(),
+        "core stated 3 lines for a delivered batch that holds 2"
+    );
+    // Every record is a line of the batch, a blank one included: that is the number the statement is held to.
+    let batch = crate::tests::records([&b""[..], b" ", b"{}"]);
+    assert_eq!(batch_body(&batch).expect("records").lines, 3);
+}

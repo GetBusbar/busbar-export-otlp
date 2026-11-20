@@ -6,8 +6,8 @@
 //!
 //! **What it carries.** The `traces` stream (`STREAM_TRACES`): one JSON line per closed span, built by
 //! the host's traces producer — the span's `trace_id`, `span_id`, `parent_span_id`, `name`, `start`,
-//! `duration_us` and whichever of `pool` / `ingress` / `op` / `lane` / `provider` / `model` it
-//! carries, plus (the sink declares `FB_SPAN_RECORDS`) the full `span` record. Each batch the host hands
+//! `duration_us` and every other member the producer wrote (each becomes a `busbar.<name>` span attribute, the
+//! sink names none of them), plus (the sink declares `FB_SPAN_RECORDS`) the full `span` record. Each batch the host hands
 //! it becomes one OTLP/HTTP protobuf `ExportTraceServiceRequest` ([`proto`]): one resource
 //! (`service.name = busbar`), one scope (`busbar`), one span per record.
 //!

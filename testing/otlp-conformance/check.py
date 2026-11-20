@@ -14,7 +14,7 @@ one canonical form and compared exactly.
 import copy, json, re, sys
 
 HEX16 = re.compile(r"[0-9a-fA-F]{16}")
-ATTRS = ["pool", "ingress", "op", "lane", "provider", "model"]
+OWN = {"trace_id", "span_id", "parent_span_id", "name", "start", "duration_us", "span"}
 
 
 def val(v):
@@ -87,7 +87,7 @@ def expected(fixture):
                 status=(2, st.get("message") or "") if err else (0, "")))
         else:
             start = int(r.get("start") or 0) * 1000
-            attrs = [("busbar." + k, val(r[k])) for k in ATTRS if r.get(k) is not None]
+            attrs = [("busbar." + k, val(v)) for k, v in r.items() if k not in OWN and v is not None]
             spans.append(dict(
                 trace="0" * 16 + t, span=s, parent=p, name=r.get("name") or "", kind=1,
                 start=start, end=start + int(r.get("duration_us") or 0) * 1000,
