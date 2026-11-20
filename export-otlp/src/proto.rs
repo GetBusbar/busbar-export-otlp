@@ -25,14 +25,19 @@ const SCOPE: &[u8] = b"\x0a\x08\x0a\x06busbar";
 /// The room a request's head takes at most: [`RESOURCE`], [`SCOPE`] and the tag and length of the
 /// two messages that hold them.
 const HEAD_ROOM: usize = RESOURCE.len() + SCOPE.len() + 2 * (1 + 10);
-/// The record fields that become span attributes, in the order they are written.
-const ATTRIBUTES: [&str; 6] = [
-    field::POOL,
-    field::INGRESS,
-    field::OP,
-    field::LANE,
-    field::PROVIDER,
-    field::MODEL,
+/// A producer-contributed attribute is the member `attr.<key>` of the export kind's record; the
+/// span attribute is named `<key>`. A count of a declared unit (`usage.<class>`) is kept whole.
+const ATTR_PREFIX: &str = "attr.";
+/// The members of a `traces` line that are the span itself (identity, name, timing, the full span
+/// record). Every other member is a span attribute, whichever producer wrote it.
+const SPAN_OWN: [&str; 7] = [
+    field::TRACE_ID,
+    field::SPAN_ID,
+    field::PARENT_SPAN_ID,
+    field::NAME,
+    field::START,
+    field::DURATION_US,
+    SPAN_MEMBER,
 ];
 
 /// SI conversion from the host's projected epoch microseconds to OTLP nanoseconds.
@@ -46,8 +51,8 @@ const HEX_RADIX: u32 = 16;
 /// OTLP trace/v1 reserves an all-zero trace or span identity as invalid.
 const INVALID_RECORD_ID: u64 = 0;
 
-/// The projected fields of a `traces` line (core's frozen `fields:` vocabulary, as its `ExportField`
-/// tokens spell them): the plugin names no core crate, so it states the ones it reads.
+/// The members of a `traces` line that make the span itself, as the export kind's record spells
+/// them: the plugin names no core crate, so it states the ones it reads.
 mod field {
     pub(super) const TRACE_ID: &str = "trace_id";
     pub(super) const SPAN_ID: &str = "span_id";
@@ -55,17 +60,10 @@ mod field {
     pub(super) const NAME: &str = "name";
     pub(super) const START: &str = "start";
     pub(super) const DURATION_US: &str = "duration_us";
-    pub(super) const POOL: &str = "pool";
-    pub(super) const INGRESS: &str = "ingress";
-    pub(super) const OP: &str = "op";
-    pub(super) const LANE: &str = "lane";
-    pub(super) const PROVIDER: &str = "provider";
-    pub(super) const MODEL: &str = "model";
 }
 
-/// Full-span JSON vocabulary emitted by busbar-kernel's export/traces.rs
-/// SpanRecord::finish, key_values and Producer::on_event, and the host's non-finite double marker
-/// (an exact one-member object).
+/// Full-span JSON vocabulary of the export kind's `traces` record (its `span` member: `key_values`,
+/// events, status), and the host's non-finite double marker (an exact one-member object).
 mod span_record {
     pub(super) const KEY: &str = "key";
     pub(super) const VALUE: &str = "value";
@@ -275,7 +273,7 @@ fn head(out: &mut Vec<u8>, ids: &Ids, name: &str) {
 }
 
 /// The span of a record's projected fields: its name, start and duration, and whichever of
-/// [`ATTRIBUTES`] it carries.
+/// attribute (every member that is not [`SPAN_OWN`]) it carries.
 fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
     let Some(ids) = ids(record) else {
         return false;
@@ -288,9 +286,17 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
         head(span, &ids, name);
         fixed64_field(span, fld::START, start);
         fixed64_field(span, fld::END, end);
-        for key in ATTRIBUTES {
-            if let Some(value) = record.get(key).filter(|value| !value.is_null()) {
-                attribute(span, fld::ATTRIBUTES, &Name::Busbar(key), value);
+        for member in record.children() {
+            let key = member.key();
+            // A key the line repeats is its last member, once.
+            let last = record.get(key).is_some_and(|v| v.index() == member.index());
+            if last && !member.is_null() && !SPAN_OWN.contains(&key) {
+                attribute(
+                    span,
+                    fld::ATTRIBUTES,
+                    &Name::Busbar(key.strip_prefix(ATTR_PREFIX).unwrap_or(key)),
+                    member,
+                );
             }
         }
     });

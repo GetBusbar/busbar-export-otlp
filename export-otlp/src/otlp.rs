@@ -385,6 +385,13 @@ pub(crate) enum Unreadable {
     Framing,
     /// A record that is not generic `TEXT` (the tag is given).
     Tag(u16),
+    /// The batch frames, but holds a different number of lines than core stated on the call (export 4.0).
+    Count {
+        /// The line count in `deliver`'s head.
+        stated: u32,
+        /// The TEXT records the batch holds.
+        found: u64,
+    },
 }
 
 impl Unreadable {
@@ -400,6 +407,10 @@ impl Unreadable {
                 format!(
                     "a delivered batch is one TEXT record per line; found record tag {found:#06x}"
                 ),
+            ),
+            Unreadable::Count { stated, found } => Fail::refused_because(
+                refused::R_INVALID,
+                format!("core stated {stated} lines for a delivered batch that holds {found}"),
             ),
         }
     }
@@ -523,6 +534,7 @@ impl Export for Otlp {
         stream: u32,
         delivery: u64,
         attempt: u32,
+        lines: u32,
         batch: ChainBytes,
     ) -> Result<Reply, Fail> {
         // The sink keeps no per-line key and does not retry (core owns both): `delivery` and `attempt`
@@ -538,6 +550,15 @@ impl Export for Otlp {
             return Err(Self::disabled());
         }
         let batched = batch.with(batch_body).map_err(Unreadable::fail)?;
+        // The count core stated (export 4.0) and the records the batch holds are one fact said twice: a batch
+        // that disagrees with its own call is core's defect and is refused whole, before anything is sent.
+        if batched.lines != u64::from(lines) {
+            return Err(Unreadable::Count {
+                stated: lines,
+                found: batched.lines,
+            }
+            .fail());
+        }
         for note in &batched.notes {
             note.emit(h);
         }
