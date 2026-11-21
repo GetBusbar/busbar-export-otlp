@@ -79,7 +79,7 @@ cargo test --workspace --locked
 
 ### Conformance
 
-`bash testing/conformance/run.sh` runs every suite listed in `testing/conformance/suites.tsv` (here one, `otlp`) against busbar at the commit in `.busbar-ref`, and writes one verdict per suite to `target/conformance/verdicts/<id>.json`; it exits 0 only when every suite passed. `--selftest` checks the verdict judge against planted verdicts. It needs docker for the suite and fetches pinned `rust` and `node` toolchains (`testing/conformance/tools.sh`) when they are not on `PATH`.
+`testing/conformance/suites.tsv` lists the conformance suites (here `otlp` and `otel-semconv-weaver`); the plugin CI test job (busbar-release `ci/conformance.yml`) runs each row against busbar at the commit in `.busbar-ref` with `CONFORMANCE_SUITE` and `CONFORMANCE_OUT` set, and each suite writes its verdict under `CONFORMANCE_OUT`.
 
 `testing/otlp-conformance/run.sh` is the `otlp` suite: the plugin's request builder against the official OpenTelemetry Collector (contrib 0.163.2, pinned by image digest). Three legs, all of which must hold:
 

@@ -16,7 +16,7 @@
 #                     events, status, resource and scope.
 #
 # The plugin exports traces only (its `traces` stream); metrics and logs are covered by the control.
-# Verdict: pass only when all three legs hold. Contract: testing/conformance/run.sh.
+# Verdict: pass only when all three legs hold. Contract: testing/conformance/suites.tsv.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
