@@ -1,6 +1,6 @@
 # OTLP collector conformance
 
-Run through `testing/conformance/run.sh`, or invoke this suite's `run.sh` with
+Run as the `otlp` row of `testing/conformance/suites.tsv`, or invoke this suite's `run.sh` with
 `CONFORMANCE_OUT` set to an output directory. Docker, Python and the workspace's
 Rust toolchain must be available. The command helper uses Python's POSIX process
 groups and wait-without-reaping support on the suite's Linux/macOS hosts.
