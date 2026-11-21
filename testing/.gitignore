@@ -1,0 +1,3 @@
+# Ignore Python bytecode artifacts so local test helpers never commit .pyc files.
+__pycache__/
+*.py[cod]
