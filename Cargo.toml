@@ -56,9 +56,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "551b522c4ee1215256d853719ca2ea23e0fe7033" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "4ab19cf2978c18d42661f212fa51c8d70a69d8f8" }
 # The plugin test facade (SDK safe test host): dev-dependency only (IF §15 rule 1b).
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "551b522c4ee1215256d853719ca2ea23e0fe7033" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "4ab19cf2978c18d42661f212fa51c8d70a69d8f8" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -160,7 +160,7 @@ ulid = "1"
 
 [patch.'https://github.com/GetBusbar/busbar']
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "551b522c4ee1215256d853719ca2ea23e0fe7033", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "4ab19cf2978c18d42661f212fa51c8d70a69d8f8", version = "=1.6.0" }
 
 # Core's YAML forks (busbar Cargo.toml [patch.crates-io]): busbar-contract's yaml facade sets their
 # serde_yaml-compatibility options, and a patch is effective only at the consuming workspace root.
