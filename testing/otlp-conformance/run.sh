@@ -33,7 +33,7 @@ COLLECTOR_STOP_SECONDS=20
 COMMAND_TIMEOUT_SECONDS="${OTLP_CONFORMANCE_COMMAND_TIMEOUT_SECONDS:-$READINESS_TIMEOUT_SECONDS}"
 
 COLLECTOR_VERSION=0.163.2
-COLLECTOR_IMAGE="otel/opentelemetry-collector-contrib@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849"
+COLLECTOR_IMAGE="docker.io/otel/opentelemetry-collector-contrib@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849"
 TELEMETRYGEN_VERSION=0.163.0
 TELEMETRYGEN_IMAGE="ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen@sha256:569b79a39f8313db839a727e8eac161c66b8a6c2e633f2da4ad352ce7b383c23"
 PROTO_CRATE="opentelemetry-proto $(sed -n '/name = "opentelemetry-proto"/{n;s/version = "\(.*\)"/\1/p;}' "$ROOT/Cargo.lock" | head -1)"
@@ -303,7 +303,16 @@ fi
 
 # ---- CONTROL: telemetrygen -> collector, over HTTP and gRPC, all three signals -------------------
 say "control: telemetrygen $TELEMETRYGEN_VERSION -> collector $COLLECTOR_VERSION"
-if [ "$NATIVE" = 0 ] && { ! run_tool docker pull -q "$COLLECTOR_IMAGE" >/dev/null || ! run_tool docker pull -q "$TELEMETRYGEN_IMAGE" >/dev/null; }; then
+# pinned <variable>: pulls the image its value names through the Artifact Registry pull-through repositories
+# (busbar-release ci/instruments/registry.sh in the policy checkout P: same digest, upstream last) and points the
+# variable at the ref that pulled. The pull keeps the harness command timeout.
+pinned() {
+  local f="$OUT/work/pulled-$1"
+  run_tool bash -c '. "$1/ci/instruments/registry.sh" && pull_pinned "$2" >&2 && printf %s "$img" > "$3"' pinned \
+    "${P:-}" "${!1}" "$f" || return 1
+  printf -v "$1" %s "$(cat "$f")"
+}
+if [ "$NATIVE" = 0 ] && { ! pinned COLLECTOR_IMAGE || ! pinned TELEMETRYGEN_IMAGE; }; then
   verdict fail true "the pinned collector or telemetrygen image could not be pulled"; exit 1
 fi
 if collector_start control; then
