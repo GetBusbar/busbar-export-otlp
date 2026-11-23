@@ -214,8 +214,8 @@ fn a_partial_success_message_is_quoted_capped_and_need_not_be_utf8() {
 }
 
 #[test]
-fn a_non_2xx_answer_is_a_failure_core_retries_by_its_policy() {
-    let otlp = admitted("https://c.example/v1/traces");
+fn a_first_non_2xx_answer_enables_tracing_and_fails_delivery() {
+    let otlp = Otlp::new(endpoint("https://c.example/v1/traces"));
     let settled = otlp.settle(fetched(503, Vec::new()));
     let fail = settled.answer.expect_err("a non-2xx is a failure");
     assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
@@ -223,17 +223,25 @@ fn a_non_2xx_answer_is_a_failure_core_retries_by_its_policy() {
         fail.facts().collect::<Vec<_>>(),
         [(busbar_plugin_abi::fail::fact::FACT_BACKEND_STATUS, 503)]
     );
-    assert_eq!(settled.notes.len(), 1);
     assert_eq!(
-        settled.notes[0],
-        Note {
-            level: level::WARN,
-            error: 7141,
-            text: "endpoint=https://c.example/v1/traces status=503 OTLP span export returned a \
-                   non-2xx status"
-                .to_string()
-        }
+        settled.notes,
+        [
+            Note {
+                level: level::INFO,
+                error: 0,
+                text: "endpoint=https://c.example/v1/traces OTLP tracing enabled".to_string(),
+            },
+            Note {
+                level: level::WARN,
+                error: 7141,
+                text:
+                    "endpoint=https://c.example/v1/traces status=503 OTLP span export returned a \
+                       non-2xx status"
+                        .to_string(),
+            },
+        ]
     );
+    assert!(otlp.settle(fetched(200, Vec::new())).notes.is_empty());
 }
 
 #[test]
