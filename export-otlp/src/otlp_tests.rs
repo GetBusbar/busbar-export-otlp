@@ -292,6 +292,32 @@ fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
 }
 
 #[test]
+fn a_first_transport_error_closes_admission_and_an_http_response_announces_tracing() {
+    let otlp = Otlp::new(endpoint("https://c.example/v1/traces"));
+    let tls = otlp.settle(Err(NeedErr::Tls));
+    let fail = tls.answer.expect_err("the TLS error fails delivery");
+    assert_eq!((fail.code(), fail.error()), (failed::F_UNAVAILABLE, 7142));
+    assert_eq!(tls.notes.len(), 1);
+    assert_eq!(tls.notes[0].error, 7142);
+
+    let denied = otlp.settle(Err(NeedErr::Denied));
+    assert_eq!(denied.answer.expect_err("delivery refused").error(), 7142);
+    assert_eq!(denied.notes.len(), 1);
+    assert_eq!(denied.notes[0].error, 7142);
+    assert!(!otlp.refused());
+
+    let response = otlp.settle(fetched(200, Vec::new()));
+    assert!(response.answer.is_ok());
+    assert_eq!(response.notes.len(), 1);
+    assert_eq!(
+        (response.notes[0].level, response.notes[0].error),
+        (level::INFO, 0)
+    );
+    assert!(response.notes[0].text.ends_with("OTLP tracing enabled"));
+    assert!(otlp.settle(fetched(200, Vec::new())).notes.is_empty());
+}
+
+#[test]
 fn a_userinfo_no_basic_credential_can_carry_is_cut_and_said() {
     for (username, password) in [
         ("us%3Aer", "sample-pass"),
@@ -542,6 +568,12 @@ fn the_settings_refuse_in_the_grammars_words_and_say_why() {
     );
     let bad = refused_text(br#"{"url":"not a url"}"#);
     assert!(bad.contains("must be an http:// or https:// URL"), "{bad}");
+    let port = refused_text(br#"{"url":"https://c.example:65536/SECRET?token=SECRET"}"#);
+    assert!(port.contains("invalid port number"), "{port}");
+    assert!(
+        !port.contains("SECRET") && !port.contains("c.example"),
+        "{port}"
+    );
 
     let ok = parsed(br#"{"url":"https://collector.example/v1/traces"}"#).expect("parses");
     assert_eq!(ok.url, "https://collector.example/v1/traces");
@@ -713,17 +745,19 @@ fn a_settings_refusal_never_echoes_the_bag() {
 /// that holds another number of lines is refused whole (R_INVALID), naming both numbers, before anything is sent.
 #[test]
 fn a_stated_line_count_the_batch_does_not_hold_is_refused_naming_both() {
-    let fail = Unreadable::Count {
-        stated: 3,
-        found: 2,
-    }
-    .fail();
+    let batch = crate::tests::records([&b""[..], b" ", b"{}"]);
+    let Err(error) = batch_body(&batch).expect("records").validate_count(2) else {
+        panic!("expected a line count mismatch");
+    };
+    let fail = error.fail();
     assert_eq!(fail.code(), refused::R_INVALID);
     assert_eq!(
         fail.text(),
-        "core stated 3 lines for a delivered batch that holds 2"
+        "core stated 2 lines for a delivered batch that holds 3"
     );
-    // Every record is a line of the batch, a blank one included: that is the number the statement is held to.
-    let batch = crate::tests::records([&b""[..], b" ", b"{}"]);
-    assert_eq!(batch_body(&batch).expect("records").lines, 3);
+    // Every record is a line of the batch, including blank records.
+    assert!(batch_body(&batch)
+        .expect("records")
+        .validate_count(3)
+        .is_ok());
 }
