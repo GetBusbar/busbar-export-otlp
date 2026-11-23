@@ -19,6 +19,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::UNIX_EPOCH;
 
 use busbar_plugin_abi::export::{self, Ack};
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
@@ -66,6 +67,10 @@ const MESSAGE_CAP: usize = 256;
 const METHOD: &str = "POST";
 const CONTENT_TYPE_FIELD: &str = "content-type";
 const AUTHORIZATION_FIELD: &str = "authorization";
+const RETRY_AFTER_FIELD: &str = "retry-after";
+
+/// The longest HTTP-date has a full weekday name (e.g. Wednesday) in the obsolete RFC 850 form.
+const MAX_HTTP_DATE_LEN: usize = 33;
 
 /// One line this sink writes to the instance's own log (`Host::log_error`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +251,11 @@ impl Otlp {
     /// What became of one export: the first FETCH can disable the instance and the first HTTP
     /// response for an active instance logs that tracing is enabled. A non-2xx or failed export
     /// is a `Fail` core retries or drops by its policy, logged at warn.
-    pub(crate) fn settle(&self, result: Result<Fetched, NeedErr>) -> Settled {
+    fn settle_with_clock(
+        &self,
+        result: Result<Fetched, NeedErr>,
+        now_s: impl FnOnce() -> u64,
+    ) -> Settled {
         let shown = self.endpoint.shown.as_str();
         let secrets = self.endpoint.secrets.as_slice();
         let mut notes = Vec::new();
@@ -298,12 +307,16 @@ impl Otlp {
                         reply.status
                     ),
                 ));
-                Err(Fail::failed_because(
+                let mut fail = Fail::failed_because(
                     failed::F_UPSTREAM,
                     "the OTLP collector answered a non-2xx status",
                 )
                 .with_fact(fact::FACT_BACKEND_STATUS, u64::from(reply.status))
-                .with_error(NON_2XX))
+                .with_error(NON_2XX);
+                if let Some(seconds) = retry_after(&reply, now_s) {
+                    fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, seconds);
+                }
+                Err(fail)
             }
             Err(error) => {
                 notes.push(Note::new(
@@ -324,6 +337,48 @@ impl Otlp {
         };
         Settled { notes, answer }
     }
+}
+
+/// A single Retry-After field on a throttled response is a delay hint for core's retry policy.
+fn retry_after(reply: &Fetched, now_s: impl FnOnce() -> u64) -> Option<u64> {
+    if !matches!(reply.status, 429 | 503) {
+        return None;
+    }
+    let mut fields = reply
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(RETRY_AFTER_FIELD));
+    let (_, value) = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+
+    let value = std::str::from_utf8(value).ok()?.trim_matches([' ', '\t']);
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok();
+    }
+    if value.len() > MAX_HTTP_DATE_LEN
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    {
+        return None;
+    }
+    // httpdate leaves the space after an RFC 850 two-digit year unchecked.
+    if value
+        .split_once(',')
+        .is_some_and(|(weekday, date)| weekday.len() > 3 && date.as_bytes().get(10) != Some(&b' '))
+    {
+        return None;
+    }
+    let date_s = httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let now_s = now_s();
+    // The host clock returns zero when it cannot supply a timestamp.
+    (now_s != 0).then_some(date_s.saturating_sub(now_s))
 }
 
 /// The lines a delivered 2xx's reply writes: a `partial_success` the collector reported (a rejection,
@@ -617,7 +672,7 @@ impl Export for Otlp {
             egress: egress::LOOPBACK_ALLOWED,
         };
         let result = fetch(&request).await;
-        let settled = self.settle(result);
+        let settled = self.settle_with_clock(result, || h.now_s());
         for note in &settled.notes {
             note.emit(h);
         }

@@ -24,6 +24,12 @@ the delivery. A connector refusal on the first completed FETCH disables the expo
 restart or reload. The first HTTP response for an active instance logs `OTLP tracing enabled`,
 including when the collector returns an error status.
 
+An HTTP 429 or 503 can supply a single `Retry-After` header as a delay in seconds or an HTTP-date.
+The pinned date parser accepts four-digit years from 1970 through 9999 and maps obsolete two-digit
+years to 1970–2069. The exporter converts parsed dates to seconds using the host clock. A parsed
+past date supplies a zero-second hint. Duplicate or malformed headers, unsupported dates, and dates
+received without a host timestamp supply no hint. Core applies its retry policy and delay limits.
+
 Collector partial rejections report the rejected count, and collector warnings report their
 message. A message with invalid UTF-8 displays replacement characters while preserving a valid
 rejection count. If protobuf decoding fails on a 2xx reply, the exporter acknowledges the batch
@@ -43,6 +49,7 @@ Collector messages are capped after scrubbing.
 Configured from an `export.<name>.module: otlp` block. Its `settings:` are:
 
 - `url` (required): the OTLP/HTTP traces endpoint, e.g. `https://collector.example:4318/v1/traces`. It must be `https://`; plaintext `http://` is allowed only to a loopback collector. Userinfo in the url (`https://user:pass@collector/…`) is not sent in the url: it becomes an `Authorization: Basic` header, and every log line masks it. A url whose credential holds an unescaped `/`, `?` or `#` is refused as ambiguous; percent-encode it (`%2F`, `%3F`, `%23`).
+  Write any `@` in the path, query or fragment as `%40` to avoid an ambiguous URL.
 
 Private destinations are governed by busbar's one destination guard, not by this plugin: the plugin never dials on its own, and one setting, `advanced.block_private_addresses` with `advanced.allow_destinations`, governs every outbound connection busbar and its plugins make. A collector on a private address (an in-cluster collector, say) is refused until `allow_destinations` names it:
 
