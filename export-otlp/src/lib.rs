@@ -5,11 +5,11 @@
 //! `export.<name>.module: otlp`.
 //!
 //! **What it carries.** The `traces` stream (`STREAM_TRACES`): one JSON line per closed span, built by
-//! the host's traces producer — the span's `trace_id`, `span_id`, `parent_span_id`, `name`, `start`,
-//! `duration_us` and every other member the producer wrote (each becomes a `busbar.<name>` span attribute, the
-//! sink names none of them), plus (the sink declares `FB_SPAN_RECORDS`) the full `span` record. Each batch the host hands
-//! it becomes one OTLP/HTTP protobuf `ExportTraceServiceRequest` ([`proto`]): one resource
-//! (`service.name = busbar`), one scope (`busbar`), one span per record.
+//! the host's traces producer. The full `span` record, requested with `FB_SPAN_RECORDS`, takes
+//! precedence and supplies its own attributes. For a projected record, the sink uses the span's
+//! identity, name and timing fields and maps the remaining non-null fields to `busbar.<name>` span
+//! attributes. Each batch becomes one OTLP/HTTP protobuf `ExportTraceServiceRequest` ([`proto`]) with
+//! one resource (`service.name = busbar`), one scope (`busbar`) and one span per record.
 //!
 //! **Who dials.** The HOST. A delivery is one FETCH Need: `POST`, `content-type: application/x-protobuf`,
 //! to the instance's `url` setting with its userinfo stripped, under the `loopback-allowed` egress class
@@ -47,7 +47,7 @@ use busbar_plugin_abi::secure::SecureVec;
 pub(crate) use config::OtlpSettings;
 use mask::mask_url;
 use url::Position;
-use userinfo::{ambiguous_url as ambiguous_words, basic_authorization, cut_userinfo, scrub};
+use userinfo::{basic_authorization, cut_userinfo, scrub};
 
 pub use otlp::{Otlp, ERRORS, PLUGIN};
 
@@ -71,14 +71,16 @@ pub(crate) fn log_target(url: &str) -> String {
         return unparsed_target(url);
     };
 
-    if u[url::Position::BeforePath..].contains('@') {
+    if has_at_after_authority(url, &u)
+        || (!matches!(u.scheme(), "http" | "https") && url.contains('@'))
+    {
         return unparsed_target(url);
     }
     let Some(host) = u.host_str() else {
         return unparsed_target(url);
     };
     let mut out = format!("{}://", u.scheme());
-    if !u.username().is_empty() || u.password().is_some() {
+    if has_userinfo(&u) || has_ignored_userinfo_controls(url, &u) {
         out.push_str("***@");
     }
     out.push_str(host);
@@ -148,7 +150,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
         parts.push(SecureVec::from(value));
     }
     parts.retain(|p| !p.is_empty());
-    parts.sort_unstable_by(|a, b| {
+    parts.sort_by(|a, b| {
         b.len()
             .cmp(&a.len())
             .then_with(|| a.as_slice().cmp(b.as_slice()))
@@ -157,9 +159,8 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
     parts
 }
 
-/// What a line shows of url text that does not parse: `<scheme>:***` when it opens with `http` or
-/// `https`, else `***` (any other word before a `:` may be a credential). Nothing after the scheme
-/// is shown: without a parse there is no telling credential from host.
+/// The display when the host is uncertain. An opening `http` or `https` scheme becomes
+/// `<scheme>:***`. All other spellings become `***`.
 fn unparsed_target(url: &str) -> String {
     let scheme = url
         .split_once(':')
@@ -168,21 +169,49 @@ fn unparsed_target(url: &str) -> String {
     scheme.map_or_else(|| "***".to_string(), |s| format!("{s}:***"))
 }
 
-/// The ambiguous-URL refusal: `Some(the refusal)` when `url` carries an `@` after its host —
-/// `https://tok/en@collector/…` or `https://u:123/x@collector/…`,
-/// a credential holding an unescaped `/`, `?` or `#`, which a URL parser reads as host `tok` (or
-/// `u`, port `123`) and a path, so the credential would be dialled as a host and written into
-/// lines. A url that does not parse and holds an `@` anywhere is refused the same way
-/// (`https:svc:pa/ss@collector/…` fails on the port `pa`; its credential would silently be
-/// dropped). A parsed url with no `@` after its host is not ambiguous. The refusal shows only
-/// `<scheme>:***` ([`unparsed_target`]): the parser's host of an ambiguous url is the front of the
-/// credential, so no part of the text is echoed.
-pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
-    match parsed_url(url) {
-        Ok(parsed) => ambiguous_words(&unparsed_target(url), &parsed[Position::BeforePath..]),
-        Err(_) if url.contains('@') => ambiguous_words(&unparsed_target(url), "@"),
-        Err(_) => None,
+/// Borrow the HTTP(S) authority and its following text as written, after the URL parser has
+/// identified the scheme. It skips tabs and newlines while consuming leading slashes and
+/// backslashes. Ignored bytes after the last separator (or after the colon in a slashless URL)
+/// belong to the original authority.
+fn http_authority<'a>(url: &'a str, parsed: &url::Url) -> Option<(&'a str, &'a str)> {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
     }
+    let (_, rest) = url.split_once(':')?;
+    let first_content = rest.trim_start_matches(['/', '\\', '\t', '\r', '\n']);
+    let introducers = &rest[..rest.len() - first_content.len()];
+    let start = introducers.rfind(['/', '\\']).map_or(0, |at| at + 1);
+    let rest = &rest[start..];
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    Some(rest.split_at(end))
+}
+
+/// A literal `@` after the original HTTP(S) authority might disappear during path normalization.
+fn has_at_after_authority(url: &str, parsed: &url::Url) -> bool {
+    let tail = match http_authority(url, parsed) {
+        Some((_, tail)) => tail,
+        None => &parsed[Position::BeforePath..],
+    };
+    tail.contains('@')
+}
+
+/// An `@` after the authority may mark a credential whose unescaped delimiter was read as the
+/// end of the host. An unparseable URL containing an `@` is also ambiguous. Both refusals use the
+/// same coarse display as an unparseable URL.
+pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
+    let ambiguous = match parsed_url(url) {
+        Ok(parsed) => has_at_after_authority(url, &parsed),
+        Err(_) => url.contains('@'),
+    };
+    ambiguous.then(|| {
+        let shown = unparsed_target(url);
+        format!(
+            "settings: url `{shown}` is ambiguous: it has an `@` after its host, so what comes before that \
+             `@` would be read as the host and path, not as a credential. Percent-encode a `/`, `?` or \
+             `#` inside the credential (`%2F`, `%3F`, `%23`), or write an `@` meant for the path as \
+             `%40`"
+        )
+    })
 }
 
 /// Split any userinfo OUT of `endpoint`: `(the endpoint without it, Some(Authorization: Basic
@@ -194,11 +223,16 @@ pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     let Ok(parsed) = parsed_url(endpoint) else {
         return (cut_userinfo(endpoint, ""), None);
     };
-    if !has_userinfo(&parsed) {
+    let ignored_controls = has_ignored_userinfo_controls(endpoint, &parsed);
+    if !has_userinfo(&parsed) && !ignored_controls {
         return (endpoint.to_string(), None);
     }
 
-    let authorization = basic_authorization(parsed.username(), parsed.password());
+    let authorization = if ignored_controls {
+        None
+    } else {
+        basic_authorization(parsed.username(), parsed.password())
+    };
     // A parsed URL holds a userinfo only beside a non-empty host and never under `file:` (the URL
     // standard refuses both), so the userinfo is exactly what lies between its scheme and host.
     let prefix = &parsed[..Position::BeforeUsername];
@@ -214,9 +248,18 @@ fn has_userinfo(parsed: &url::Url) -> bool {
     !parsed.username().is_empty() || parsed.password().is_some()
 }
 
-/// Whether `url` parses and carries a userinfo (a username or a password).
+/// Tabs and newlines in HTTP(S) userinfo are discarded by the parser. RFC 7617 still forbids
+/// them, even when the parsed userinfo is empty.
+fn has_ignored_userinfo_controls(url: &str, parsed: &url::Url) -> bool {
+    http_authority(url, parsed)
+        .and_then(|(authority, _)| authority.rsplit_once('@'))
+        .is_some_and(|(userinfo, _)| userinfo.contains(['\t', '\r', '\n']))
+}
+
+/// Whether `url` parses and carries userinfo, including userinfo discarded by the parser.
 pub(crate) fn carries_userinfo(url: &str) -> bool {
-    parsed_url(url).is_ok_and(|parsed| has_userinfo(&parsed))
+    parsed_url(url)
+        .is_ok_and(|parsed| has_userinfo(&parsed) || has_ignored_userinfo_controls(url, &parsed))
 }
 
 #[cfg(test)]
