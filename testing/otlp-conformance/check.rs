@@ -17,7 +17,7 @@
 //! collector output fails the check.
 
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 /// A canonical OTLP AnyValue.
@@ -34,6 +34,7 @@ enum Any {
 }
 
 type Attrs = Vec<(String, Any)>;
+type Received = Vec<(Attrs, String, Span)>;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Event {
@@ -84,8 +85,70 @@ fn val(v: &Value) -> Any {
             None => Any::Double(n.to_string().parse().unwrap_or(f64::NAN)),
         },
         Value::Array(a) => Any::Array(a.iter().map(val).collect()),
-        // serde_json's map is sorted by key: compact, sorted, unescaped non-ASCII.
-        Value::Object(_) => Any::Str(v.to_string()),
+        Value::Object(_) => Any::Str(object_json(v)),
+    }
+}
+
+/// json.dumps(..., sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+/// decoded numbers as binary64 before printing them. serde_json's arbitrary_precision
+/// preserves their source spelling instead; nested objects must retain the old oracle's
+/// value, including integral floats, exponent signs and two-digit negative exponents.
+fn object_json(value: &Value) -> String {
+    match value {
+        Value::Number(n) if !is_integer_text(&n.to_string()) => {
+            let f: f64 = n.to_string().parse().expect("JSON floating-point number");
+            if !f.is_finite() {
+                return if f.is_sign_negative() {
+                    "-Infinity"
+                } else {
+                    "Infinity"
+                }
+                .into();
+            }
+            if f == 0.0 {
+                return if f.is_sign_negative() { "-0.0" } else { "0.0" }.into();
+            }
+            let decimal = f.abs().to_string();
+            let point = decimal.find('.').unwrap_or(decimal.len());
+            let digits: String = decimal.chars().filter(|&c| c != '.').collect();
+            let leading = digits.bytes().take_while(|&b| b == b'0').count();
+            let exponent = point as i32 - leading as i32 - 1;
+            if !(-4..16).contains(&exponent) {
+                let significant = digits[leading..].trim_end_matches('0');
+                let mut out = if f.is_sign_negative() { "-" } else { "" }.to_string();
+                out.push_str(&significant[..1]);
+                if significant.len() > 1 {
+                    out.push('.');
+                    out.push_str(&significant[1..]);
+                }
+                let _ = write!(out, "e{exponent:+03}");
+                out
+            } else {
+                let mut out = f.to_string();
+                if !out.contains('.') {
+                    out.push_str(".0");
+                }
+                out
+            }
+        }
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).expect("JSON key"),
+                        object_json(v)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(object_json).collect::<Vec<_>>().join(",")
+        ),
+        other => other.to_string(),
     }
 }
 
@@ -107,7 +170,7 @@ fn kvs(list: Option<&Value>) -> Attrs {
             }
         }
     }
-    let mut occupied: Vec<String> = eligible
+    let mut occupied: HashSet<String> = eligible
         .iter()
         .filter(|(name, _)| name.contains('.'))
         .map(|(name, _)| name.clone())
@@ -125,7 +188,7 @@ fn kvs(list: Option<&Value>) -> Attrs {
                 name.push_str(".original");
             }
         }
-        occupied.push(name.clone());
+        occupied.insert(name.clone());
         out.push((name, value));
     }
     out
@@ -139,13 +202,8 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Python-style `int(x or 0)` over a JSON number.
-fn num(v: Option<&Value>) -> i128 {
-    match v {
-        Some(Value::Number(n)) => int_of(n)
-            .or_else(|| n.to_string().parse::<f64>().ok().map(|f| f as i128))
-            .unwrap_or(0),
-        _ => 0,
-    }
+fn num(v: Option<&Value>) -> Result<i128, Failure> {
+    nano(v.filter(|value| truthy(value)))
 }
 
 fn text(v: Option<&Value>) -> String {
@@ -206,28 +264,34 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
         let parent = sid(src.get("parent_span_id")).unwrap_or_default();
         let trace = format!("{}{t}", "0".repeat(16));
         if let Some(full) = full {
-            let status = full.get("status").and_then(Value::as_object);
+            let status = full
+                .get("status")
+                .filter(|s| truthy(s))
+                .map(|s| {
+                    s.as_object()
+                        .ok_or("TypeError: fixture status must be an object")
+                })
+                .transpose()?;
             let error = status.and_then(|s| s.get("code")).and_then(Value::as_str) == Some("error");
             let message = text(status.and_then(|s| s.get("message")));
-            let events = full
-                .get("events")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|e| Event {
-                    time: num(e.get("time_ns")),
-                    name: text(e.get("name")),
-                    attrs: kvs(e.get("attributes")),
+            let events = optional_array(full.get("events"))?
+                .iter()
+                .map(|e| {
+                    Ok(Event {
+                        time: num(e.get("time_ns"))?,
+                        name: text(e.get("name")),
+                        attrs: kvs(e.get("attributes")),
+                    })
                 })
-                .collect();
+                .collect::<Result<_, Failure>>()?;
             spans.push(Span {
                 trace,
                 span: s,
                 parent,
                 name: text(full.get("name")),
                 kind: 1,
-                start: num(full.get("start_ns")),
-                end: num(full.get("end_ns")),
+                start: num(full.get("start_ns"))?,
+                end: num(full.get("end_ns"))?,
                 attrs: kvs(full.get("attributes")),
                 events,
                 status: if error {
@@ -237,7 +301,12 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
                 },
             });
         } else {
-            let start = num(r.get("start")) * 1000;
+            let start = num(r.get("start"))?
+                .checked_mul(1000)
+                .ok_or("start exceeds integer range")?;
+            let duration = num(r.get("duration_us"))?
+                .checked_mul(1000)
+                .ok_or("duration exceeds integer range")?;
             let attrs = fields
                 .iter()
                 .filter(|(k, v)| !OWN.contains(&k.as_str()) && !v.is_null())
@@ -250,7 +319,9 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
                 name: text(r.get("name")),
                 kind: 1,
                 start,
-                end: start + num(r.get("duration_us")) * 1000,
+                end: start
+                    .checked_add(duration)
+                    .ok_or("end exceeds integer range")?,
                 attrs,
                 events: Vec::new(),
                 status: (0, String::new()),
@@ -260,42 +331,49 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
     Ok(spans)
 }
 
-fn anyval(a: &Value) -> Any {
-    let Some((k, v)) = a.as_object().and_then(|o| o.iter().next()) else {
-        return Any::Empty;
-    };
-    match k.as_str() {
-        "stringValue" => Any::Str(v.as_str().unwrap_or_default().to_string()),
-        "intValue" => Any::Int(match v {
-            Value::String(s) => s.parse().unwrap_or(i128::MIN),
-            other => other.as_i64().map_or(i128::MIN, i128::from),
-        }),
-        "boolValue" => Any::Bool(v.as_bool().unwrap_or(false)),
-        "doubleValue" => Any::Double(match v {
-            Value::String(s) => s.parse().unwrap_or(f64::NAN),
-            other => other.to_string().parse().unwrap_or(f64::NAN),
-        }),
+fn anyval(a: &Value) -> Result<Any, Failure> {
+    if !truthy(a) {
+        return Ok(Any::Empty);
+    }
+    let fields = a
+        .as_object()
+        .ok_or("TypeError: AnyValue is not an object")?;
+    if fields.len() != 1 {
+        return Err("ValueError: AnyValue must contain exactly one field".into());
+    }
+    let (k, v) = fields.iter().next().expect("one AnyValue field");
+    Ok(match k.as_str() {
+        "stringValue" => Any::Str(v.as_str().ok_or("TypeError: stringValue")?.to_string()),
+        "intValue" => Any::Int(nano(Some(v))?),
+        "boolValue" => Any::Bool(v.as_bool().ok_or("TypeError: boolValue")?),
+        "doubleValue" => Any::Double(
+            match v {
+                Value::String(s) => s.parse(),
+                other => other.to_string().parse(),
+            }
+            .map_err(|_| "ValueError: doubleValue")?,
+        ),
         "arrayValue" => Any::Array(
-            v.get("values")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+            array(v, "values")?
+                .iter()
                 .map(anyval)
-                .collect(),
+                .collect::<Result<_, _>>()?,
         ),
         other => Any::Other(other.to_string(), v.clone()),
-    }
+    })
 }
 
-fn akv(list: Option<&Value>) -> Attrs {
-    list.and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+fn akv(list: Option<&Value>) -> Result<Attrs, Failure> {
+    optional_array(list)?
+        .iter()
         .map(|kv| {
-            (
-                text(kv.get("key")),
-                kv.get("value").map_or(Any::Empty, anyval),
-            )
+            Ok((
+                kv.get("key")
+                    .and_then(Value::as_str)
+                    .ok_or("KeyError: attribute key")?
+                    .to_string(),
+                anyval(kv.get("value").ok_or("KeyError: attribute value")?)?,
+            ))
         })
         .collect()
 }
@@ -304,67 +382,57 @@ fn akv(list: Option<&Value>) -> Attrs {
 fn nano(v: Option<&Value>) -> Result<i128, Failure> {
     match v {
         None => Ok(0),
-        Some(Value::String(s)) => s.parse().map_err(|_| format!("bad number {s:?}")),
-        Some(Value::Number(n)) => int_of(n).ok_or_else(|| format!("bad number {n}")),
+        Some(Value::String(s)) => s.trim().parse().map_err(|_| format!("bad number {s:?}")),
+        Some(Value::Bool(b)) => Ok(i128::from(*b)),
+        Some(Value::Number(n)) => int_of(n)
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= i128::MIN as f64 && *f < i128::MAX as f64)
+                    .map(|f| f as i128)
+            })
+            .ok_or_else(|| format!("bad number {n}")),
         Some(other) => Err(format!("bad number {other}")),
     }
 }
 
 /// (resource attrs, scope name, canonical span) for every span in the collector's file.
-fn received(traces: &str) -> Result<Vec<(Attrs, String, Span)>, Failure> {
+fn received(traces: &str) -> Result<Received, Failure> {
     let mut out = Vec::new();
     for line in traces.lines().filter(|l| !l.trim().is_empty()) {
         let doc: Value = serde_json::from_str(line).map_err(|e| format!("ValueError: {e}"))?;
-        for rs in doc
-            .get("resourceSpans")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let res = akv(rs.get("resource").and_then(|r| r.get("attributes")));
-            for ss in rs
-                .get("scopeSpans")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let scope = text(ss.get("scope").and_then(|s| s.get("name")));
-                for sp in ss
-                    .get("spans")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let st = sp.get("status");
+        for rs in array(&doc, "resourceSpans")? {
+            let res = akv(object_field(rs, "resource", "attributes")?)?;
+            for ss in array(rs, "scopeSpans")? {
+                let scope = string_field(object_field(ss, "scope", "name")?)?;
+                for sp in array(ss, "spans")? {
+                    let status = sp.get("status").filter(|s| truthy(s));
+                    let st = status
+                        .map(|s| s.as_object().ok_or("TypeError: span status"))
+                        .transpose()?;
                     let mut events = Vec::new();
-                    for e in sp
-                        .get("events")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                    {
+                    for e in array(sp, "events")? {
                         events.push(Event {
                             time: nano(e.get("timeUnixNano"))?,
-                            name: text(e.get("name")),
-                            attrs: akv(e.get("attributes")),
+                            name: string_field(e.get("name"))?,
+                            attrs: akv(e.get("attributes"))?,
                         });
                     }
                     out.push((
                         res.clone(),
                         scope.clone(),
                         Span {
-                            trace: text(sp.get("traceId")),
-                            span: text(sp.get("spanId")),
-                            parent: text(sp.get("parentSpanId")),
-                            name: text(sp.get("name")),
-                            kind: num(sp.get("kind")),
+                            trace: string_field(sp.get("traceId"))?,
+                            span: string_field(sp.get("spanId"))?,
+                            parent: string_field(sp.get("parentSpanId"))?,
+                            name: string_field(sp.get("name"))?,
+                            kind: nano(sp.get("kind"))?,
                             start: nano(sp.get("startTimeUnixNano"))?,
                             end: nano(sp.get("endTimeUnixNano"))?,
-                            attrs: akv(sp.get("attributes")),
+                            attrs: akv(sp.get("attributes"))?,
                             events,
                             status: (
-                                num(st.and_then(|s| s.get("code"))),
-                                text(st.and_then(|s| s.get("message"))),
+                                nano(st.and_then(|s| s.get("code")))?,
+                                string_field(st.and_then(|s| s.get("message")))?,
                             ),
                         },
                     ));
@@ -616,8 +684,64 @@ fn well_formed(id: &Value, width: usize) -> bool {
     })
 }
 
-fn array<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
-    v.get(key).and_then(Value::as_array).into_iter().flatten()
+fn array<'a>(v: &'a Value, key: &str) -> Result<&'a [Value], Failure> {
+    let object = v
+        .as_object()
+        .ok_or_else(|| format!("TypeError: {key} parent must be an object"))?;
+    match object.get(key) {
+        None => Ok(&[]),
+        Some(value) => value
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("TypeError: {key} must be an array")),
+    }
+}
+
+fn optional_array(value: Option<&Value>) -> Result<&[Value], Failure> {
+    match value.filter(|v| truthy(v)) {
+        None => Ok(&[]),
+        Some(v) => v
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| "TypeError: expected an array".into()),
+    }
+}
+
+fn object_field<'a>(v: &'a Value, key: &str, field: &str) -> Result<Option<&'a Value>, Failure> {
+    let object = v
+        .as_object()
+        .ok_or_else(|| format!("TypeError: {key} parent must be an object"))?;
+    object
+        .get(key)
+        .map(|value| {
+            value
+                .as_object()
+                .map(|o| o.get(field))
+                .ok_or_else(|| format!("TypeError: {key} must be an object"))
+        })
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn string_field(value: Option<&Value>) -> Result<String, Failure> {
+    match value {
+        None => Ok(String::new()),
+        Some(v) => v
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("TypeError: expected string, got {v}")),
+    }
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
 }
 
 fn control(dir: &str, service: &str, signal: &str, minimum: &str) -> Result<Vec<String>, Failure> {
@@ -632,8 +756,8 @@ fn control(dir: &str, service: &str, signal: &str, minimum: &str) -> Result<Vec<
     let (mut n, mut problems) = (0usize, Vec::new());
     for line in content.lines().filter(|l| !l.trim().is_empty()) {
         let doc: Value = serde_json::from_str(line).map_err(|e| format!("ValueError: {e}"))?;
-        for r in array(&doc, key) {
-            let svc = akv(r.get("resource").and_then(|r| r.get("attributes")))
+        for r in array(&doc, key)? {
+            let svc = akv(object_field(r, "resource", "attributes")?)?
                 .into_iter()
                 .rev()
                 .find(|(k, _)| k == "service.name")
@@ -641,13 +765,17 @@ fn control(dir: &str, service: &str, signal: &str, minimum: &str) -> Result<Vec<
             if svc != Some(Any::Str(service.to_string())) {
                 continue;
             }
-            for sc in array(r, scope_key) {
-                for it in array(sc, item_key) {
+            for sc in array(r, scope_key)? {
+                for it in array(sc, item_key)? {
                     if signal == "metrics" {
-                        n += ["gauge", "sum", "histogram"]
-                            .iter()
-                            .map(|k| it.get(k).map_or(0, |m| array(m, "dataPoints").count()))
-                            .sum::<usize>();
+                        let metric = it
+                            .as_object()
+                            .ok_or("TypeError: metric must be an object")?;
+                        for kind in ["gauge", "sum", "histogram"] {
+                            if let Some(m) = metric.get(kind) {
+                                n += array(m, "dataPoints")?.len();
+                            }
+                        }
                         continue;
                     }
                     n += 1;
@@ -655,15 +783,17 @@ fn control(dir: &str, service: &str, signal: &str, minimum: &str) -> Result<Vec<
                         if !well_formed(&it["traceId"], 32) || !well_formed(&it["spanId"], 16) {
                             problems.push("a span without well-formed ids".to_string());
                         }
-                        if nano(it.get("endTimeUnixNano"))? < nano(it.get("startTimeUnixNano"))? {
+                        let end = it
+                            .get("endTimeUnixNano")
+                            .ok_or("KeyError: endTimeUnixNano")?;
+                        let start = it
+                            .get("startTimeUnixNano")
+                            .ok_or("KeyError: startTimeUnixNano")?;
+                        if nano(Some(end))? < nano(Some(start))? {
                             problems.push("a span that ends before it starts".to_string());
                         }
                     }
-                    if signal == "logs"
-                        && !it
-                            .get("timeUnixNano")
-                            .is_some_and(|t| !t.is_null() && *t != "" && *t != "0" && *t != 0)
-                    {
+                    if signal == "logs" && !it.get("timeUnixNano").is_some_and(truthy) {
                         problems.push("a log record without a timestamp".to_string());
                     }
                 }
@@ -689,10 +819,11 @@ fn read(path: &str) -> Result<String, Failure> {
 enum Report {
     Problems(Vec<String>),
     Number(usize),
+    Text(String),
 }
 
 /// Run one mode; the verdict lines, and whether the run is clean.
-fn run(mode: &str, args: &[String]) -> (String, bool) {
+pub fn run(mode: &str, args: &[String]) -> (String, bool) {
     let arg = |i: usize| {
         args.get(i)
             .map(String::as_str)
@@ -704,10 +835,23 @@ fn run(mode: &str, args: &[String]) -> (String, bool) {
         "control" => control(arg(0)?, arg(1)?, arg(2)?, arg(3)?).map(Report::Problems),
         "count" => Ok(Report::Number(received(&read(arg(0)?)?)?.len())),
         "want" => Ok(Report::Number(expected(&read(arg(0)?)?)?.len())),
+        "artifact" => {
+            let name = arg(1)?;
+            for line in read(arg(0)?)?.lines() {
+                let item: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+                if item["reason"] == "compiler-artifact" && item["target"]["name"] == name {
+                    if let Some(path) = item["executable"].as_str() {
+                        return Ok(Report::Text(format!("{path}\n")));
+                    }
+                }
+            }
+            Err(format!("no executable artifact for {name}"))
+        }
         other => Err(format!("KeyError: {other}")),
     })();
     match outcome {
         Ok(Report::Number(n)) => (format!("{n}\n"), true),
+        Ok(Report::Text(text)) => (text, true),
         Err(message) => (
             format!("FAIL: cannot evaluate OTLP collector output: {message}\n"),
             false,
