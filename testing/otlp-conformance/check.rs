@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The 'intact' half of the OTLP conformance suite. Ordinary regression tests run in the
+//! library test target; the executable checker shares this independent oracle.
+//!
+//!   compare  <fixture.jsonl> <traces.json>     every fixture span arrived intact
+//!   bites    <fixture.jsonl> <traces.json>     the comparison catches planted damage
+//!   control  <dir> <service> <signal> <min>    telemetrygen data arrived well-formed
+//!   count    <traces.json>                     print the number of spans the collector wrote
+//!   want     <fixture.jsonl>                   print the number of spans the fixture must deliver
+//!
+//! `<traces.json>` is the collector file exporter's output: one OTLP/JSON request per line. The
+//! expected spans are derived here from the fixture, independently of the sink's encoder, from the
+//! rules in export-otlp/src/proto.rs's header (the documented mapping); then both sides are reduced
+//! to one canonical form and compared exactly.
+//!
+//! Verdict lines are `FAIL: ...` per problem, or `ok: ...`. A problem or an unreadable
+//! collector output fails the check.
+
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+/// A canonical OTLP AnyValue.
+#[derive(Debug, Clone, PartialEq)]
+enum Any {
+    Empty,
+    Str(String),
+    Int(i128),
+    Bool(bool),
+    Double(f64),
+    Array(Vec<Any>),
+    /// A kind the checker does not model: its name and raw value.
+    Other(String, Value),
+}
+
+type Attrs = Vec<(String, Any)>;
+
+#[derive(Debug, Clone, PartialEq)]
+struct Event {
+    time: i128,
+    name: String,
+    attrs: Attrs,
+}
+
+/// A span in canonical form, on either side of the comparison.
+#[derive(Debug, Clone, PartialEq)]
+struct Span {
+    trace: String,
+    span: String,
+    parent: String,
+    name: String,
+    kind: i128,
+    start: i128,
+    end: i128,
+    attrs: Attrs,
+    events: Vec<Event>,
+    status: (i128, String),
+}
+
+type Failure = String;
+
+fn is_integer_text(text: &str) -> bool {
+    !text.contains(['.', 'e', 'E'])
+}
+
+/// A JSON number as the integer it is written as, or `None` for a float.
+fn int_of(n: &serde_json::Number) -> Option<i128> {
+    let text = n.to_string();
+    if is_integer_text(&text) {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// A fixture JSON value as the canonical OTLP AnyValue.
+fn val(v: &Value) -> Any {
+    match v {
+        Value::Null => Any::Empty,
+        Value::Bool(b) => Any::Bool(*b),
+        Value::String(s) => Any::Str(s.clone()),
+        Value::Number(n) => match int_of(n) {
+            Some(i) => Any::Int(i),
+            None => Any::Double(n.to_string().parse().unwrap_or(f64::NAN)),
+        },
+        Value::Array(a) => Any::Array(a.iter().map(val).collect()),
+        // serde_json's map is sorted by key: compact, sorted, unescaped non-ASCII.
+        Value::Object(_) => Any::Str(v.to_string()),
+    }
+}
+
+/// A 16-hex-digit, non-zero id, lowercased.
+fn sid(x: Option<&Value>) -> Option<String> {
+    let s = x?.as_str()?;
+    let hex = s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex && s.bytes().any(|b| b != b'0')).then(|| s.to_ascii_lowercase())
+}
+
+/// The documented naming rule: qualified keys stay unchanged; bare Busbar fields receive the
+/// busbar namespace. A collision preserves both.
+fn kvs(list: Option<&Value>) -> Attrs {
+    let mut eligible = Vec::new();
+    for kv in list.and_then(Value::as_array).into_iter().flatten() {
+        if let (Some(key), Some(value)) = (kv.get("key").and_then(Value::as_str), kv.get("value")) {
+            if !value.is_null() {
+                eligible.push((key.to_string(), val(value)));
+            }
+        }
+    }
+    let mut occupied: Vec<String> = eligible
+        .iter()
+        .filter(|(name, _)| name.contains('.'))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut out = Vec::new();
+    for (key, value) in eligible {
+        let mut name = if key.contains('.') {
+            key.clone()
+        } else {
+            format!("busbar.{key}")
+        };
+        if !key.contains('.') && occupied.contains(&name) {
+            name = format!("busbar.original.{}", hex(key.as_bytes()));
+            while occupied.contains(&name) {
+                name.push_str(".original");
+            }
+        }
+        occupied.push(name.clone());
+        out.push((name, value));
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Python-style `int(x or 0)` over a JSON number.
+fn num(v: Option<&Value>) -> i128 {
+    match v {
+        Some(Value::Number(n)) => int_of(n)
+            .or_else(|| n.to_string().parse::<f64>().ok().map(|f| f as i128))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn text(v: Option<&Value>) -> String {
+    v.and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+const OWN: [&str; 7] = [
+    "trace_id",
+    "span_id",
+    "parent_span_id",
+    "name",
+    "start",
+    "duration_us",
+    "span",
+];
+
+/// The members of a JSON-object line in the order the file writes them (`serde_json`'s map sorts
+/// them); `None` for anything that is not one object.
+fn ordered(line: &str) -> Option<Vec<(String, Value)>> {
+    struct Members(Vec<(String, Value)>);
+    impl<'de> serde::Deserialize<'de> for Members {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visit;
+            impl<'de> serde::de::Visitor<'de> for Visit {
+                type Value = Members;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Members, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(entry) = map.next_entry::<String, Value>()? {
+                        out.push(entry);
+                    }
+                    Ok(Members(out))
+                }
+            }
+            d.deserialize_map(Visit)
+        }
+    }
+    serde_json::from_str::<Members>(line).ok().map(|m| m.0)
+}
+
+fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
+    let mut spans = Vec::new();
+    for line in fixture.lines() {
+        let Some(fields) = ordered(line) else {
+            continue;
+        };
+        let r: Map<String, Value> = fields.iter().cloned().collect();
+        let full = r.get("span").and_then(Value::as_object);
+        let src: &Map<String, Value> = full.unwrap_or(&r);
+        let (Some(t), Some(s)) = (sid(src.get("trace_id")), sid(src.get("span_id"))) else {
+            continue;
+        };
+        let parent = sid(src.get("parent_span_id")).unwrap_or_default();
+        let trace = format!("{}{t}", "0".repeat(16));
+        if let Some(full) = full {
+            let status = full.get("status").and_then(Value::as_object);
+            let error = status.and_then(|s| s.get("code")).and_then(Value::as_str) == Some("error");
+            let message = text(status.and_then(|s| s.get("message")));
+            let events = full
+                .get("events")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|e| Event {
+                    time: num(e.get("time_ns")),
+                    name: text(e.get("name")),
+                    attrs: kvs(e.get("attributes")),
+                })
+                .collect();
+            spans.push(Span {
+                trace,
+                span: s,
+                parent,
+                name: text(full.get("name")),
+                kind: 1,
+                start: num(full.get("start_ns")),
+                end: num(full.get("end_ns")),
+                attrs: kvs(full.get("attributes")),
+                events,
+                status: if error {
+                    (2, message)
+                } else {
+                    (0, String::new())
+                },
+            });
+        } else {
+            let start = num(r.get("start")) * 1000;
+            let attrs = fields
+                .iter()
+                .filter(|(k, v)| !OWN.contains(&k.as_str()) && !v.is_null())
+                .map(|(k, v)| (format!("busbar.{k}"), val(v)))
+                .collect();
+            spans.push(Span {
+                trace,
+                span: s,
+                parent,
+                name: text(r.get("name")),
+                kind: 1,
+                start,
+                end: start + num(r.get("duration_us")) * 1000,
+                attrs,
+                events: Vec::new(),
+                status: (0, String::new()),
+            });
+        }
+    }
+    Ok(spans)
+}
+
+fn anyval(a: &Value) -> Any {
+    let Some((k, v)) = a.as_object().and_then(|o| o.iter().next()) else {
+        return Any::Empty;
+    };
+    match k.as_str() {
+        "stringValue" => Any::Str(v.as_str().unwrap_or_default().to_string()),
+        "intValue" => Any::Int(match v {
+            Value::String(s) => s.parse().unwrap_or(i128::MIN),
+            other => other.as_i64().map_or(i128::MIN, i128::from),
+        }),
+        "boolValue" => Any::Bool(v.as_bool().unwrap_or(false)),
+        "doubleValue" => Any::Double(match v {
+            Value::String(s) => s.parse().unwrap_or(f64::NAN),
+            other => other.to_string().parse().unwrap_or(f64::NAN),
+        }),
+        "arrayValue" => Any::Array(
+            v.get("values")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(anyval)
+                .collect(),
+        ),
+        other => Any::Other(other.to_string(), v.clone()),
+    }
+}
+
+fn akv(list: Option<&Value>) -> Attrs {
+    list.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|kv| {
+            (
+                text(kv.get("key")),
+                kv.get("value").map_or(Any::Empty, anyval),
+            )
+        })
+        .collect()
+}
+
+/// A decimal-string or number field, as the collector writes `startTimeUnixNano`.
+fn nano(v: Option<&Value>) -> Result<i128, Failure> {
+    match v {
+        None => Ok(0),
+        Some(Value::String(s)) => s.parse().map_err(|_| format!("bad number {s:?}")),
+        Some(Value::Number(n)) => int_of(n).ok_or_else(|| format!("bad number {n}")),
+        Some(other) => Err(format!("bad number {other}")),
+    }
+}
+
+/// (resource attrs, scope name, canonical span) for every span in the collector's file.
+fn received(traces: &str) -> Result<Vec<(Attrs, String, Span)>, Failure> {
+    let mut out = Vec::new();
+    for line in traces.lines().filter(|l| !l.trim().is_empty()) {
+        let doc: Value = serde_json::from_str(line).map_err(|e| format!("ValueError: {e}"))?;
+        for rs in doc
+            .get("resourceSpans")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let res = akv(rs.get("resource").and_then(|r| r.get("attributes")));
+            for ss in rs
+                .get("scopeSpans")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let scope = text(ss.get("scope").and_then(|s| s.get("name")));
+                for sp in ss
+                    .get("spans")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let st = sp.get("status");
+                    let mut events = Vec::new();
+                    for e in sp
+                        .get("events")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        events.push(Event {
+                            time: nano(e.get("timeUnixNano"))?,
+                            name: text(e.get("name")),
+                            attrs: akv(e.get("attributes")),
+                        });
+                    }
+                    out.push((
+                        res.clone(),
+                        scope.clone(),
+                        Span {
+                            trace: text(sp.get("traceId")),
+                            span: text(sp.get("spanId")),
+                            parent: text(sp.get("parentSpanId")),
+                            name: text(sp.get("name")),
+                            kind: num(sp.get("kind")),
+                            start: nano(sp.get("startTimeUnixNano"))?,
+                            end: nano(sp.get("endTimeUnixNano"))?,
+                            attrs: akv(sp.get("attributes")),
+                            events,
+                            status: (
+                                num(st.and_then(|s| s.get("code"))),
+                                text(st.and_then(|s| s.get("message"))),
+                            ),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn compare(fixture: &str, traces: &str) -> Result<Vec<String>, Failure> {
+    let want = expected(fixture)?;
+    let got = received(traces)?;
+    let mut problems = Vec::new();
+    if want.is_empty() {
+        return Ok(vec!["the fixture holds no span: nothing to compare".into()]);
+    }
+    let service = vec![("service.name".to_string(), Any::Str("busbar".into()))];
+    if let Some((res, _, _)) = got.iter().find(|(res, _, _)| *res != service) {
+        problems.push(format!("resource is {res:?}, not service.name=busbar"));
+    }
+    if let Some((_, scope, _)) = got.iter().find(|(_, scope, _)| scope != "busbar") {
+        problems.push(format!("scope name is {scope:?}, not 'busbar'"));
+    }
+    let mut by: HashMap<(String, String), &Span> = HashMap::new();
+    for (_, _, s) in &got {
+        by.insert((s.trace.clone(), s.span.clone()), s);
+    }
+    if by.len() != got.len() {
+        problems.push("a span arrived more than once".into());
+    }
+    for w in &want {
+        let Some(g) = by.remove(&(w.trace.clone(), w.span.clone())) else {
+            problems.push(format!("span {} ({}) never arrived", w.span, w.name));
+            continue;
+        };
+        let fields: [(&str, bool, String, String); 10] = [
+            (
+                "trace",
+                w.trace == g.trace,
+                format!("{:?}", g.trace),
+                format!("{:?}", w.trace),
+            ),
+            (
+                "span",
+                w.span == g.span,
+                format!("{:?}", g.span),
+                format!("{:?}", w.span),
+            ),
+            (
+                "parent",
+                w.parent == g.parent,
+                format!("{:?}", g.parent),
+                format!("{:?}", w.parent),
+            ),
+            (
+                "name",
+                w.name == g.name,
+                format!("{:?}", g.name),
+                format!("{:?}", w.name),
+            ),
+            (
+                "kind",
+                w.kind == g.kind,
+                format!("{:?}", g.kind),
+                format!("{:?}", w.kind),
+            ),
+            (
+                "start",
+                w.start == g.start,
+                format!("{:?}", g.start),
+                format!("{:?}", w.start),
+            ),
+            (
+                "end",
+                w.end == g.end,
+                format!("{:?}", g.end),
+                format!("{:?}", w.end),
+            ),
+            (
+                "attrs",
+                w.attrs == g.attrs,
+                format!("{:?}", g.attrs),
+                format!("{:?}", w.attrs),
+            ),
+            (
+                "events",
+                w.events == g.events,
+                format!("{:?}", g.events),
+                format!("{:?}", w.events),
+            ),
+            (
+                "status",
+                w.status == g.status,
+                format!("{:?}", g.status),
+                format!("{:?}", w.status),
+            ),
+        ];
+        for (field, same, arrived, sent) in fields {
+            if !same {
+                problems.push(format!(
+                    "span {}: {field} arrived as {arrived}, sent {sent}",
+                    w.name
+                ));
+            }
+        }
+    }
+    let mut extra: Vec<_> = by.into_iter().collect();
+    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((_, s), g) in extra {
+        problems.push(format!("unexpected span {s} ({}) arrived", g.name));
+    }
+    Ok(problems)
+}
+
+type Spans<'a> = Vec<&'a mut Value>;
+
+/// Every span of one OTLP/JSON request, with the path to it.
+fn span_refs(doc: &mut Value) -> Spans<'_> {
+    let mut out = Vec::new();
+    if let Some(rss) = doc.get_mut("resourceSpans").and_then(Value::as_array_mut) {
+        for rs in rss {
+            if let Some(sss) = rs.get_mut("scopeSpans").and_then(Value::as_array_mut) {
+                for ss in sss {
+                    if let Some(sps) = ss.get_mut("spans").and_then(Value::as_array_mut) {
+                        out.extend(sps.iter_mut());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn any_span(doc: &Value, pred: impl Fn(&Value) -> bool) -> bool {
+    let mut d = doc.clone();
+    span_refs(&mut d).iter().any(|s| pred(s))
+}
+
+/// Damage one span of one request the way a lossy exporter would. `None`: no request holds a
+/// span the damage applies to (the comparison cannot be tested against it).
+fn damage(name: &str, docs: &mut [Value]) -> Option<()> {
+    type Pick = fn(&Value) -> bool;
+    let has: Pick = match name {
+        "a dropped attribute" => |s| s["attributes"].as_array().is_some_and(|a| a.len() > 1),
+        "a changed attribute type" => |s| s["attributes"].as_array().is_some_and(|a| !a.is_empty()),
+        "a lost parent" => |s| {
+            s.get("parentSpanId")
+                .is_some_and(|p| !p.is_null() && *p != "")
+        },
+        "a lost event" => |s| s["events"].as_array().is_some_and(|e| !e.is_empty()),
+        _ => |_| true,
+    };
+    // Requests are searched in order; the first holding a matching span is damaged.
+    let index = docs.iter().position(|d| any_span(d, has))?;
+    let doc = &mut docs[index];
+    if name == "a lost resource" {
+        let first = doc.get_mut("resourceSpans")?.get_mut(0)?.as_object_mut()?;
+        first.remove("resource");
+        return Some(());
+    }
+    if name == "a lost span" {
+        let spans = doc
+            .get_mut("resourceSpans")?
+            .get_mut(0)?
+            .get_mut("scopeSpans")?
+            .get_mut(0)?
+            .get_mut("spans")?
+            .as_array_mut()?;
+        if spans.is_empty() {
+            return None;
+        }
+        spans.remove(0);
+        return Some(());
+    }
+    let span = span_refs(doc).into_iter().find(|s| has(s))?;
+    match name {
+        "a dropped attribute" => {
+            span["attributes"].as_array_mut()?.remove(0);
+        }
+        "a changed attribute type" => {
+            let value = span["attributes"][0].get_mut("value")?.as_object_mut()?;
+            value.insert("intValue".into(), json!("1"));
+            value.remove("stringValue");
+        }
+        "a shifted timestamp" => {
+            let start: i128 = span["startTimeUnixNano"].as_str()?.parse().ok()?;
+            span["startTimeUnixNano"] = json!((start + 1).to_string());
+        }
+        "a changed span id" => {
+            span["spanId"] = json!("ffffffffffffffff");
+        }
+        "a lost parent" => {
+            span.as_object_mut()?.remove("parentSpanId");
+        }
+        "a lost event" => {
+            span["events"].as_array_mut()?.pop();
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+const DAMAGE: [&str; 8] = [
+    "a dropped attribute",
+    "a changed attribute type",
+    "a shifted timestamp",
+    "a changed span id",
+    "a lost parent",
+    "a lost event",
+    "a lost resource",
+    "a lost span",
+];
+
+/// Damage the received spans in ways a lossy exporter would; every one must be caught.
+fn bites(fixture: &str, traces: &str) -> Result<Vec<String>, Failure> {
+    if !compare(fixture, traces)?.is_empty() {
+        return Ok(vec![
+            "the undamaged file does not compare clean; cannot test the comparison".into(),
+        ]);
+    }
+    let lines: Vec<Value> = traces
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(|e| format!("ValueError: {e}")))
+        .collect::<Result<_, _>>()?;
+    let mut missed = Vec::new();
+    for name in DAMAGE {
+        let mut docs = lines.clone();
+        // A damage with no span to apply to is an error of the run, as the missing `next()` was.
+        damage(name, &mut docs)
+            .ok_or_else(|| format!("StopIteration: nothing to damage for {name}"))?;
+        let damaged: String = docs.iter().map(|d| format!("{d}\n")).collect();
+        if compare(fixture, &damaged)?.is_empty() {
+            missed.push(name);
+        }
+    }
+    Ok(missed
+        .into_iter()
+        .map(|m| format!("the comparison did not catch: {m}"))
+        .collect())
+}
+
+fn well_formed(id: &Value, width: usize) -> bool {
+    id.as_str().is_some_and(|s| {
+        s.len() == width
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn array<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    v.get(key).and_then(Value::as_array).into_iter().flatten()
+}
+
+fn control(dir: &str, service: &str, signal: &str, minimum: &str) -> Result<Vec<String>, Failure> {
+    let (key, scope_key, item_key) = match signal {
+        "traces" => ("resourceSpans", "scopeSpans", "spans"),
+        "metrics" => ("resourceMetrics", "scopeMetrics", "metrics"),
+        "logs" => ("resourceLogs", "scopeLogs", "logRecords"),
+        other => return Err(format!("KeyError: {other}")),
+    };
+    let content = std::fs::read_to_string(format!("{dir}/{signal}.json"))
+        .map_err(|e| format!("OSError: {e}"))?;
+    let (mut n, mut problems) = (0usize, Vec::new());
+    for line in content.lines().filter(|l| !l.trim().is_empty()) {
+        let doc: Value = serde_json::from_str(line).map_err(|e| format!("ValueError: {e}"))?;
+        for r in array(&doc, key) {
+            let svc = akv(r.get("resource").and_then(|r| r.get("attributes")))
+                .into_iter()
+                .rev()
+                .find(|(k, _)| k == "service.name")
+                .map(|(_, v)| v);
+            if svc != Some(Any::Str(service.to_string())) {
+                continue;
+            }
+            for sc in array(r, scope_key) {
+                for it in array(sc, item_key) {
+                    if signal == "metrics" {
+                        n += ["gauge", "sum", "histogram"]
+                            .iter()
+                            .map(|k| it.get(k).map_or(0, |m| array(m, "dataPoints").count()))
+                            .sum::<usize>();
+                        continue;
+                    }
+                    n += 1;
+                    if signal == "traces" {
+                        if !well_formed(&it["traceId"], 32) || !well_formed(&it["spanId"], 16) {
+                            problems.push("a span without well-formed ids".to_string());
+                        }
+                        if nano(it.get("endTimeUnixNano"))? < nano(it.get("startTimeUnixNano"))? {
+                            problems.push("a span that ends before it starts".to_string());
+                        }
+                    }
+                    if signal == "logs"
+                        && !it
+                            .get("timeUnixNano")
+                            .is_some_and(|t| !t.is_null() && *t != "" && *t != "0" && *t != 0)
+                    {
+                        problems.push("a log record without a timestamp".to_string());
+                    }
+                }
+            }
+        }
+    }
+    let minimum: usize = minimum
+        .parse()
+        .map_err(|_| format!("ValueError: {minimum}"))?;
+    if n < minimum {
+        problems.push(format!(
+            "{signal} for service {service}: {n} arrived, at least {minimum} sent"
+        ));
+    }
+    Ok(problems)
+}
+
+fn read(path: &str) -> Result<String, Failure> {
+    std::fs::read_to_string(path).map_err(|e| format!("OSError: {e}"))
+}
+
+/// What a mode reports: problems found (none: clean), or a number the suite reads.
+enum Report {
+    Problems(Vec<String>),
+    Number(usize),
+}
+
+/// Run one mode; the verdict lines, and whether the run is clean.
+fn run(mode: &str, args: &[String]) -> (String, bool) {
+    let arg = |i: usize| {
+        args.get(i)
+            .map(String::as_str)
+            .ok_or("IndexError".to_string())
+    };
+    let outcome: Result<Report, Failure> = (|| match mode {
+        "compare" => compare(&read(arg(0)?)?, &read(arg(1)?)?).map(Report::Problems),
+        "bites" => bites(&read(arg(0)?)?, &read(arg(1)?)?).map(Report::Problems),
+        "control" => control(arg(0)?, arg(1)?, arg(2)?, arg(3)?).map(Report::Problems),
+        "count" => Ok(Report::Number(received(&read(arg(0)?)?)?.len())),
+        "want" => Ok(Report::Number(expected(&read(arg(0)?)?)?.len())),
+        other => Err(format!("KeyError: {other}")),
+    })();
+    match outcome {
+        Ok(Report::Number(n)) => (format!("{n}\n"), true),
+        Err(message) => (
+            format!("FAIL: cannot evaluate OTLP collector output: {message}\n"),
+            false,
+        ),
+        Ok(Report::Problems(problems)) if problems.is_empty() => (
+            format!(
+                "ok: {mode} {}\n",
+                args.get(1..).unwrap_or_default().join(" ")
+            ),
+            true,
+        ),
+        Ok(Report::Problems(problems)) => (
+            problems.iter().map(|p| format!("FAIL: {p}\n")).collect(),
+            false,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = concat!(
+        r#"{"trace_id":"00000000000000a1","span_id":"00000000000000b1","name":"one","start":1700000000000000,"duration_us":2500,"zone":"main","lane":7}"#,
+        "\n",
+        r#"{"trace_id":"00000000000000a1","span_id":"00000000000000b2","parent_span_id":"00000000000000b1","name":"two","start":1700000000000100,"duration_us":2000,"zone":"main","label":true}"#,
+        "\n",
+        "this line is not json\n",
+        r#"{"trace_id":"00000000000000a4","span_id":"0000000000000000","name":"no.span","start":1,"duration_us":1}"#,
+        "\n",
+        r#"{"trace_id":"00000000000000a5","span_id":"00000000000000b5","span":{"trace_id":"00000000000000a5","span_id":"00000000000000b5","name":"full","start_ns":1700000003000000123,"end_ns":1700000003000004567,"attributes":[{"key":"s","value":"text"},{"key":"x.y","value":0.5}],"events":[{"time_ns":1700000003000001000,"name":"first","attributes":[]}],"status":{"code":"error","message":"boom"}}}"#,
+        "\n",
+    );
+
+    fn attr(key: &str, value: Value) -> Value {
+        json!({"key": key, "value": value})
+    }
+
+    /// What the collector writes for FIXTURE: the exact reverse of the documented mapping.
+    fn collected() -> String {
+        let span = |trace: &str,
+                    id: &str,
+                    parent: Option<&str>,
+                    name: &str,
+                    start: u64,
+                    end: u64,
+                    attrs: Vec<Value>,
+                    events: Vec<Value>,
+                    status: Value| {
+            let mut s = json!({"traceId": format!("{}{trace}", "0".repeat(16)), "spanId": id, "name": name,
+                "kind": 1, "startTimeUnixNano": start.to_string(), "endTimeUnixNano": end.to_string(),
+                "attributes": attrs, "events": events, "status": status});
+            if let Some(p) = parent {
+                s["parentSpanId"] = json!(p);
+            }
+            s
+        };
+        let spans = vec![
+            span(
+                "00000000000000a1",
+                "00000000000000b1",
+                None,
+                "one",
+                1_700_000_000_000_000_000,
+                1_700_000_000_002_500_000,
+                vec![
+                    attr("busbar.zone", json!({"stringValue": "main"})),
+                    attr("busbar.lane", json!({"intValue": "7"})),
+                ],
+                vec![],
+                json!({}),
+            ),
+            span(
+                "00000000000000a1",
+                "00000000000000b2",
+                Some("00000000000000b1"),
+                "two",
+                1_700_000_000_000_100_000,
+                1_700_000_000_002_100_000,
+                vec![
+                    attr("busbar.zone", json!({"stringValue": "main"})),
+                    attr("busbar.label", json!({"boolValue": true})),
+                ],
+                vec![],
+                json!({}),
+            ),
+            span(
+                "00000000000000a5",
+                "00000000000000b5",
+                None,
+                "full",
+                1_700_000_003_000_000_123,
+                1_700_000_003_000_004_567,
+                vec![
+                    attr("busbar.s", json!({"stringValue": "text"})),
+                    attr("x.y", json!({"doubleValue": 0.5})),
+                ],
+                vec![
+                    json!({"timeUnixNano": "1700000003000001000", "name": "first", "attributes": []}),
+                ],
+                json!({"code": 2, "message": "boom"}),
+            ),
+        ];
+        let doc = json!({"resourceSpans": [{"resource": {"attributes": [attr("service.name", json!({"stringValue": "busbar"}))]},
+            "scopeSpans": [{"scope": {"name": "busbar"}, "spans": spans}]}]});
+        format!("{doc}\n")
+    }
+
+    #[test]
+    fn the_fixture_yields_exactly_the_spans_the_mapping_documents() {
+        let want = expected(FIXTURE).unwrap();
+        assert_eq!(want.len(), 3, "non-JSON, zero-id spans are no span");
+        assert_eq!(want[1].parent, "00000000000000b1");
+        assert_eq!(want[0].end - want[0].start, 2_500_000);
+        assert_eq!(want[2].status, (2, "boom".to_string()));
+    }
+
+    #[test]
+    fn nested_objects_keep_the_original_checkers_float_text() {
+        let value: Value = serde_json::from_str(
+            r#"{"z":[1e0,1e-5,1e16,-0.0,1.2300],"a":{"é":1e-4,"tiny":1e-7,"large":1e15}}"#,
+        )
+        .unwrap();
+        assert_eq!(val(&value), Any::Str(
+            r#"{"a":{"large":1000000000000000.0,"tiny":1e-07,"é":0.0001},"z":[1.0,1e-05,1e+16,-0.0,1.23]}"#.into()
+        ));
+    }
+
+    #[test]
+    fn multiple_anyvalue_fields_are_refused_even_when_the_first_matches() {
+        let traces = collected().replace(
+            r#"{"stringValue":"main"}"#,
+            r#"{"stringValue":"main","unknownValue":1}"#,
+        );
+        assert!(compare(FIXTURE, &traces).is_err());
+    }
+
+    #[test]
+    fn duplicate_extra_and_absent_spans_never_compare_clean() {
+        let traces = collected();
+        let duplicated = format!("{traces}{traces}");
+        assert!(compare(FIXTURE, &duplicated)
+            .unwrap()
+            .iter()
+            .any(|p| p == "a span arrived more than once"));
+        let extra = traces.replace("00000000000000b1", "00000000000000ff");
+        assert!(compare(FIXTURE, &extra)
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("unexpected span")));
+        assert_eq!(
+            compare("", &traces).unwrap(),
+            ["the fixture holds no span: nothing to compare"]
+        );
+        assert_eq!(expected(include_str!("fixture.jsonl")).unwrap().len(), 7);
+        assert_eq!(received(&duplicated).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn control_retains_timestamp_truthiness_and_exact_minimum() {
+        let dir = std::env::temp_dir().join(format!("otlp-control-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("logs.json");
+        let doc = json!({"resourceLogs": [{"resource": {"attributes": [
+            {"key":"service.name", "value":{"stringValue":"ctl"}}
+        ]}, "scopeLogs":[{"logRecords":[{"timeUnixNano":"0"}]}]}]});
+        std::fs::write(&path, doc.to_string()).unwrap();
+        assert_eq!(
+            control(dir.to_str().unwrap(), "ctl", "logs", "1").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            control(dir.to_str().unwrap(), "ctl", "logs", "2").unwrap(),
+            ["logs for service ctl: 1 arrived, at least 2 sent"]
+        );
+        std::fs::write(
+            &path,
+            doc.to_string()
+                .replace(r#""timeUnixNano":"0""#, r#""timeUnixNano":0"#),
+        )
+        .unwrap();
+        assert_eq!(
+            control(dir.to_str().unwrap(), "ctl", "logs", "1").unwrap(),
+            ["a log record without a timestamp"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_the_mapping_documents_compares_clean_and_every_damage_is_caught() {
+        let traces = collected();
+        assert_eq!(compare(FIXTURE, &traces).unwrap(), Vec::<String>::new());
+        assert_eq!(bites(FIXTURE, &traces).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_shifted_timestamp_a_wrong_resource_and_a_missing_span_are_reported() {
+        let shifted = collected().replace("1700000000000100000", "1700000000000100001");
+        let problems = compare(FIXTURE, &shifted).unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("span two: start arrived as")),
+            "{problems:?}"
+        );
+        let wrong =
+            collected().replace(r#"{"stringValue":"busbar"}"#, r#"{"stringValue":"other"}"#);
+        assert!(compare(FIXTURE, &wrong)
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("not service.name=busbar")));
+        assert!(compare(FIXTURE, "")
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("never arrived")));
+    }
+
+    #[test]
+    fn the_counts_and_an_unreadable_file_are_reported_as_the_suite_reads_them() {
+        let dir = std::env::temp_dir().join(format!("otlp-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (traces, fixture) = (dir.join("t.json"), dir.join("f.jsonl"));
+        std::fs::write(&traces, collected()).unwrap();
+        std::fs::write(&fixture, FIXTURE).unwrap();
+        let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        assert_eq!(run("count", &[path(&traces)]), ("3\n".to_string(), true));
+        assert_eq!(run("want", &[path(&fixture)]), ("3\n".to_string(), true));
+        let (report, clean) = run("compare", &[path(&fixture), path(&dir.join("absent"))]);
+        assert!(
+            !clean && report.starts_with("FAIL: cannot evaluate OTLP collector output: OSError"),
+            "{report}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
