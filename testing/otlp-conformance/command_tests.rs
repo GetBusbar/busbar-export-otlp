@@ -185,7 +185,10 @@ fn verdict_strings_preserve_controls_unicode_and_non_utf8_reason_bytes() {
 
 #[test]
 fn a_child_ignoring_term_is_killed_after_its_leader_exits() {
-    let program = format!("sh -c 'trap \"\" TERM; sleep {FIXTURE_FAILSAFE_SECONDS}' & echo '{READY}'; exit {FIXTURE_EXIT}");
+    // The child inherits ignored TERM and the output pipe from its first instruction.
+    let program = format!(
+        "trap '' TERM; sleep {FIXTURE_FAILSAFE_SECONDS} & echo '{READY}'; exit {FIXTURE_EXIT}"
+    );
     let o = run(&[COMMAND_SECONDS, "sh", "-c", &program]);
     assert_eq!(o.status.code(), Some(FIXTURE_EXIT));
     assert!(stdout(&o).contains(READY));

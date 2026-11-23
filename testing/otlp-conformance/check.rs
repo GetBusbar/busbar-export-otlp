@@ -28,6 +28,8 @@ enum Any {
     Int(i128),
     Bool(bool),
     Double(f64),
+    /// NaN compares equal to another NaN in the oracle.
+    NaN,
     Array(Vec<Any>),
     /// A kind the checker does not model: its name and raw value.
     Other(String, Value),
@@ -82,9 +84,15 @@ fn val(v: &Value) -> Any {
         Value::String(s) => Any::Str(s.clone()),
         Value::Number(n) => match int_of(n) {
             Some(i) => Any::Int(i),
-            None => Any::Double(n.to_string().parse().unwrap_or(f64::NAN)),
+            None => Any::Double(n.to_string().parse().expect("JSON number")),
         },
         Value::Array(a) => Any::Array(a.iter().map(val).collect()),
+        Value::Object(m) if m.len() == 1 => match m.get("$busbar_f64").and_then(Value::as_str) {
+            Some("NaN") => Any::NaN,
+            Some("inf") => Any::Double(f64::INFINITY),
+            Some("-inf") => Any::Double(f64::NEG_INFINITY),
+            _ => Any::Str(object_json(v)),
+        },
         Value::Object(_) => Any::Str(object_json(v)),
     }
 }
@@ -307,11 +315,20 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
             let duration = num(r.get("duration_us"))?
                 .checked_mul(1000)
                 .ok_or("duration exceeds integer range")?;
-            let attrs = fields
+            // Inspect the last occurrence of each raw member before filtering nulls.
+            let mut seen = HashSet::new();
+            let mut attrs: Attrs = fields
                 .iter()
-                .filter(|(k, v)| !OWN.contains(&k.as_str()) && !v.is_null())
-                .map(|(k, v)| (format!("busbar.{k}"), val(v)))
+                .rev()
+                .filter(|(k, v)| {
+                    seen.insert(k.as_str()) && !OWN.contains(&k.as_str()) && !v.is_null()
+                })
+                .map(|(k, v)| {
+                    let key = k.strip_prefix("attr.").unwrap_or(k);
+                    (format!("busbar.{key}"), val(v))
+                })
                 .collect();
+            attrs.reverse();
             spans.push(Span {
                 trace,
                 span: s,
@@ -346,13 +363,22 @@ fn anyval(a: &Value) -> Result<Any, Failure> {
         "stringValue" => Any::Str(v.as_str().ok_or("TypeError: stringValue")?.to_string()),
         "intValue" => Any::Int(nano(Some(v))?),
         "boolValue" => Any::Bool(v.as_bool().ok_or("TypeError: boolValue")?),
-        "doubleValue" => Any::Double(
-            match v {
-                Value::String(s) => s.parse(),
-                other => other.to_string().parse(),
+        "doubleValue" => match v.as_str() {
+            Some("NaN") => Any::NaN,
+            Some("Infinity") => Any::Double(f64::INFINITY),
+            Some("-Infinity") => Any::Double(f64::NEG_INFINITY),
+            text => {
+                let number = match text {
+                    Some(s) => s.parse::<f64>().ok(),
+                    None => v.as_f64(),
+                };
+                Any::Double(
+                    number
+                        .filter(|n| n.is_finite())
+                        .ok_or("ValueError: doubleValue")?,
+                )
             }
-            .map_err(|_| "ValueError: doubleValue")?,
-        ),
+        },
         "arrayValue" => Any::Array(
             array(v, "values")?
                 .iter()
@@ -967,6 +993,55 @@ mod tests {
         assert_eq!(want[1].parent, "00000000000000b1");
         assert_eq!(want[0].end - want[0].start, 2_500_000);
         assert_eq!(want[2].status, (2, "boom".to_string()));
+    }
+
+    #[test]
+    fn projected_attributes_follow_the_order_of_their_last_raw_members() {
+        let fixture = r#"{"trace_id":"00000000000000a1","span_id":"00000000000000b1","attr.zone":"old","gone":true,"lane":7,"attr.attr.name":"nested","attr.zone":"new","gone":null}"#;
+        let want = expected(fixture).unwrap();
+        assert_eq!(
+            want[0].attrs,
+            [
+                ("busbar.lane".to_string(), Any::Int(7)),
+                ("busbar.attr.name".to_string(), Any::Str("nested".into())),
+                ("busbar.zone".to_string(), Any::Str("new".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn nonfinite_doubles_compare_with_otlp_json_at_leaves_and_in_arrays() {
+        let fixture = FIXTURE.replace(
+            r#""zone":"main","lane":7"#,
+            concat!(
+                r#""zone":{"$busbar_f64":"NaN"},"lane":[{"$busbar_f64":"inf"},{"$busbar_f64":"-inf"},"NaN","#,
+                r#"{"nested":{"$busbar_f64":"NaN"}},{"$busbar_f64":"NaN","extra":true}]"#,
+            ),
+        );
+        let mut capture: Value = serde_json::from_str(&collected()).unwrap();
+        let span = span_refs(&mut capture).into_iter().next().unwrap();
+        let attributes = &mut span["attributes"];
+        attributes[0]["value"] = json!({"doubleValue": "NaN"});
+        attributes[1]["value"] = json!({"arrayValue": {"values": [
+            {"doubleValue": "Infinity"},
+            {"doubleValue": "-Infinity"},
+            {"stringValue": "NaN"},
+            {"stringValue": r#"{"nested":{"$busbar_f64":"NaN"}}"#},
+            {"stringValue": r#"{"$busbar_f64":"NaN","extra":true}"#},
+        ]}});
+        let traces = capture.to_string();
+        assert!(compare(&fixture, &traces).unwrap().is_empty());
+        let wrong_sign = traces.replace(
+            r#""doubleValue":"-Infinity""#,
+            r#""doubleValue":"Infinity""#,
+        );
+        assert!(compare(&fixture, &wrong_sign)
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("attrs")));
+        let wrong_spelling =
+            traces.replace(r#""doubleValue":"Infinity""#, r#""doubleValue":"inf""#);
+        assert!(compare(&fixture, &wrong_spelling).is_err());
     }
 
     #[test]
