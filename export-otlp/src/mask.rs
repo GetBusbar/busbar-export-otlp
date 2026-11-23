@@ -9,6 +9,9 @@ use busbar_plugin_abi::secure::SecureVec;
 /// What a masked part reads as.
 const MASK: &[u8] = b"***";
 
+/// Additional pair separators recognized when masking a query.
+pub(crate) const SECONDARY_PAIR_SEPARATORS: [char; 2] = ['?', ';'];
+
 /// A query or fragment key holding any of these (in any case) names a secret.
 const SECRET_WORDS: &[&str] = &[
     "token",
@@ -65,7 +68,9 @@ fn mask_pairs(out: &mut SecureVec, s: &str, open: bool) {
     let mut after = None;
     let mut pair_at = start;
     for (i, separator) in s.as_bytes()[start..].iter().copied().enumerate() {
-        if matches!(separator, b'?' | b'#' | b'&' | b';') {
+        if matches!(separator, b'#' | b'&')
+            || SECONDARY_PAIR_SEPARATORS.contains(&char::from(separator))
+        {
             let at = start + i;
             masked = push_pair(
                 out,
