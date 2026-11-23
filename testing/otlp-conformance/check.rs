@@ -25,7 +25,7 @@ use std::fmt::Write as _;
 enum Any {
     Empty,
     Str(String),
-    Int(i128),
+    Int(i64),
     Bool(bool),
     Double(f64),
     /// NaN compares equal to another NaN in the oracle.
@@ -40,7 +40,7 @@ type Received = Vec<(Attrs, String, Span)>;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Event {
-    time: i128,
+    time: u64,
     name: String,
     attrs: Attrs,
 }
@@ -53,8 +53,8 @@ struct Span {
     parent: String,
     name: String,
     kind: i128,
-    start: i128,
-    end: i128,
+    start: u64,
+    end: u64,
     attrs: Attrs,
     events: Vec<Event>,
     status: (i128, String),
@@ -82,10 +82,15 @@ fn val(v: &Value) -> Any {
         Value::Null => Any::Empty,
         Value::Bool(b) => Any::Bool(*b),
         Value::String(s) => Any::Str(s.clone()),
-        Value::Number(n) => match int_of(n) {
-            Some(i) => Any::Int(i),
-            None => Any::Double(n.to_string().parse().expect("JSON number")),
-        },
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Any::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                Any::Str(u.to_string())
+            } else {
+                Any::Double(n.as_f64().expect("finite fixture number"))
+            }
+        }
         Value::Array(a) => Any::Array(a.iter().map(val).collect()),
         Value::Object(m) if m.len() == 1 => match m.get("$busbar_f64").and_then(Value::as_str) {
             Some("NaN") => Any::NaN,
@@ -94,6 +99,15 @@ fn val(v: &Value) -> Any {
             _ => Any::Str(object_json(v)),
         },
         Value::Object(_) => Any::Str(object_json(v)),
+    }
+}
+
+fn fixture_numbers_are_finite(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_f64().is_some(),
+        Value::Array(items) => items.iter().all(fixture_numbers_are_finite),
+        Value::Object(fields) => fields.values().all(fixture_numbers_are_finite),
+        _ => true,
     }
 }
 
@@ -209,9 +223,9 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// Python-style `int(x or 0)` over a JSON number.
-fn num(v: Option<&Value>) -> Result<i128, Failure> {
-    nano(v.filter(|value| truthy(value)))
+/// A host timestamp or duration, defaulting to zero unless the fixture supplies an unsigned integer.
+fn fixture_u64(v: Option<&Value>) -> u64 {
+    v.and_then(Value::as_u64).unwrap_or_default()
 }
 
 fn text(v: Option<&Value>) -> String {
@@ -263,6 +277,9 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
         let Some(fields) = ordered(line) else {
             continue;
         };
+        if !fields.iter().all(|(_, v)| fixture_numbers_are_finite(v)) {
+            continue;
+        }
         let r: Map<String, Value> = fields.iter().cloned().collect();
         let full = r.get("span").and_then(Value::as_object);
         let src: &Map<String, Value> = full.unwrap_or(&r);
@@ -284,22 +301,20 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
             let message = text(status.and_then(|s| s.get("message")));
             let events = optional_array(full.get("events"))?
                 .iter()
-                .map(|e| {
-                    Ok(Event {
-                        time: num(e.get("time_ns"))?,
-                        name: text(e.get("name")),
-                        attrs: kvs(e.get("attributes")),
-                    })
+                .map(|e| Event {
+                    time: fixture_u64(e.get("time_ns")),
+                    name: text(e.get("name")),
+                    attrs: kvs(e.get("attributes")),
                 })
-                .collect::<Result<_, Failure>>()?;
+                .collect();
             spans.push(Span {
                 trace,
                 span: s,
                 parent,
                 name: text(full.get("name")),
                 kind: 1,
-                start: num(full.get("start_ns"))?,
-                end: num(full.get("end_ns"))?,
+                start: fixture_u64(full.get("start_ns")),
+                end: fixture_u64(full.get("end_ns")),
                 attrs: kvs(full.get("attributes")),
                 events,
                 status: if error {
@@ -309,12 +324,8 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
                 },
             });
         } else {
-            let start = num(r.get("start"))?
-                .checked_mul(1000)
-                .ok_or("start exceeds integer range")?;
-            let duration = num(r.get("duration_us"))?
-                .checked_mul(1000)
-                .ok_or("duration exceeds integer range")?;
+            let start = fixture_u64(r.get("start")).saturating_mul(1_000);
+            let duration = fixture_u64(r.get("duration_us")).saturating_mul(1_000);
             // Inspect the last occurrence of each raw member before filtering nulls.
             let mut seen = HashSet::new();
             let mut attrs: Attrs = fields
@@ -336,9 +347,7 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
                 name: text(r.get("name")),
                 kind: 1,
                 start,
-                end: start
-                    .checked_add(duration)
-                    .ok_or("end exceeds integer range")?,
+                end: start.saturating_add(duration),
                 attrs,
                 events: Vec::new(),
                 status: (0, String::new()),
@@ -361,24 +370,16 @@ fn anyval(a: &Value) -> Result<Any, Failure> {
     let (k, v) = fields.iter().next().expect("one AnyValue field");
     Ok(match k.as_str() {
         "stringValue" => Any::Str(v.as_str().ok_or("TypeError: stringValue")?.to_string()),
-        "intValue" => Any::Int(nano(Some(v))?),
+        "intValue" => Any::Int(collector_i64(v).ok_or("ValueError: intValue")?),
         "boolValue" => Any::Bool(v.as_bool().ok_or("TypeError: boolValue")?),
-        "doubleValue" => match v.as_str() {
-            Some("NaN") => Any::NaN,
-            Some("Infinity") => Any::Double(f64::INFINITY),
-            Some("-Infinity") => Any::Double(f64::NEG_INFINITY),
-            text => {
-                let number = match text {
-                    Some(s) => s.parse::<f64>().ok(),
-                    None => v.as_f64(),
-                };
-                Any::Double(
-                    number
-                        .filter(|n| n.is_finite())
-                        .ok_or("ValueError: doubleValue")?,
-                )
+        "doubleValue" => {
+            let double = collector_double(v).ok_or("ValueError: doubleValue")?;
+            if double.is_nan() {
+                Any::NaN
+            } else {
+                Any::Double(double)
             }
-        },
+        }
         "arrayValue" => Any::Array(
             array(v, "values")?
                 .iter()
@@ -404,7 +405,39 @@ fn akv(list: Option<&Value>) -> Result<Attrs, Failure> {
         .collect()
 }
 
-/// A decimal-string or number field, as the collector writes `startTimeUnixNano`.
+fn collector_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        _ => v.as_i64(),
+    }
+}
+
+fn collector_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        _ => v.as_u64(),
+    }
+}
+
+fn collector_double(v: &Value) -> Option<f64> {
+    match v.as_str() {
+        Some("NaN") => Some(f64::NAN),
+        Some("Infinity") => Some(f64::INFINITY),
+        Some("-Infinity") => Some(f64::NEG_INFINITY),
+        Some(s) => s.parse::<f64>().ok().filter(|n| n.is_finite()),
+        None => v.as_f64().filter(|n| n.is_finite()),
+    }
+}
+
+/// The Collector may omit a default timestamp or write an unsigned decimal string or number.
+fn collector_timestamp(v: Option<&Value>) -> Result<u64, Failure> {
+    match v {
+        None => Ok(0),
+        Some(v) => collector_u64(v).ok_or_else(|| format!("bad timestamp {v}")),
+    }
+}
+
+/// The numeric fields used by the Collector for enums.
 fn nano(v: Option<&Value>) -> Result<i128, Failure> {
     match v {
         None => Ok(0),
@@ -438,7 +471,7 @@ fn received(traces: &str) -> Result<Received, Failure> {
                     let mut events = Vec::new();
                     for e in array(sp, "events")? {
                         events.push(Event {
-                            time: nano(e.get("timeUnixNano"))?,
+                            time: collector_timestamp(e.get("timeUnixNano"))?,
                             name: string_field(e.get("name"))?,
                             attrs: akv(e.get("attributes"))?,
                         });
@@ -452,8 +485,8 @@ fn received(traces: &str) -> Result<Received, Failure> {
                             parent: string_field(sp.get("parentSpanId"))?,
                             name: string_field(sp.get("name"))?,
                             kind: nano(sp.get("kind"))?,
-                            start: nano(sp.get("startTimeUnixNano"))?,
-                            end: nano(sp.get("endTimeUnixNano"))?,
+                            start: collector_timestamp(sp.get("startTimeUnixNano"))?,
+                            end: collector_timestamp(sp.get("endTimeUnixNano"))?,
                             attrs: akv(sp.get("attributes"))?,
                             events,
                             status: (
@@ -598,13 +631,25 @@ fn any_span(doc: &Value, pred: impl Fn(&Value) -> bool) -> bool {
     span_refs(&mut d).iter().any(|s| pred(s))
 }
 
+fn integer_attribute(attr: &Value) -> bool {
+    attr.get("value")
+        .and_then(Value::as_object)
+        .is_some_and(|value| {
+            value.len() == 1 && value.get("intValue").and_then(collector_i64).is_some()
+        })
+}
+
 /// Damage one span of one request the way a lossy exporter would. `None`: no request holds a
 /// span the damage applies to (the comparison cannot be tested against it).
 fn damage(name: &str, docs: &mut [Value]) -> Option<()> {
     type Pick = fn(&Value) -> bool;
     let has: Pick = match name {
         "a dropped attribute" => |s| s["attributes"].as_array().is_some_and(|a| a.len() > 1),
-        "a changed attribute type" => |s| s["attributes"].as_array().is_some_and(|a| !a.is_empty()),
+        "a changed attribute type" => |s| {
+            s["attributes"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(integer_attribute))
+        },
         "a lost parent" => |s| {
             s.get("parentSpanId")
                 .is_some_and(|p| !p.is_null() && *p != "")
@@ -640,13 +685,22 @@ fn damage(name: &str, docs: &mut [Value]) -> Option<()> {
             span["attributes"].as_array_mut()?.remove(0);
         }
         "a changed attribute type" => {
-            let value = span["attributes"][0].get_mut("value")?.as_object_mut()?;
-            value.insert("intValue".into(), json!("1"));
-            value.remove("stringValue");
+            let attr = span["attributes"]
+                .as_array_mut()?
+                .iter_mut()
+                .find(|a| integer_attribute(a))?;
+            let value = attr.get_mut("value")?.as_object_mut()?;
+            let integer = value.remove("intValue")?;
+            let text = match integer {
+                Value::String(text) => text,
+                _ => integer.to_string(),
+            };
+            value.insert("stringValue".into(), Value::String(text));
         }
         "a shifted timestamp" => {
-            let start: i128 = span["startTimeUnixNano"].as_str()?.parse().ok()?;
-            span["startTimeUnixNano"] = json!((start + 1).to_string());
+            let start = collector_u64(span.get("startTimeUnixNano")?)?;
+            let shifted = start.checked_add(1).unwrap_or(u64::MAX - 1);
+            span["startTimeUnixNano"] = json!(shifted.to_string());
         }
         "a changed span id" => {
             span["spanId"] = json!("ffffffffffffffff");
@@ -770,6 +824,47 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
+/// Count the Collector's gauge, sum or histogram points only after checking their OTLP payloads.
+fn metric_points(value: &Value) -> Result<usize, Failure> {
+    let metric = value
+        .as_object()
+        .ok_or("TypeError: metric must be an object")?;
+    let mut kinds = ["gauge", "sum", "histogram"]
+        .into_iter()
+        .filter_map(|kind| metric.get(kind).map(|data| (kind, data)));
+    let Some((kind, data)) = kinds.next() else {
+        return Ok(0);
+    };
+    if kinds.next().is_some() {
+        return Err("ValueError: metric has multiple data fields".into());
+    }
+    let points = array(data, "dataPoints")?;
+    for point in points {
+        let fields = point
+            .as_object()
+            .ok_or("TypeError: metric point must be an object")?;
+        if fields.get("timeUnixNano").and_then(collector_u64).is_none() {
+            return Err(format!("ValueError: {kind} point has no valid timestamp"));
+        }
+        let valid = if kind == "histogram" {
+            // The Collector omits an observation count of zero.
+            fields
+                .get("count")
+                .is_none_or(|count| collector_u64(count).is_some())
+        } else {
+            match (fields.get("asInt"), fields.get("asDouble")) {
+                (Some(v), None) => collector_i64(v).is_some(),
+                (None, Some(v)) => collector_double(v).is_some(),
+                _ => false,
+            }
+        };
+        if !valid {
+            return Err(format!("ValueError: {kind} point has no valid value"));
+        }
+    }
+    Ok(points.len())
+}
+
 fn control(dir: &str, service: &str, signal: &str, minimum: &str) -> Result<Vec<String>, Failure> {
     let (key, scope_key, item_key) = match signal {
         "traces" => ("resourceSpans", "scopeSpans", "spans"),
@@ -794,14 +889,7 @@ fn control(dir: &str, service: &str, signal: &str, minimum: &str) -> Result<Vec<
             for sc in array(r, scope_key)? {
                 for it in array(sc, item_key)? {
                     if signal == "metrics" {
-                        let metric = it
-                            .as_object()
-                            .ok_or("TypeError: metric must be an object")?;
-                        for kind in ["gauge", "sum", "histogram"] {
-                            if let Some(m) = metric.get(kind) {
-                                n += array(m, "dataPoints")?.len();
-                            }
-                        }
+                        n += metric_points(it)?;
                         continue;
                     }
                     n += 1;
@@ -815,7 +903,7 @@ fn control(dir: &str, service: &str, signal: &str, minimum: &str) -> Result<Vec<
                         let start = it
                             .get("startTimeUnixNano")
                             .ok_or("KeyError: startTimeUnixNano")?;
-                        if nano(Some(end))? < nano(Some(start))? {
+                        if collector_timestamp(Some(end))? < collector_timestamp(Some(start))? {
                             problems.push("a span that ends before it starts".to_string());
                         }
                     }
@@ -1010,6 +1098,75 @@ mod tests {
     }
 
     #[test]
+    fn fixture_numbers_compare_at_their_wire_types_including_inside_arrays() {
+        let fixture = FIXTURE.replace(
+            r#""zone":"main","lane":7"#,
+            concat!(
+                r#""zone":"7","lane":[9223372036854775807,9223372036854775808,18446744073709551615,"#,
+                r#"18446744073709551616,-9223372036854775809,7.0,"7"]"#,
+            ),
+        );
+        let mut capture: Value = serde_json::from_str(&collected()).unwrap();
+        let span = span_refs(&mut capture).into_iter().next().unwrap();
+        let attributes = &mut span["attributes"];
+        attributes[0]["value"] = json!({"stringValue": "7"});
+        attributes[1]["value"] = json!({"arrayValue": {"values": [
+            {"intValue": "9223372036854775807"},
+            {"stringValue": "9223372036854775808"},
+            {"stringValue": "18446744073709551615"},
+            {"doubleValue": 18_446_744_073_709_551_616_f64},
+            {"doubleValue": -9_223_372_036_854_775_808_f64},
+            {"doubleValue": 7.0},
+            {"stringValue": "7"},
+        ]}});
+        let traces = capture.to_string();
+        assert!(compare(&fixture, &traces).unwrap().is_empty());
+        let wrong = traces.replacen(r#""stringValue":"7""#, r#""intValue":"7""#, 1);
+        assert!(compare(&fixture, &wrong)
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("attrs")));
+
+        let overflow =
+            r#"{"trace_id":"00000000000000a1","span_id":"00000000000000b1","lane":[1e400]}"#;
+        assert!(expected(overflow).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fixture_timestamps_default_to_unsigned_zero_and_saturate_in_nanoseconds() {
+        let fixture = concat!(
+            r#"{"trace_id":"00000000000000a1","span_id":"00000000000000b1","start":18446744073709551615,"duration_us":1}"#,
+            "\n",
+            r#"{"trace_id":"00000000000000a1","span_id":"00000000000000b2","start":18446744073709551,"duration_us":1}"#,
+            "\n",
+            r#"{"trace_id":"00000000000000a1","span_id":"00000000000000b3","start":"5","duration_us":1.0}"#,
+            "\n",
+            r#"{"trace_id":"00000000000000a1","span_id":"00000000000000b4","start":-1,"duration_us":18446744073709551615}"#,
+            "\n",
+            r#"{"span":{"trace_id":"00000000000000a1","span_id":"00000000000000b5","start_ns":true,"end_ns":18446744073709551615,"events":[{"time_ns":"5"},{"time_ns":18446744073709551615}]}}"#,
+        );
+        let want = expected(fixture).unwrap();
+        let max = u64::MAX;
+        assert_eq!(
+            want.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(),
+            [
+                (max, max),
+                (18_446_744_073_709_551_000, max),
+                (0, 0),
+                (0, max),
+                (0, max)
+            ]
+        );
+        assert_eq!((want[4].events[0].time, want[4].events[1].time), (0, max));
+        assert_eq!(
+            collector_timestamp(Some(&json!("18446744073709551615"))),
+            Ok(max)
+        );
+        assert!(collector_timestamp(Some(&json!(1.5))).is_err());
+        assert!(collector_timestamp(Some(&json!(true))).is_err());
+    }
+
+    #[test]
     fn nonfinite_doubles_compare_with_otlp_json_at_leaves_and_in_arrays() {
         let fixture = FIXTURE.replace(
             r#""zone":"main","lane":7"#,
@@ -1116,10 +1273,47 @@ mod tests {
     }
 
     #[test]
+    fn metrics_control_counts_valid_points_for_each_supported_kind() {
+        for (kind, point) in [
+            ("gauge", json!({"timeUnixNano": "1", "asInt": "7"})),
+            ("sum", json!({"timeUnixNano": "1", "asDouble": 0.5})),
+            ("histogram", json!({"timeUnixNano": "1", "count": "2"})),
+            ("histogram", json!({"timeUnixNano": "1"})),
+        ] {
+            let metric = json!({(kind): {"dataPoints": [&point, &point]}});
+            assert_eq!(metric_points(&metric), Ok(2));
+            assert!(metric_points(&json!({(kind): {"dataPoints": [null]}})).is_err());
+            assert!(metric_points(&json!({(kind): null})).is_err());
+        }
+        for metric in [
+            json!({"gauge": {"dataPoints": [{"timeUnixNano": "1", "asInt": 7.5}]}}),
+            json!({"sum": {"dataPoints": [{"timeUnixNano": false, "asDouble": 1.0}]}}),
+            json!({"histogram": {"dataPoints": [{"timeUnixNano": "1", "count": "-1"}]}}),
+            json!({"histogram": {"dataPoints": [{"timeUnixNano": "1", "count": null}]}}),
+        ] {
+            assert!(metric_points(&metric).is_err(), "{metric}");
+        }
+    }
+
+    #[test]
     fn what_the_mapping_documents_compares_clean_and_every_damage_is_caught() {
         let traces = collected();
         assert_eq!(compare(FIXTURE, &traces).unwrap(), Vec::<String>::new());
         assert_eq!(bites(FIXTURE, &traces).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_attribute_type_negative_control_keeps_the_same_text() {
+        let mut docs = [serde_json::from_str(&collected()).unwrap()];
+        damage("a changed attribute type", &mut docs).unwrap();
+        let span = span_refs(&mut docs[0]).into_iter().next().unwrap();
+        assert_eq!(
+            span["attributes"],
+            json!([
+                attr("busbar.zone", json!({"stringValue": "main"})),
+                attr("busbar.lane", json!({"stringValue": "7"})),
+            ])
+        );
     }
 
     #[test]

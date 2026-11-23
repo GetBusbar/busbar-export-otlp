@@ -117,7 +117,10 @@ fn a_negative_rejected_count_warns_that_partial_success_details_are_unavailable(
 fn a_malformed_collector_response_warns_without_echoing_its_body() {
     let otlp = admitted("https://c.example/v1/traces");
     for body in [b"<html>SECRETpw</html>".to_vec(), vec![0x0a, 0x80]] {
-        let note = one_note(&otlp, fetched(200, body));
+        let settled = otlp.settle(fetched(200, body));
+        assert!(settled.answer.is_ok(), "{settled:?}");
+        assert_eq!(settled.notes.len(), 1, "{settled:?}");
+        let note = &settled.notes[0];
         assert_eq!((note.level, note.error), (level::WARN, 7145));
         assert!(
             note.text
@@ -680,17 +683,15 @@ fn an_ambiguous_echo_shows_only_an_http_or_https_scheme() {
 
 #[test]
 fn a_collector_credential_never_renders_through_debug() {
-    let otlp = Otlp::new(endpoint(
-        "https://opsuser:hunter2@c.example/v1/traces?api-key=KEY",
-    ));
+    let url = "https://opsuser:hunter2@c.example/v1/traces?api-key=KEY";
+    let otlp = Otlp::new(endpoint(url));
+    let token = crate::tests::base64(b"opsuser:hunter2");
     let text = format!("{:?}", otlp.endpoint);
-    for secret in ["opsuser", "hunter2", "KEY", "dXNlcjpwYXNz"] {
+    for secret in ["opsuser", "hunter2", "KEY", token.as_str()] {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
     assert!(text.contains("<redacted>"), "{text}");
-    let settings = OtlpSettings {
-        url: "https://opsuser:hunter2@c.example/v1/traces?api-key=KEY".into(),
-    };
+    let settings = OtlpSettings { url: url.into() };
     let text = format!("{settings:?}");
     assert!(!text.contains("hunter2") && !text.contains("KEY"), "{text}");
 }

@@ -46,6 +46,7 @@ struct Posted {
     url: String,
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
+    max_body: u64,
 }
 
 fn read(request: FetchNeed<'_>) -> Posted {
@@ -60,6 +61,7 @@ fn read(request: FetchNeed<'_>) -> Posted {
             })
             .collect(),
         body: request.body.to_vec(),
+        max_body: request.max_body,
     }
 }
 
@@ -109,6 +111,7 @@ fn pinned(posted: &Posted) {
         ]
     );
     assert_eq!(hex(&posted.body), PINNED_REQUEST_HEX);
+    assert_eq!(posted.max_body, 64 * 1024);
 }
 
 /// PIN: a batch of several records with no newline in a value makes exactly this one request.
