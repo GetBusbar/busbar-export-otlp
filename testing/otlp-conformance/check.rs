@@ -111,14 +111,20 @@ fn fixture_numbers_are_finite(value: &Value) -> bool {
     }
 }
 
-/// json.dumps(..., sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-/// decoded numbers as binary64 before printing them. serde_json's arbitrary_precision
-/// preserves their source spelling instead; nested objects must retain the old oracle's
-/// value, including integral floats, exponent signs and two-digit negative exponents.
+/// Nested numbers preserve the old oracle's float spelling for decimal and exponent
+/// lexemes, including integral floats and two-digit negative exponents. Integers
+/// outside the i64/u64 range follow the exporter's binary64 fallback.
 fn object_json(value: &Value) -> String {
     match value {
-        Value::Number(n) if !is_integer_text(&n.to_string()) => {
-            let f: f64 = n.to_string().parse().expect("JSON floating-point number");
+        Value::Number(n) if n.as_i64().is_none() && n.as_u64().is_none() => {
+            let text = n.to_string();
+            if is_integer_text(&text) {
+                // Out-of-range integers become binary64. Both JSON serializers use zmij
+                // for the decimal spelling of these finite floats.
+                let f = n.as_f64().expect("finite fixture number");
+                return serde_json::to_string(&f).expect("JSON floating-point number");
+            }
+            let f: f64 = text.parse().expect("JSON floating-point number");
             if !f.is_finite() {
                 return if f.is_sign_negative() {
                     "-Infinity"
@@ -442,14 +448,7 @@ fn nano(v: Option<&Value>) -> Result<i128, Failure> {
     match v {
         None => Ok(0),
         Some(Value::String(s)) => s.trim().parse().map_err(|_| format!("bad number {s:?}")),
-        Some(Value::Bool(b)) => Ok(i128::from(*b)),
-        Some(Value::Number(n)) => int_of(n)
-            .or_else(|| {
-                n.as_f64()
-                    .filter(|f| f.is_finite() && *f >= i128::MIN as f64 && *f < i128::MAX as f64)
-                    .map(|f| f as i128)
-            })
-            .ok_or_else(|| format!("bad number {n}")),
+        Some(Value::Number(n)) => int_of(n).ok_or_else(|| format!("bad number {n}")),
         Some(other) => Err(format!("bad number {other}")),
     }
 }
@@ -759,6 +758,7 @@ fn bites(fixture: &str, traces: &str) -> Result<Vec<String>, Failure> {
 fn well_formed(id: &Value, width: usize) -> bool {
     id.as_str().is_some_and(|s| {
         s.len() == width
+            && s.bytes().any(|b| b != b'0')
             && s.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
@@ -907,7 +907,7 @@ fn control(dir: &str, service: &str, signal: &str, minimum: &str) -> Result<Vec<
                             problems.push("a span that ends before it starts".to_string());
                         }
                     }
-                    if signal == "logs" && !it.get("timeUnixNano").is_some_and(truthy) {
+                    if signal == "logs" && collector_timestamp(it.get("timeUnixNano"))? == 0 {
                         problems.push("a log record without a timestamp".to_string());
                     }
                 }
@@ -1213,6 +1213,52 @@ mod tests {
     }
 
     #[test]
+    fn nested_object_integers_compare_at_their_wire_types() {
+        let fixture = FIXTURE.replace(
+            r#""zone":"main","lane":7"#,
+            concat!(
+                r#""zone":"main","lane":{"z":[18446744073709551617,18446744073709551615],"#,
+                r#""a":[-9223372036854775809,-9223372036854775808,9223372036854775808]}"#,
+            ),
+        );
+        let canonical = concat!(
+            r#"{"a":[-9.223372036854776e+18,-9223372036854775808,9223372036854775808],"#,
+            r#""z":[1.8446744073709552e+19,18446744073709551615]}"#,
+        );
+        let mut capture: Value = serde_json::from_str(&collected()).unwrap();
+        let span = span_refs(&mut capture).into_iter().next().unwrap();
+        span["attributes"][1]["value"] = json!({"stringValue": canonical});
+        let traces = capture.to_string();
+        assert!(compare(&fixture, &traces).unwrap().is_empty());
+        let unrounded = traces.replace("1.8446744073709552e+19", "18446744073709551617");
+        assert!(compare(&fixture, &unrounded)
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("attrs")));
+    }
+
+    #[test]
+    fn collector_enums_only_accept_integer_values() {
+        let traces = collected();
+        assert_eq!(nano(None), Ok(0));
+        assert!(compare(FIXTURE, &traces).unwrap().is_empty());
+        let quoted = traces
+            .replace(r#""kind":1"#, r#""kind":"1""#)
+            .replace(r#""code":2"#, r#""code":"2""#);
+        assert!(compare(FIXTURE, &quoted).unwrap().is_empty());
+        for (valid, malformed) in [
+            (r#""kind":1"#, r#""kind":true"#),
+            (r#""kind":1"#, r#""kind":1.9"#),
+            (r#""code":2"#, r#""code":false"#),
+            (r#""code":2"#, r#""code":2.9"#),
+        ] {
+            let wrong = traces.replacen(valid, malformed, 1);
+            let error = compare(FIXTURE, &wrong).unwrap_err();
+            assert!(error.starts_with("bad number "), "{error}");
+        }
+    }
+
+    #[test]
     fn multiple_anyvalue_fields_are_refused_even_when_the_first_matches() {
         let traces = collected().replace(
             r#"{"stringValue":"main"}"#,
@@ -1243,33 +1289,59 @@ mod tests {
     }
 
     #[test]
-    fn control_retains_timestamp_truthiness_and_exact_minimum() {
+    fn log_control_requires_positive_unsigned_timestamps_and_the_exact_minimum() {
         let dir = std::env::temp_dir().join(format!("otlp-control-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("logs.json");
-        let doc = json!({"resourceLogs": [{"resource": {"attributes": [
-            {"key":"service.name", "value":{"stringValue":"ctl"}}
-        ]}, "scopeLogs":[{"logRecords":[{"timeUnixNano":"0"}]}]}]});
-        std::fs::write(&path, doc.to_string()).unwrap();
+        let write_record = |record: Value| {
+            let doc = json!({"resourceLogs": [{"resource": {"attributes": [
+                {"key":"service.name", "value":{"stringValue":"ctl"}}
+            ]}, "scopeLogs":[{"logRecords":[record]}]}]});
+            std::fs::write(&path, doc.to_string()).unwrap();
+        };
+        let dir_str = dir.to_str().unwrap();
+        for timestamp in [json!("1"), json!(1)] {
+            write_record(json!({"timeUnixNano": timestamp}));
+            assert!(control(dir_str, "ctl", "logs", "1").unwrap().is_empty());
+        }
         assert_eq!(
-            control(dir.to_str().unwrap(), "ctl", "logs", "1").unwrap(),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            control(dir.to_str().unwrap(), "ctl", "logs", "2").unwrap(),
+            control(dir_str, "ctl", "logs", "2").unwrap(),
             ["logs for service ctl: 1 arrived, at least 2 sent"]
         );
-        std::fs::write(
-            &path,
-            doc.to_string()
-                .replace(r#""timeUnixNano":"0""#, r#""timeUnixNano":0"#),
-        )
-        .unwrap();
-        assert_eq!(
-            control(dir.to_str().unwrap(), "ctl", "logs", "1").unwrap(),
-            ["a log record without a timestamp"]
-        );
+        for record in [
+            json!({}),
+            json!({"timeUnixNano": "0"}),
+            json!({"timeUnixNano": 0}),
+        ] {
+            write_record(record);
+            assert_eq!(
+                control(dir_str, "ctl", "logs", "1").unwrap(),
+                ["a log record without a timestamp"]
+            );
+        }
+        for timestamp in [
+            json!("bad"),
+            json!(true),
+            json!(-1),
+            json!(1.5),
+            Value::Null,
+        ] {
+            write_record(json!({"timeUnixNano": timestamp}));
+            let error = control(dir_str, "ctl", "logs", "1").unwrap_err();
+            assert!(error.starts_with("bad timestamp "), "{error}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trace_control_ids_must_be_nonzero() {
+        for width in [16, 32] {
+            assert!(!well_formed(&json!("0".repeat(width)), width));
+            assert!(well_formed(
+                &json!(format!("{}a", "0".repeat(width - 1))),
+                width
+            ));
+        }
     }
 
     #[test]
