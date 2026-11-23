@@ -14,7 +14,8 @@
 //! in tag order with each proto3 default left out, which is the byte layout `prost`'s derive writes
 //! for these messages. Only the collector's reply is decoded with `prost`.
 
-use prost::Message as _;
+use busbar_plugin_abi::secure::SecureVec;
+use prost::{bytes::Bytes, Message as _};
 
 use crate::doc::{Children, Doc, Kind, V};
 
@@ -142,19 +143,25 @@ struct ExportTracePartialSuccess {
     rejected_spans: i64,
     /// A proto `string`, read as bytes (same wire type) so a message that is not UTF-8 cannot fail
     /// the decode and lose the rejected count.
-    #[prost(bytes = "vec", tag = "2")]
-    error_message: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "2")]
+    error_message: Bytes,
 }
 
 /// What a collector's 2xx body says it rejected: `Ok(Some((rejected_spans, error_message)))` when
 /// its `partial_success` states a rejected count other than zero (a negative one included, which no
-/// well-formed reply states) or carries a message (its bytes, to be read lossily as text),
+/// well-formed reply states) or carries a message (a view of the guarded reply body),
 /// `Ok(None)` for an empty body or a fully accepted batch, and the decode error for a body that is
 /// no `ExportTraceServiceResponse`: a malformed reply is never taken as a fully accepted batch.
 pub(crate) fn collector_response(
-    body: &[u8],
-) -> Result<Option<(i64, Vec<u8>)>, prost::DecodeError> {
-    let Some(partial) = ExportTraceServiceResponse::decode(body)?.partial_success else {
+    body: SecureVec,
+) -> Result<Option<(i64, Bytes)>, prost::DecodeError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    // Passing concrete Bytes lets prost keep the field as a view of the original SecureVec.
+    let Some(partial) =
+        ExportTraceServiceResponse::decode(Bytes::from_owner(body))?.partial_success
+    else {
         return Ok(None);
     };
     Ok(

@@ -137,7 +137,8 @@ impl Endpoint {
                 0,
                 format!(
                     "endpoint={shown} OTLP url's userinfo cannot be an Authorization: Basic \
-                     credential (its username holds a `:`); exports go without it"
+                     credential (Basic forbids a colon in the username and ASCII control \
+                     characters in either field); exports go without it"
                 ),
             ));
         }
@@ -244,11 +245,11 @@ impl Otlp {
     /// What became of one export: the first answer the host gives settles whether this instance takes
     /// spans (the line a rollout check greps for, or the refusal and that export is disabled); a
     /// non-2xx or failed export is a `Fail` core retries or drops by its policy, logged at warn.
-    pub(crate) fn settle(&self, result: &Result<Fetched, NeedErr>) -> Settled {
+    pub(crate) fn settle(&self, result: Result<Fetched, NeedErr>) -> Settled {
         let shown = self.endpoint.shown.as_str();
         let secrets = self.endpoint.secrets.as_slice();
         let mut notes = Vec::new();
-        match result {
+        match &result {
             Err(error @ NeedErr::Denied) if self.settled_as(REFUSED) => {
                 notes.push(Note::new(
                     level::ERROR,
@@ -297,7 +298,7 @@ impl Otlp {
                     TRANSPORT_FAILURE,
                     format!(
                         "endpoint={shown} error={:?} OTLP span export {}",
-                        need_text(*error),
+                        need_text(error),
                         if matches!(error, NeedErr::Denied) {
                             "was refused"
                         } else {
@@ -305,7 +306,7 @@ impl Otlp {
                         }
                     ),
                 ));
-                Err(Fail::from(*error).with_error(TRANSPORT_FAILURE))
+                Err(Fail::from(error).with_error(TRANSPORT_FAILURE))
             }
         };
         Settled { notes, answer }
@@ -314,8 +315,8 @@ impl Otlp {
 
 /// The lines a delivered 2xx's reply writes: a `partial_success` the collector reported (a rejection,
 /// a warning, a negative count), or a reply that is not a valid protobuf response.
-fn partial_success(shown: &str, secrets: &[SecureVec], reply: &Fetched, notes: &mut Vec<Note>) {
-    let partial = match proto::collector_response(&reply.body) {
+fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched, notes: &mut Vec<Note>) {
+    let partial = match proto::collector_response(reply.body) {
         Ok(partial) => partial,
         Err(decode) => {
             notes.push(Note::new(
@@ -333,8 +334,15 @@ fn partial_success(shown: &str, secrets: &[SecureVec], reply: &Fetched, notes: &
     let Some((rejected_spans, message)) = partial else {
         return;
     };
-    let message = String::from_utf8_lossy(&message);
-    let message = scrub(&message, secrets);
+    let lossy;
+    let message = match std::str::from_utf8(&message) {
+        Ok(text) => text,
+        Err(_) => {
+            lossy = crate::userinfo::lossy_text(&message);
+            crate::userinfo::text(&lossy)
+        }
+    };
+    let message = scrub(message, secrets);
     let message = capped(&message);
     let text = if rejected_spans < 0 {
         (
@@ -577,7 +585,7 @@ impl Export for Otlp {
             egress: egress::LOOPBACK_ALLOWED,
         };
         let result = fetch(&request).await;
-        let settled = self.settle(&result);
+        let settled = self.settle(result);
         for note in &settled.notes {
             note.emit(h);
         }
