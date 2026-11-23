@@ -47,3 +47,9 @@ tar = { workspace = true }
 
 [lints]
 workspace = true
+
+# A CLI for the collector harness, sharing the independently derived oracle with the
+# ordinary library tests. An example can use dev-dependencies without widening the plugin.
+[[example]]
+name = "otlp-check"
+path = "../testing/otlp-conformance/check_main.rs"
