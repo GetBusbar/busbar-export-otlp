@@ -566,6 +566,10 @@ fn the_settings_refuse_in_the_grammars_words_and_say_why() {
         "settings: invalid length 0, expected struct OtlpSettings with 1 element"
     );
     assert_eq!(
+        refused_text(b" \n [\"https://collector.invalid/v1/traces\"]"),
+        "settings: expected a JSON object"
+    );
+    assert_eq!(
         refused_text(b"null"),
         "settings: invalid type, expected struct OtlpSettings"
     );
@@ -591,6 +595,30 @@ fn the_settings_refuse_in_the_grammars_words_and_say_why() {
 
     let ok = parsed(br#"{"url":"https://collector.example/v1/traces"}"#).expect("parses");
     assert_eq!(ok.url, "https://collector.example/v1/traces");
+}
+
+#[test]
+fn an_invalid_port_with_an_at_sign_has_a_masked_parse_diagnostic() {
+    let bag = br#"{"url":"https://@collector.invalid:65536/v1/traces"}"#;
+    let fail = parsed(bag).expect_err("invalid port");
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    let text = fail.text();
+    assert!(text.contains("url `https:***` is ambiguous"), "{text}");
+    assert!(text.contains("invalid port number"), "{text}");
+    assert!(text.contains("%2F"), "{text}");
+    assert!(!text.contains("after its host"), "{text}");
+    assert!(!text.contains("collector.invalid"), "{text}");
+}
+
+#[test]
+fn an_empty_userinfo_label_is_removed_without_a_basic_warning() {
+    let settings = OtlpSettings {
+        url: "https://@collector.invalid/v1/traces".into(),
+    };
+    let (endpoint, notes) = Endpoint::of(&settings);
+    assert_eq!(endpoint.collector, "https://collector.invalid/v1/traces");
+    assert!(endpoint.authorization.is_none());
+    assert!(notes.is_empty());
 }
 
 #[test]
