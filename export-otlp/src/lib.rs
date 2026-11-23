@@ -80,7 +80,7 @@ pub(crate) fn log_target(url: &str) -> String {
         return unparsed_target(url);
     };
     let mut out = format!("{}://", u.scheme());
-    if has_userinfo(&u) || has_ignored_userinfo_controls(url, &u) {
+    if has_userinfo(&u) || source_userinfo(url, &u).is_some_and(has_ignored_userinfo_controls) {
         out.push_str("***@");
     }
     out.push_str(host);
@@ -100,8 +100,8 @@ pub(crate) fn log_target(url: &str) -> String {
 
 /// The parts of `url` that can carry a credential, as [`scrub`] cuts them from foreign text: the URL
 /// as written and masked ([`mask_url`]), the URL without userinfo (`clean`), its nondefault path
-/// and segments, query and its values, fragment, password and username. These are also
-/// percent-decoded, and query values are additionally form-decoded. The `authorization` its
+/// and segments, query and its whole and alternate pair values, fragment, password and username.
+/// These are also percent-decoded, and query values are additionally form-decoded. The `authorization` its
 /// userinfo became ([`split_credentials`]) and that value's token are included verbatim.
 /// Each part is wiped when the list is.
 pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>) -> Vec<SecureVec> {
@@ -122,11 +122,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
         }
         if let Some(q) = u.query().filter(|q| !q.is_empty()) {
             parts.push(SecureVec::from(q.as_bytes()));
-            for value in q
-                .split('&')
-                .filter_map(|field| field.split_once('=').map(|(_, value)| value))
-                .filter(|value| !value.is_empty())
-            {
+            for value in query_values(q) {
                 parts.push(SecureVec::from(value.as_bytes()));
                 if value.contains('+') {
                     form_values.push(userinfo::form_text(value.as_bytes()));
@@ -157,6 +153,21 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
     });
     parts.dedup_by(|a, b| a.as_slice() == b.as_slice());
     parts
+}
+
+/// The whole values of standard query fields and the individual pair values recognized by the
+/// partial mask. Each is split before decoding, so an escaped separator remains data.
+fn query_values(query: &str) -> impl Iterator<Item = &str> {
+    query
+        .split('&')
+        .flat_map(|field| {
+            let mut subfields = field.split(mask::SECONDARY_PAIR_SEPARATORS);
+            // An unsplit field is already included in full.
+            let first = subfields.next().filter(|part| part.len() < field.len());
+            std::iter::once(field).chain(first).chain(subfields)
+        })
+        .filter_map(|field| field.split_once('=').map(|(_, value)| value))
+        .filter(|value| !value.is_empty())
 }
 
 /// The display when the host is uncertain. An opening `http` or `https` scheme becomes
@@ -199,40 +210,44 @@ fn has_at_after_authority(url: &str, parsed: &url::Url) -> bool {
 /// end of the host. An unparseable URL containing an `@` is also ambiguous. Both refusals use the
 /// same coarse display as an unparseable URL.
 pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
-    let ambiguous = match parsed_url(url) {
-        Ok(parsed) => has_at_after_authority(url, &parsed),
-        Err(_) => url.contains('@'),
-    };
-    ambiguous.then(|| {
-        let shown = unparsed_target(url);
-        format!(
-            "settings: url `{shown}` is ambiguous: it has an `@` after its host, so what comes before that \
-             `@` would be read as the host and path, not as a credential. Percent-encode a `/`, `?` or \
-             `#` inside the credential (`%2F`, `%3F`, `%23`), or write an `@` meant for the path as \
-             `%40`"
-        )
-    })
+    const GUIDANCE: &str = "Percent-encode a `/`, `?` or `#` inside the credential (`%2F`, `%3F`, \
+                            `%23`), or write an `@` meant for the path as `%40`";
+    match parsed_url(url) {
+        Ok(parsed) if has_at_after_authority(url, &parsed) => Some(format!(
+            "settings: url `{}` is ambiguous: it has an `@` after its host, so what comes before that \
+             `@` would be read as the host and path, not as a credential. {GUIDANCE}",
+            unparsed_target(url)
+        )),
+        Err(error) if url.contains('@') => Some(format!(
+            "settings: url `{}` is ambiguous: it contains an `@` and could not be parsed ({error}). \
+             Check the URL syntax. {GUIDANCE}",
+            unparsed_target(url)
+        )),
+        _ => None,
+    }
 }
 
 /// Split any userinfo OUT of `endpoint`: `(the endpoint without it, Some(Authorization: Basic
 /// base64(user:pass)))` — RFC 7617, the userinfo percent-decoded — or `(endpoint, None)` when it
-/// carries none or is not a URL. Userinfo with a colon in the username or an ASCII control
-/// character in either field is also cut, with no `Authorization`: `(the endpoint without it, None)`.
+/// carries none or is not a URL. Empty userinfo, userinfo with a colon in the username and
+/// userinfo with an ASCII control character in either field are also cut, with no `Authorization`.
 /// What the request carries never holds the secret in its URL.
 pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     let Ok(parsed) = parsed_url(endpoint) else {
         return (cut_userinfo(endpoint, ""), None);
     };
-    let ignored_controls = has_ignored_userinfo_controls(endpoint, &parsed);
-    if !has_userinfo(&parsed) && !ignored_controls {
+    let raw_userinfo = source_userinfo(endpoint, &parsed);
+    let parsed_has_userinfo = has_userinfo(&parsed);
+    if !parsed_has_userinfo && raw_userinfo.is_none() {
         return (endpoint.to_string(), None);
     }
 
-    let authorization = if ignored_controls {
-        None
-    } else {
-        basic_authorization(parsed.username(), parsed.password())
-    };
+    let authorization =
+        if parsed_has_userinfo && !raw_userinfo.is_some_and(has_ignored_userinfo_controls) {
+            basic_authorization(parsed.username(), parsed.password())
+        } else {
+            None
+        };
     // A parsed URL holds a userinfo only beside a non-empty host and never under `file:` (the URL
     // standard refuses both), so the userinfo is exactly what lies between its scheme and host.
     let prefix = &parsed[..Position::BeforeUsername];
@@ -248,18 +263,25 @@ fn has_userinfo(parsed: &url::Url) -> bool {
     !parsed.username().is_empty() || parsed.password().is_some()
 }
 
-/// Tabs and newlines in HTTP(S) userinfo are discarded by the parser. RFC 7617 still forbids
-/// them, even when the parsed userinfo is empty.
-fn has_ignored_userinfo_controls(url: &str, parsed: &url::Url) -> bool {
+/// Userinfo in the original HTTP(S) authority, including a syntactically empty label.
+fn source_userinfo<'a>(url: &'a str, parsed: &url::Url) -> Option<&'a str> {
     http_authority(url, parsed)
         .and_then(|(authority, _)| authority.rsplit_once('@'))
-        .is_some_and(|(userinfo, _)| userinfo.contains(['\t', '\r', '\n']))
+        .map(|(userinfo, _)| userinfo)
 }
 
-/// Whether `url` parses and carries userinfo, including userinfo discarded by the parser.
+/// Tabs and newlines in HTTP(S) userinfo are discarded by the parser. RFC 7617 still forbids
+/// them, even when the parsed userinfo is empty.
+fn has_ignored_userinfo_controls(userinfo: &str) -> bool {
+    userinfo.contains(['\t', '\r', '\n'])
+}
+
+/// Whether `url` parses and carries a username, a password, or discarded userinfo controls.
 pub(crate) fn carries_userinfo(url: &str) -> bool {
-    parsed_url(url)
-        .is_ok_and(|parsed| has_userinfo(&parsed) || has_ignored_userinfo_controls(url, &parsed))
+    parsed_url(url).is_ok_and(|parsed| {
+        has_userinfo(&parsed)
+            || source_userinfo(url, &parsed).is_some_and(has_ignored_userinfo_controls)
+    })
 }
 
 #[cfg(test)]
