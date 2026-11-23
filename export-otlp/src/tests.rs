@@ -438,17 +438,21 @@ fn the_small_encoders_match_their_standards() {
         ("http://localhost:4318/v1/traces".into(), None)
     );
     assert_eq!(
-        mask_url("https://u:p@collector.example/v1"),
-        "https://***@collector.example/v1"
+        mask_url("https://u:p@collector.example/v1").as_slice(),
+        b"https://***@collector.example/v1"
     );
-    assert_eq!(mask_url("not a url"), "not a url");
+    assert_eq!(mask_url("not a url").as_slice(), b"not a url");
     assert_eq!(
-        mask_url("https://tok@collector.example/v1"),
-        "https://***@collector.example/v1"
+        mask_url("https://tok@collector.example/v1").as_slice(),
+        b"https://***@collector.example/v1"
     );
     assert_eq!(
-        mask_url("https://:p@collector.example/v1"),
-        "https://***@collector.example/v1"
+        mask_url("https://:p@collector.example/v1").as_slice(),
+        b"https://***@collector.example/v1"
+    );
+    assert_eq!(
+        mask_url("https://collector.example/v1?code=x&key=y").as_slice(),
+        b"https://collector.example/v1?code=***&key=***"
     );
 }
 
@@ -523,6 +527,7 @@ fn an_unescaped_delimiter_in_a_password_does_not_defeat_the_userinfo_cut() {
     ] {
         assert!(url::Url::parse(url).is_err(), "{url} must be unparsable");
         let masked = mask_url(url);
+        let masked = std::str::from_utf8(masked.as_slice()).expect("masked URL is UTF-8");
         assert!(!masked.contains(secret), "mask_url leaked: {masked}");
         let (clean, auth) = split_credentials(url);
         assert!(!clean.contains(secret), "split_credentials leaked: {clean}");
@@ -552,8 +557,8 @@ fn an_unparsable_url_keeps_its_userinfo_out_of_lines_debug_and_the_target() {
     let url = "https://ops:hunter2@collector.example:99999/v1/traces";
     assert!(url::Url::parse(url).is_err(), "the fixture does not parse");
     assert_eq!(
-        mask_url(url),
-        "https://***@collector.example:99999/v1/traces"
+        mask_url(url).as_slice(),
+        b"https://***@collector.example:99999/v1/traces"
     );
     let (collector, auth) = crate::split_credentials(url);
     assert!(!collector.contains("hunter2"), "{collector}");

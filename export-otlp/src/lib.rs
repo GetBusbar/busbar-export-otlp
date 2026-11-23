@@ -106,7 +106,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
     let mut parts: Vec<SecureVec> = Vec::with_capacity(18);
     let mut form_values = Vec::new();
     parts.push(SecureVec::from(url.as_bytes()));
-    parts.push(SecureVec::from(mask_url(url).into_bytes()));
+    parts.push(mask_url(url));
     parts.push(SecureVec::from(clean.as_bytes()));
     if let Ok(u) = parsed_url(url) {
         if !matches!(u.path(), "" | "/" | OTLP_TRACES_PATH) {

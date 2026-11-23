@@ -560,7 +560,10 @@ fn the_settings_refuse_in_the_grammars_words_and_say_why() {
     assert!(refused_text(b"{}").contains("missing field `url`"));
     assert!(refused_text(br#"{"url":"https://c.example/","extra":1}"#)
         .contains("unknown field `extra`"));
-    assert!(refused_text(br#"{"url":7}"#).starts_with("settings: "));
+    assert_eq!(
+        refused_text(br#"{"url":7}"#),
+        "settings: invalid type, expected a string"
+    );
     let scheme = refused_text(br#"{"url":"ftp://c.example/v1/traces"}"#);
     assert!(
         scheme.contains("must be an http:// or https:// URL"),
