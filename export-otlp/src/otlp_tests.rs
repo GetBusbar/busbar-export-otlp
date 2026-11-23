@@ -558,6 +558,14 @@ fn the_settings_refuse_in_the_grammars_words_and_say_why() {
         "{empty}"
     );
     assert!(refused_text(b"{}").contains("missing field `url`"));
+    assert_eq!(
+        refused_text(b"[]"),
+        "settings: invalid length 0, expected struct OtlpSettings with 1 element"
+    );
+    assert_eq!(
+        refused_text(b"null"),
+        "settings: invalid type, expected struct OtlpSettings"
+    );
     assert!(refused_text(br#"{"url":"https://c.example/","extra":1}"#)
         .contains("unknown field `extra`"));
     assert_eq!(
