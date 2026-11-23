@@ -17,6 +17,16 @@ const CUT: &str = "***";
 /// hex digits included, stays as it is. A `+` is not a space.
 #[must_use]
 pub(crate) fn percent_decode(s: &[u8]) -> SecureVec {
+    decode(s, false)
+}
+
+/// A query value decoded as URL form text. Literal `+` becomes a space, and `%2B` becomes `+`.
+#[must_use]
+pub(crate) fn form_text(s: &[u8]) -> SecureVec {
+    lossy_text(&decode(s, true))
+}
+
+fn decode(s: &[u8], form: bool) -> SecureVec {
     let hex = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
@@ -36,7 +46,7 @@ pub(crate) fn percent_decode(s: &[u8]) -> SecureVec {
                 continue;
             }
         }
-        out.extend_from_slice(&[c]);
+        out.extend_from_slice(&[if form && c == b'+' { b' ' } else { c }]);
         i += 1;
     }
     out
@@ -44,12 +54,12 @@ pub(crate) fn percent_decode(s: &[u8]) -> SecureVec {
 
 /// The userinfo as a Basic credential: `Basic ` and the padded standard base64 of `user:pass`
 /// (RFC 7617; each half percent-decoded, read as octets whatever they spell). `None` when a username
-/// holds a `:` (no Basic credential can carry it) or the userinfo is empty. A missing password is an
-/// empty one.
+/// holds a `:`, either field contains an ASCII control character, or the userinfo is empty. A
+/// missing password is an empty one.
 #[must_use]
 pub(crate) fn basic_authorization(username: &str, password: Option<&str>) -> Option<SecureVec> {
     let username = percent_decode(username.as_bytes());
-    if username.contains(&b':') {
+    if username.contains(&b':') || username.iter().any(u8::is_ascii_control) {
         return None;
     }
     let password = password.map(|p| percent_decode(p.as_bytes()));
@@ -57,6 +67,9 @@ pub(crate) fn basic_authorization(username: &str, password: Option<&str>) -> Opt
         return None;
     }
     let pass: &[u8] = password.as_ref().map_or(&[][..], |p| &p[..]);
+    if pass.iter().any(u8::is_ascii_control) {
+        return None;
+    }
     let mut user_pass = SecureVec::with_capacity(username.len() + 1 + pass.len())
         .expect("Basic credential allocation");
     user_pass.extend_from_slice(&username);
@@ -115,10 +128,11 @@ pub(crate) fn ambiguous_url(shown: &str, from_path: &str) -> Option<String> {
 #[must_use]
 pub(crate) fn and_decoded(mut parts: Vec<SecureVec>) -> Vec<SecureVec> {
     let given = parts.len();
-    parts.reserve(given);
     for at in 0..given {
-        let decoded = percent_decode(&parts[at]);
-        parts.push(lossy_text(&decoded));
+        if parts[at].contains(&b'%') {
+            let decoded = percent_decode(&parts[at]);
+            parts.push(lossy_text(&decoded));
+        }
     }
     parts
 }
@@ -150,24 +164,37 @@ pub(crate) fn lossy_text(mut bytes: &[u8]) -> SecureVec {
     }
 }
 
-/// `input` (a collector's words, which may quote the target) with every occurrence of each of
-/// `parts` replaced by `***`. The parts are a credential-bearing URL's own
-/// (`crate::secret_parts`): none empty, longest first so a prefix never leaves its suffix showing.
+/// Redact every occurrence of a credential part in the original collector text. Overlapping
+/// occurrences share a mask, including overlapping occurrences of the same part.
 #[must_use]
 pub(crate) fn scrub(input: &str, parts: &[SecureVec]) -> String {
-    let mut out = SecureVec::from(input.as_bytes());
+    // Keep only the furthest match end for each start byte. Storage is bounded by input length
+    // even when many parts match at the same position.
+    let mut ends = Vec::<usize>::new();
     for needle in parts.iter().map(text) {
-        if text(&out).contains(needle) {
-            let mut cut = SecureVec::new();
-            let mut from = 0;
-            for (at, _) in text(&out).match_indices(needle) {
-                cut.extend_from_slice(&out[from..at]);
-                cut.extend_from_slice(CUT.as_bytes());
-                from = at + needle.len();
+        let Some(first) = needle.chars().next() else {
+            continue;
+        };
+        let mut from = 0;
+        while let Some(offset) = input[from..].find(needle) {
+            let at = from + offset;
+            if ends.is_empty() {
+                ends.resize(input.len(), 0);
             }
-            cut.extend_from_slice(&out[from..]);
-            out = cut;
+            ends[at] = ends[at].max(at + needle.len());
+            from = at + first.len_utf8();
         }
     }
-    text(&out).to_string()
+
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, end) in ends.into_iter().enumerate().filter(|&(_, end)| end != 0) {
+        if at >= copied {
+            out.push_str(&input[copied..at]);
+            out.push_str(CUT);
+        }
+        copied = copied.max(end);
+    }
+    out.push_str(&input[copied..]);
+    out
 }

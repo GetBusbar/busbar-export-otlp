@@ -41,7 +41,7 @@ fn endpoint(url: &str) -> Endpoint {
 /// An instance at `url` whose host has already carried one export, for the answers a 2xx carries.
 fn admitted(url: &str) -> Otlp {
     let otlp = Otlp::new(endpoint(url));
-    let first = otlp.settle(&fetched(200, Vec::new()));
+    let first = otlp.settle(fetched(200, Vec::new()));
     assert!(first.answer.is_ok());
     assert_eq!(first.notes.len(), 1);
     assert!(first.notes[0].text.ends_with("OTLP tracing enabled"));
@@ -49,7 +49,7 @@ fn admitted(url: &str) -> Otlp {
 }
 
 /// The one line `settle` wrote for `result`.
-fn one_note(otlp: &Otlp, result: &Result<Fetched, NeedErr>) -> Note {
+fn one_note(otlp: &Otlp, result: Result<Fetched, NeedErr>) -> Note {
     let mut settled = otlp.settle(result);
     assert_eq!(settled.notes.len(), 1, "{settled:?}");
     settled.notes.remove(0)
@@ -60,7 +60,7 @@ fn a_partial_success_reply_is_a_warn_line_and_an_empty_one_is_silent() {
     let otlp = admitted("https://u:SECRETpw@c.example/v1/traces");
     let note = one_note(
         &otlp,
-        &fetched(200, partial_success_body(3, "too old SECRETpw")),
+        fetched(200, partial_success_body(3, "too old SECRETpw")),
     );
     assert_eq!(note.level, level::WARN);
     assert_eq!(note.error, 7143);
@@ -71,12 +71,12 @@ fn a_partial_success_reply_is_a_warn_line_and_an_empty_one_is_silent() {
     );
     // A rejection is the collector's verdict on those spans, not a failure: the batch is answered.
     assert!(otlp
-        .settle(&fetched(200, partial_success_body(2, "")))
+        .settle(fetched(200, partial_success_body(2, "")))
         .answer
         .is_ok());
 
     for body in [partial_success_body(0, ""), Vec::new()] {
-        let settled = otlp.settle(&fetched(200, body.clone()));
+        let settled = otlp.settle(fetched(200, body.clone()));
         assert!(settled.notes.is_empty(), "{body:?}: {settled:?}");
     }
 }
@@ -86,7 +86,7 @@ fn a_partial_success_warning_with_no_rejection_is_a_7145_line() {
     let otlp = admitted("https://u:SECRETpw@c.example/v1/traces");
     let note = one_note(
         &otlp,
-        &fetched(200, partial_success_body(0, "slow down SECRETpw")),
+        fetched(200, partial_success_body(0, "slow down SECRETpw")),
     );
     assert_eq!((note.level, note.error), (level::WARN, 7145));
     assert_eq!(
@@ -100,7 +100,7 @@ fn a_partial_success_warning_with_no_rejection_is_a_7145_line() {
 fn a_negative_rejected_count_warns_that_partial_success_details_are_unavailable() {
     let otlp = admitted("https://u:SECRETpw@c.example/v1/traces");
     for (message, quoted) in [("", "\"\""), ("odd SECRETpw", "\"odd ***\"")] {
-        let note = one_note(&otlp, &fetched(200, partial_success_body(-3, message)));
+        let note = one_note(&otlp, fetched(200, partial_success_body(-3, message)));
         assert_eq!((note.level, note.error), (level::WARN, 7145), "{message:?}");
         assert_eq!(
             note.text,
@@ -117,7 +117,7 @@ fn a_negative_rejected_count_warns_that_partial_success_details_are_unavailable(
 fn a_malformed_collector_response_warns_without_echoing_its_body() {
     let otlp = admitted("https://c.example/v1/traces");
     for body in [b"<html>SECRETpw</html>".to_vec(), vec![0x0a, 0x80]] {
-        let note = one_note(&otlp, &fetched(200, body));
+        let note = one_note(&otlp, fetched(200, body));
         assert_eq!((note.level, note.error), (level::WARN, 7145));
         assert!(
             note.text
@@ -142,7 +142,7 @@ fn collector_message_cap_counts_characters_and_scrubs_before_truncating() {
     let otlp = admitted("https://opsuser:SECRETpassword@c.example/v1/traces");
     for length in [255, 256, 257] {
         let message = "é".repeat(length);
-        let note = one_note(&otlp, &fetched(200, partial_success_body(1, &message)));
+        let note = one_note(&otlp, fetched(200, partial_success_body(1, &message)));
         let shown = if length > 256 {
             format!("{}…", "é".repeat(256))
         } else {
@@ -155,7 +155,7 @@ fn collector_message_cap_counts_characters_and_scrubs_before_truncating() {
         );
     }
     let message = format!("{}SECRETpassword tail", "é".repeat(250));
-    let note = one_note(&otlp, &fetched(200, partial_success_body(1, &message)));
+    let note = one_note(&otlp, fetched(200, partial_success_body(1, &message)));
     let shown = format!("{}*** ta…", "é".repeat(250));
     assert!(note
         .text
@@ -179,7 +179,7 @@ fn a_partial_success_message_echoing_the_authorization_logs_no_token() {
     for echo in [format!("Basic {token}"), token.clone()] {
         let note = one_note(
             &otlp,
-            &fetched(
+            fetched(
                 200,
                 partial_success_body(1, &format!("bad header authorization: {echo}")),
             ),
@@ -196,7 +196,7 @@ fn a_partial_success_message_echoing_the_authorization_logs_no_token() {
 fn a_partial_success_message_is_quoted_capped_and_need_not_be_utf8() {
     let otlp = admitted("https://c.example/v1/traces");
     let long = format!("a\nINJECTED{}", "x".repeat(400));
-    let note = one_note(&otlp, &fetched(200, partial_success_body(1, &long)));
+    let note = one_note(&otlp, fetched(200, partial_success_body(1, &long)));
     assert!(!note.text.contains('\n'), "{:?}", note.text);
     assert!(note.text.contains("a\\nINJECTED"), "{:?}", note.text);
     assert!(note.text.ends_with("…\""), "{:?}", note.text);
@@ -206,14 +206,14 @@ fn a_partial_success_message_is_quoted_capped_and_need_not_be_utf8() {
     let inner = [0x08, 0x04, 0x12, 0x02, 0xff, b'a'];
     let mut body = vec![0x0a, inner.len() as u8];
     body.extend_from_slice(&inner);
-    let note = one_note(&otlp, &fetched(200, body));
+    let note = one_note(&otlp, fetched(200, body));
     assert!(note.text.contains("rejected_spans=4"), "{:?}", note.text);
 }
 
 #[test]
 fn a_non_2xx_answer_is_a_failure_core_retries_by_its_policy() {
     let otlp = admitted("https://c.example/v1/traces");
-    let settled = otlp.settle(&fetched(503, Vec::new()));
+    let settled = otlp.settle(fetched(503, Vec::new()));
     let fail = settled.answer.expect_err("a non-2xx is a failure");
     assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
     assert_eq!(
@@ -242,7 +242,7 @@ fn a_failed_fetch_maps_to_its_failure_and_names_no_credential() {
         (NeedErr::Tls, failed::F_UNAVAILABLE),
         (NeedErr::Limit, failed::F_LIMIT),
     ] {
-        let settled = otlp.settle(&Err(error));
+        let settled = otlp.settle(Err(error));
         let fail = settled
             .answer
             .as_ref()
@@ -261,7 +261,7 @@ fn a_failed_fetch_maps_to_its_failure_and_names_no_credential() {
 fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
     let otlp = Otlp::new(endpoint("https://u:SECRETpw@c.example/v1/traces"));
     assert!(!otlp.refused());
-    let settled = otlp.settle(&Err(NeedErr::Denied));
+    let settled = otlp.settle(Err(NeedErr::Denied));
     assert_eq!(settled.notes.len(), 1);
     assert_eq!(settled.notes[0].level, level::ERROR);
     assert_eq!(settled.notes[0].error, 7140);
@@ -277,7 +277,7 @@ fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
 
     // A refusal after an admitting answer is a failed export, not a verdict: the run stays enabled.
     let admitted = admitted("https://c.example/v1/traces");
-    let note = one_note(&admitted, &Err(NeedErr::Denied));
+    let note = one_note(&admitted, Err(NeedErr::Denied));
     assert_eq!((note.level, note.error), (level::WARN, 7142));
     assert!(
         note.text.ends_with("OTLP span export was refused"),
@@ -287,36 +287,42 @@ fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
     assert!(!note.text.contains("disabling"));
     assert!(!admitted.refused());
     // And a 2xx after a verdict does not lift it.
-    assert!(otlp.settle(&fetched(200, Vec::new())).notes.is_empty());
+    assert!(otlp.settle(fetched(200, Vec::new())).notes.is_empty());
     assert!(otlp.refused());
 }
 
 #[test]
 fn a_userinfo_no_basic_credential_can_carry_is_cut_and_said() {
-    let url = "https://us%3Aer:s3cret@collector.example:4318/v1/traces";
-    let (endpoint, notes) = Endpoint::of(&OtlpSettings { url: url.into() });
-    assert_eq!(
-        endpoint.collector,
-        "https://collector.example:4318/v1/traces"
-    );
-    assert_eq!(endpoint.headers().len(), 1, "no Authorization is sent");
-    assert_eq!(
-        notes,
-        [Note {
-            level: level::WARN,
-            error: 0,
-            text:
-                "endpoint=https://***@collector.example:4318/v1/traces OTLP url's userinfo cannot \
-                   be an Authorization: Basic credential (its username holds a `:`); exports go \
-                   without it"
-                    .to_string()
-        }]
-    );
-    let text = format!("{notes:?} {endpoint:?}");
-    assert!(
-        !text.contains("s3cret") && !text.contains("us%3Aer"),
-        "{text}"
-    );
+    for (username, password) in [
+        ("us%3Aer", "sample-pass"),
+        ("display%1Fname", "sample-pass"),
+        ("display-name", "sample%7Fpass"),
+    ] {
+        let url = format!("https://{username}:{password}@collector.example:4318/v1/traces");
+        let (endpoint, notes) = Endpoint::of(&OtlpSettings { url });
+        assert_eq!(
+            endpoint.collector,
+            "https://collector.example:4318/v1/traces"
+        );
+        assert_eq!(endpoint.headers().len(), 1, "no Authorization is sent");
+        assert_eq!(
+            notes,
+            [Note {
+                level: level::WARN,
+                error: 0,
+                text:
+                    "endpoint=https://***@collector.example:4318/v1/traces OTLP url's userinfo cannot \
+                     be an Authorization: Basic credential (Basic forbids a colon in the username and \
+                     ASCII control characters in either field); exports go without it"
+                        .to_string()
+            }]
+        );
+        let text = format!("{notes:?} {endpoint:?}");
+        assert!(
+            !text.contains(username) && !text.contains(password),
+            "{text}"
+        );
+    }
 
     for url in [
         "https://user:pass@collector.example/v1/traces",
@@ -495,11 +501,11 @@ fn every_declared_error_number_is_raised() {
         raised.extend(settled.answer.err().map(|f| f.error()));
     };
     let otlp = admitted("https://c.example/v1/traces");
-    take(otlp.settle(&Err(NeedErr::Unavailable)));
-    take(otlp.settle(&fetched(500, Vec::new())));
-    take(otlp.settle(&fetched(200, partial_success_body(1, ""))));
-    take(otlp.settle(&fetched(200, partial_success_body(0, "slow down"))));
-    take(Otlp::new(endpoint("https://c.example/v1/traces")).settle(&Err(NeedErr::Denied)));
+    take(otlp.settle(Err(NeedErr::Unavailable)));
+    take(otlp.settle(fetched(500, Vec::new())));
+    take(otlp.settle(fetched(200, partial_success_body(1, ""))));
+    take(otlp.settle(fetched(200, partial_success_body(0, "slow down"))));
+    take(Otlp::new(endpoint("https://c.example/v1/traces")).settle(Err(NeedErr::Denied)));
     raised.extend(batch_of(b"not json\n{}\n").notes.iter().map(|n| n.error));
     for number in ERRORS {
         assert!(

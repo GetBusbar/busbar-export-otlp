@@ -28,7 +28,8 @@ whole batch was rejected.
 
 Diagnostics are `BUSBAR-7140` (disabled), `7141` (non-2xx), `7142` (delivery failure), `7143`
 (partial rejection), `7144` (skipped record), and `7145` (collector warning). Foreign error text is
-scrubbed and quoted; collector messages are also capped after scrubbing.
+scrubbed and quoted. Scrubbing covers credential text echoed as standalone nondefault path
+segments or query values, including decoded forms. Collector messages are capped after scrubbing.
 
 ## Config
 
@@ -59,11 +60,10 @@ one shared trace producer; each export instance has its own endpoint and deliver
   to the previous tracer setup and no longer applies to independent export sinks.
 
 - A url whose username holds a `:` (written `%3A`, e.g. `https://us%3Aer:pass@collector/…`)
-  cannot be an `Authorization: Basic` credential: RFC 7617 forbids a `:` in the user-id, since
-  the collector would split the credential at it. busbar 1.5.5 sent `Basic base64(us:er:pass)`
-  anyway, which a collector reads as user `us`. Now the userinfo is still cut from the url the
-  host dials, no `Authorization` is sent, and opening the instance writes a warning (the userinfo
-  masked) that its exports go without the credential.
+  cannot be an `Authorization: Basic` credential under RFC 7617. Busbar 1.5.5 sent
+  `Basic base64(us:er:pass)`, which a collector reads as user `us`. RFC 7617 also forbids ASCII
+  control characters in either field. In both cases the exporter removes userinfo from the dial
+  URL, omits the Authorization header, and logs a warning with userinfo masked.
 
 ## Build
 

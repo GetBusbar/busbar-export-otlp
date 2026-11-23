@@ -925,10 +925,12 @@ fn credential_results_keep_the_shared_secure_owner() {
     let _: Option<SecureVec> = userinfo::basic_authorization("owned", Some("credential"));
     let _: (String, Option<SecureVec>) = split_credentials("https://owned:credential@host/");
     let _: Vec<SecureVec> = secret_parts("https://owned:credential@host/");
+    let _: fn(SecureVec) -> Result<Option<(i64, prost::bytes::Bytes)>, prost::DecodeError> =
+        proto::collector_response;
 }
 
 #[test]
-fn secure_scrubbing_preserves_longest_first_and_lossy_octets() {
+fn secure_scrubbing_covers_prefixes_and_lossy_octets() {
     let parts = secret_parts("https://user:token%FFsuffix@collector.example/v1/traces");
     assert_eq!(
         scrub("token%FFsuffix token\u{fffd}suffix", &parts),
@@ -936,6 +938,53 @@ fn secure_scrubbing_preserves_longest_first_and_lossy_octets() {
     );
     let parts = secret_parts("https://prefix:prefix-tail@collector.example/v1/traces");
     assert_eq!(scrub("prefix-tail prefix", &parts), "*** ***");
+}
+
+#[test]
+fn scrub_merges_overlapping_matches_in_the_original_text() {
+    let parts = ["éé", "éà", "sample", "*"].map(|part| SecureVec::from(part.as_bytes()));
+    assert_eq!(
+        scrub("before éééà sample after", &parts),
+        "before *** *** after"
+    );
+}
+
+#[test]
+fn path_and_query_candidates_are_split_before_decoding() {
+    let parts = secret_parts(
+        "https://collector.example/labels%2Fwest/blue+green?label=navy%26white&color=blue+green%2Byellow&label=navy%26white&empty=",
+    );
+    for expected in [
+        "labels%2Fwest",
+        "labels/west",
+        "blue+green",
+        "navy%26white",
+        "navy&white",
+        "blue+green%2Byellow",
+        "blue+green+yellow",
+        "blue green+yellow",
+    ] {
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|part| userinfo::text(part) == expected)
+                .count(),
+            1,
+            "{expected}"
+        );
+    }
+    for excluded in ["", "labels", "west", "navy", "white", "blue green", "color"] {
+        assert!(!parts.iter().any(|part| userinfo::text(part) == excluded));
+    }
+}
+
+#[test]
+fn basic_credentials_exclude_ascii_control_characters_from_both_fields() {
+    for control in ["%00", "%1F", "%7F"] {
+        let field = format!("example{control}");
+        assert!(userinfo::basic_authorization(&field, Some("example")).is_none());
+        assert!(userinfo::basic_authorization("example", Some(&field)).is_none());
+    }
 }
 
 #[test]

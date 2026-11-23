@@ -96,21 +96,39 @@ pub(crate) fn log_target(url: &str) -> String {
 }
 
 /// The parts of `url` that can carry a credential, as [`scrub`] cuts them from foreign text: the URL
-/// as written and masked ([`mask_url`]), the URL without userinfo (`clean`), its path (unless
-/// OTLP's own), query, fragment, password and username, each also percent-decoded, then the
-/// `authorization` its userinfo became ([`split_credentials`]) and that value's token; longest
-/// first. Each part is wiped when the list is.
+/// as written and masked ([`mask_url`]), the URL without userinfo (`clean`), its nondefault path
+/// and segments, query and its values, fragment, password and username. These are also
+/// percent-decoded, and query values are additionally form-decoded. The `authorization` its
+/// userinfo became ([`split_credentials`]) and that value's token are included verbatim.
+/// Each part is wiped when the list is.
 pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>) -> Vec<SecureVec> {
     let mut parts: Vec<SecureVec> = Vec::with_capacity(18);
+    let mut form_values = Vec::new();
     parts.push(SecureVec::from(url.as_bytes()));
     parts.push(SecureVec::from(mask_url(url).into_bytes()));
     parts.push(SecureVec::from(clean.as_bytes()));
     if let Ok(u) = parsed_url(url) {
         if !matches!(u.path(), "" | "/" | OTLP_TRACES_PATH) {
             parts.push(SecureVec::from(u.path().as_bytes()));
+            parts.extend(
+                u.path()
+                    .split('/')
+                    .filter(|segment| !segment.is_empty())
+                    .map(|segment| SecureVec::from(segment.as_bytes())),
+            );
         }
         if let Some(q) = u.query().filter(|q| !q.is_empty()) {
             parts.push(SecureVec::from(q.as_bytes()));
+            for value in q
+                .split('&')
+                .filter_map(|field| field.split_once('=').map(|(_, value)| value))
+                .filter(|value| !value.is_empty())
+            {
+                parts.push(SecureVec::from(value.as_bytes()));
+                if value.contains('+') {
+                    form_values.push(userinfo::form_text(value.as_bytes()));
+                }
+            }
         }
         if let Some(fragment) = u.fragment().filter(|fragment| !fragment.is_empty()) {
             parts.push(SecureVec::from(fragment.as_bytes()));
@@ -121,6 +139,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
         parts.push(SecureVec::from(u.username().as_bytes()));
     }
     let mut parts = userinfo::and_decoded(parts);
+    parts.extend(form_values);
     if let Some(value) = authorization {
         if let Some(token) = value.strip_prefix(b"Basic ") {
             parts.push(SecureVec::from(token));
@@ -128,7 +147,11 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
         parts.push(SecureVec::from(value));
     }
     parts.retain(|p| !p.is_empty());
-    parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    parts.sort_unstable_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| a.as_slice().cmp(b.as_slice()))
+    });
     parts.dedup_by(|a, b| a.as_slice() == b.as_slice());
     parts
 }
@@ -163,8 +186,8 @@ pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
 
 /// Split any userinfo OUT of `endpoint`: `(the endpoint without it, Some(Authorization: Basic
 /// base64(user:pass)))` — RFC 7617, the userinfo percent-decoded — or `(endpoint, None)` when it
-/// carries none or is not a URL. A userinfo no Basic credential can carry (a username holding a
-/// `:`, `%3A`) is cut all the same, with no `Authorization`: `(the endpoint without it, None)`.
+/// carries none or is not a URL. Userinfo with a colon in the username or an ASCII control
+/// character in either field is also cut, with no `Authorization`: `(the endpoint without it, None)`.
 /// What the request carries never holds the secret in its URL.
 pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     let Ok(parsed) = parsed_url(endpoint) else {
