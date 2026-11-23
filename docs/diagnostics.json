@@ -6,7 +6,7 @@
     "slug": "otlp-exporter-disabled",
     "title": "OTLP trace exporter disabled (target refused)",
     "summary": "The host refused the OTLP exporter's first completed FETCH to the configured collector (its egress class does not allow the target, or no connector is armed), so trace export to it is disabled and no spans are delivered.",
-    "action": "Fix the exporter's `url` so the host's egress policy admits the collector, then restart or reload to re-enable export.",
+    "action": "Check the exporter's `url` and confirm that the host has a FETCH connector configured. If the host blocks private addresses, list the intended private collector in `advanced.allow_destinations`. Restart or reload to re-enable export.",
     "since": "1.6.0",
     "retired": false
   },
@@ -16,7 +16,7 @@
     "plugin": "busbar-export-otlp",
     "slug": "otlp-export-non-2xx",
     "title": "OTLP collector answered non-2xx",
-    "summary": "The collector answered an OTLP export with a non-2xx status. The sink answers the delivery as failed and core retries or drops the batch by its own policy.",
+    "summary": "The collector answered an OTLP export with a non-2xx status. The sink answers the delivery as failed. On HTTP 429 or 503, it forwards a valid single Retry-After delay or an HTTP-date converted using the host clock. Core retries or drops the batch by its own policy.",
     "action": "Check the collector's health and that the configured `url` path and credentials are accepted; the line names the status.",
     "since": "1.6.0",
     "retired": false
