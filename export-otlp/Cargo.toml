@@ -24,8 +24,7 @@ sonic-rs = { workspace = true }
 url = { workspace = true }
 # The userinfo's standard base64 (RFC 7617 Basic).
 base64 = { workspace = true }
-# The OTLP request's protobuf encoding (the fleet's protobuf library; its derive writes the eleven
-# messages this sink sends).
+# The fleet's protobuf library decodes the collector's response.
 prost = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]

@@ -2,11 +2,10 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! ONE `traces` BATCH → ONE OTLP/HTTP protobuf `ExportTraceServiceRequest`
-//! (`opentelemetry/proto/collector/trace/v1/trace_service.proto`, OTLP 1.x), encoded by `prost`
-//! over the messages it takes, declared here with their `.proto` field numbers. Not through
-//! `opentelemetry-proto`, which would link the OpenTelemetry SDK into the shipped plugin; its
-//! generated types stay the suite's oracle. One resource (`service.name = busbar`), one scope
-//! (`busbar`), one `Span` per record in batch order, from the record's projected fields.
+//! (`opentelemetry/proto/collector/trace/v1/trace_service.proto`, OTLP 1.x). The encoder writes
+//! protobuf fields using the `.proto` field numbers. The generated `opentelemetry-proto` types
+//! provide an independent reference for the tests. The request carries one resource
+//! (`service.name = busbar`), one scope (`busbar`) and one `Span` per record in batch order.
 //! When a record carries a `span` object, `full_span` maps its nanosecond timestamps,
 //! events, status and typed attributes instead of the projected-field path.
 //!
