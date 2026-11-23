@@ -11,9 +11,9 @@
 //!   older settings shape and no data, so `open` converts nothing and `settled` writes nothing.
 //! * `deliver` — the batch's spans as one OTLP request, sent as one FETCH Need; the answer is `ACK` of
 //!   every line of the batch (a skipped record is logged, never retried) with no `CUSTODY` (an OTLP
-//!   2xx is ACCEPTED), or a [`Fail`] core retries or drops by its own policy. The host's first answer
-//!   settles the run: carried, `OTLP tracing enabled`; refused by the connector, `…; disabling OTLP
-//!   trace export`, and every later batch is refused without a Need.
+//!   2xx is ACCEPTED), or a [`Fail`] core retries or drops by its own policy. A refusal on the first
+//!   completed FETCH disables the exporter and every later batch is refused without a Need. The first
+//!   HTTP response for an instance that stays active logs `OTLP tracing enabled`.
 //! * `render` and `confirm` — the kind's defaults (unsupported): the sink serves no route and
 //!   declares no `M_CONFIRM`.
 
@@ -200,17 +200,18 @@ pub(crate) struct Settled {
     pub(crate) answer: Result<(), Fail>,
 }
 
-/// One opened instance: its endpoint and whether the host's first answer admitted it.
+/// One opened instance: its endpoint and the state of its admission.
 pub struct Otlp {
     endpoint: Endpoint,
-    /// Whether this instance takes spans: [`UNSETTLED`] until the host's first answer makes it
-    /// [`ADMITTED`] or [`REFUSED`].
+    /// The first completed FETCH ends [`UNSETTLED`]. A refusal moves to [`REFUSED`]. Other
+    /// errors move to [`TRANSIENT`] until a response puts the instance in [`ADMITTED`].
     admitted: AtomicU8,
 }
 
 const UNSETTLED: u8 = 0;
 const ADMITTED: u8 = 1;
 const REFUSED: u8 = 2;
+const TRANSIENT: u8 = 3;
 
 impl Otlp {
     pub(crate) fn new(endpoint: Endpoint) -> Self {
@@ -242,9 +243,9 @@ impl Otlp {
         .with_error(DISABLED)
     }
 
-    /// What became of one export: the first answer the host gives settles whether this instance takes
-    /// spans (the line a rollout check greps for, or the refusal and that export is disabled); a
-    /// non-2xx or failed export is a `Fail` core retries or drops by its policy, logged at warn.
+    /// What became of one export: the first FETCH can disable the instance and the first HTTP
+    /// response for an active instance logs that tracing is enabled. A non-2xx or failed export
+    /// is a `Fail` core retries or drops by its policy, logged at warn.
     pub(crate) fn settle(&self, result: Result<Fetched, NeedErr>) -> Settled {
         let shown = self.endpoint.shown.as_str();
         let secrets = self.endpoint.secrets.as_slice();
@@ -264,12 +265,24 @@ impl Otlp {
                     answer: Err(Self::disabled()),
                 };
             }
-            Ok(_) if self.settled_as(ADMITTED) => notes.push(Note::new(
-                level::INFO,
-                0,
-                format!("endpoint={shown} OTLP tracing enabled"),
-            )),
-            _ => {}
+            Ok(_) => {
+                // Either the first response or the first response after an error enables tracing.
+                let first_response =
+                    self.admitted
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                            matches!(state, UNSETTLED | TRANSIENT).then_some(ADMITTED)
+                        });
+                if first_response.is_ok() {
+                    notes.push(Note::new(
+                        level::INFO,
+                        0,
+                        format!("endpoint={shown} OTLP tracing enabled"),
+                    ));
+                }
+            }
+            Err(_) => {
+                self.settled_as(TRANSIENT);
+            }
         }
         let answer = match result {
             Ok(reply) if (200..300).contains(&reply.status) => {
@@ -386,6 +399,19 @@ pub(crate) struct Batched {
     pub(crate) notes: Vec<Note>,
 }
 
+impl Batched {
+    /// The count on the call must match the number of records, including blank records.
+    fn validate_count(self, stated: u32) -> Result<Self, Unreadable> {
+        if self.lines != u64::from(stated) {
+            return Err(Unreadable::Count {
+                stated,
+                found: self.lines,
+            });
+        }
+        Ok(self)
+    }
+}
+
 /// Why a delivered batch cannot be read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Unreadable {
@@ -485,18 +511,23 @@ pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
     if let Some(refusal) = crate::ambiguous_url(&settings.url) {
         return Err(Fail::refused_because(refused::R_CONFIG, refusal));
     }
-    let http = crate::parsed_url(&settings.url)
-        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
-    if !http {
-        return Err(Fail::refused_because(
+    match crate::parsed_url(&settings.url) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Ok(settings),
+        Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => Err(Fail::refused_because(
             refused::R_CONFIG,
             format!(
                 "settings: url `{}` must be an http:// or https:// URL",
                 log_target(&settings.url)
             ),
-        ));
+        )),
+        Err(error) => Err(Fail::refused_because(
+            refused::R_CONFIG,
+            format!(
+                "settings: url `{}` could not be parsed: {error}",
+                log_target(&settings.url)
+            ),
+        )),
     }
-    Ok(settings)
 }
 
 /// `ACK{accepted}`: the first `accepted` lines of the batch are the sink's. No `CUSTODY`: an OTLP 2xx is
@@ -557,16 +588,9 @@ impl Export for Otlp {
         if self.refused() {
             return Err(Self::disabled());
         }
-        let batched = batch.with(batch_body).map_err(Unreadable::fail)?;
-        // The count core stated (export 4.0) and the records the batch holds are one fact said twice: a batch
-        // that disagrees with its own call is core's defect and is refused whole, before anything is sent.
-        if batched.lines != u64::from(lines) {
-            return Err(Unreadable::Count {
-                stated: lines,
-                found: batched.lines,
-            }
-            .fail());
-        }
+        let batched = batch
+            .with(|bytes| batch_body(bytes)?.validate_count(lines))
+            .map_err(Unreadable::fail)?;
         for note in &batched.notes {
             note.emit(h);
         }

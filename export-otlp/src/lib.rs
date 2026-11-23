@@ -23,9 +23,10 @@
 //! logged, never retried), with no `CUSTODY` record: an OTLP 2xx is ACCEPTED, the default. A non-2xx
 //! status, a refused or failed FETCH is a `Fail` core retries or drops by its policy.
 //!
-//! **Admission.** The host's connector judges every export against the egress class. Its first answer
-//! settles the run: refused, the sink logs `…; disabling OTLP trace export` (`BUSBAR-otlp-7140`) and
-//! refuses every later batch without a Need; carried, it logs `OTLP tracing enabled`.
+//! **Admission.** The host's connector judges every export against the egress class. A refusal on
+//! the first completed FETCH logs `…; disabling OTLP trace export` (`BUSBAR-busbar-export-otlp-7140`)
+//! and every later batch is refused without a Need. The first HTTP response for an active instance
+//! logs `OTLP tracing enabled`.
 //!
 //! **Settings** ([`OtlpSettings`]): `url`, required, a `D_REF_PATH` position.
 //!
