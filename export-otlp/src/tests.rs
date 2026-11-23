@@ -484,6 +484,11 @@ fn every_shape_of_userinfo_leaves_the_url_for_a_basic_header() {
             basic(format!("{user}:{pass}@with:escapes")),
         ),
         (
+            format!(" hTt\tPs:/\n\\{user}%2Fwest:{pass}@[::1]:4318/v1/traces"),
+            "https://[::1]:4318/v1/traces",
+            basic(format!("{user}/west:{pass}")),
+        ),
+        (
             "https://collector.example.com:4318/v1/traces".to_string(),
             "https://collector.example.com:4318/v1/traces",
             None,
@@ -495,6 +500,7 @@ fn every_shape_of_userinfo_leaves_the_url_for_a_basic_header() {
         ),
     ];
     for (endpoint, clean, want_auth) in cases {
+        assert!(ambiguous_url(&endpoint).is_none(), "{endpoint:?}");
         let (got_clean, got_auth) = authorization(split_credentials(&endpoint));
         assert_eq!(
             (got_clean.as_str(), got_auth.as_deref()),
@@ -508,6 +514,26 @@ fn every_shape_of_userinfo_leaves_the_url_for_a_basic_header() {
         (b"foobar", "Zm9vYmFy"),
     ] {
         assert_eq!(base64(input), want);
+    }
+}
+
+#[test]
+fn raw_http_authority_keeps_whitespace_after_the_last_separator() {
+    for (url, authority, tail) in [
+        (
+            "https:/\n\\\r[::1]:4318/v1/traces",
+            "\r[::1]:4318",
+            "/v1/traces",
+        ),
+        (
+            "https:\tcollector.example/v1/%40traces",
+            "\tcollector.example",
+            "/v1/%40traces",
+        ),
+    ] {
+        let parsed = parsed_url(url).expect("valid collector endpoint");
+        assert_eq!(http_authority(url, &parsed), Some((authority, tail)));
+        assert!(ambiguous_url(url).is_none(), "{url:?}");
     }
 }
 
@@ -947,6 +973,15 @@ fn scrub_merges_overlapping_matches_in_the_original_text() {
         scrub("before éééà sample after", &parts),
         "before *** *** after"
     );
+}
+
+#[test]
+fn scrub_borrows_text_when_no_part_matches() {
+    let parts = [SecureVec::from("sample".as_bytes())];
+    assert!(matches!(
+        scrub("collector warning", &parts),
+        std::borrow::Cow::Borrowed("collector warning")
+    ));
 }
 
 #[test]

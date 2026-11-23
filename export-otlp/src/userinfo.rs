@@ -6,6 +6,8 @@
 //! credential is cut from foreign text (a collector's reply) before a line carries it. Every
 //! intermediate that holds a credential is a `SecureVec` buffer, wiped when it drops.
 
+use std::borrow::Cow;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_plugin_abi::secure::SecureVec;
@@ -109,21 +111,6 @@ pub(crate) fn cut_userinfo(url: &str, with: &str) -> String {
     format!("{with}{}", &url[at + 1..])
 }
 
-/// The ambiguous-URL refusal: `Some(the refusal)` when `from_path` (what follows the parsed host)
-/// carries an `@`, naming `shown` (the URL as a line may name it) and never the credential.
-#[must_use]
-pub(crate) fn ambiguous_url(shown: &str, from_path: &str) -> Option<String> {
-    if !from_path.contains('@') {
-        return None;
-    }
-    Some(format!(
-        "settings: url `{shown}` is ambiguous: it has an `@` after its host, so what comes before that \
-         `@` would be read as the host and path, not as a credential. Percent-encode a `/`, `?` or \
-         `#` inside the credential (`%2F`, `%3F`, `%23`), or write an `@` meant for the path as \
-         `%40`"
-    ))
-}
-
 /// `parts` and each part percent-decoded (a credential written escaped may be echoed unescaped).
 #[must_use]
 pub(crate) fn and_decoded(mut parts: Vec<SecureVec>) -> Vec<SecureVec> {
@@ -165,9 +152,10 @@ pub(crate) fn lossy_text(mut bytes: &[u8]) -> SecureVec {
 }
 
 /// Redact every occurrence of a credential part in the original collector text. Overlapping
-/// occurrences share a mask, including overlapping occurrences of the same part.
+/// occurrences share a mask, including overlapping occurrences of the same part. Borrow the
+/// original text when it has no matches.
 #[must_use]
-pub(crate) fn scrub(input: &str, parts: &[SecureVec]) -> String {
+pub(crate) fn scrub<'a>(input: &'a str, parts: &[SecureVec]) -> Cow<'a, str> {
     // Keep only the furthest match end for each start byte. Storage is bounded by input length
     // even when many parts match at the same position.
     let mut ends = Vec::<usize>::new();
@@ -186,6 +174,9 @@ pub(crate) fn scrub(input: &str, parts: &[SecureVec]) -> String {
         }
     }
 
+    if ends.is_empty() {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::new();
     let mut copied = 0;
     for (at, end) in ends.into_iter().enumerate().filter(|&(_, end)| end != 0) {
@@ -196,5 +187,5 @@ pub(crate) fn scrub(input: &str, parts: &[SecureVec]) -> String {
         copied = copied.max(end);
     }
     out.push_str(&input[copied..]);
-    out
+    Cow::Owned(out)
 }
