@@ -19,16 +19,22 @@ The host's exact one-member JSON markers `{"$busbar_f64":"NaN"}`,
 `{"$busbar_f64":"inf"}` and `{"$busbar_f64":"-inf"}` become OTLP double values,
 preserving non-finite attributes. Ordinary strings and other objects keep their existing encoding.
 
-Core owns retries, backoff and the drop policy: a transport failure or non-2xx response is answered as a failed delivery. A connector refusal on the first delivery disables the run until
-reload. `OTLP tracing enabled` means
-the host admitted the connection, and can accompany a collector error status. Collector partial
-rejections report the rejected count; collector warnings report their message. Malformed or
-oversized 2xx replies warn that partial-success details are unavailable, without assuming the
-whole batch was rejected.
+Core owns retries, backoff and the drop policy. A transport failure or non-2xx response fails
+the delivery. A connector refusal on the first completed FETCH disables the exporter until
+restart or reload. The first HTTP response for an active instance logs `OTLP tracing enabled`,
+including when the collector returns an error status.
 
-Diagnostics are `BUSBAR-7140` (disabled), `7141` (non-2xx), `7142` (delivery failure), `7143`
-(partial rejection), `7144` (skipped record), and `7145` (collector warning). Foreign error text is
-scrubbed and quoted; collector messages are also capped after scrubbing.
+Collector partial rejections report the rejected count, and collector warnings report their
+message. If the collector returns a 2xx status with a malformed protobuf reply, the exporter
+acknowledges the batch and warns that partial-success details are unavailable. FETCH caps the
+reply body at 64 KiB. When a size limit is exceeded, the host returns a FETCH failure without an
+HTTP status, and the exporter reports a delivery failure.
+
+Diagnostics are `BUSBAR-busbar-export-otlp-7140` (disabled),
+`BUSBAR-busbar-export-otlp-7141` (non-2xx), `BUSBAR-busbar-export-otlp-7142` (delivery failure),
+`BUSBAR-busbar-export-otlp-7143` (partial rejection), `BUSBAR-busbar-export-otlp-7144` (skipped record),
+and `BUSBAR-busbar-export-otlp-7145` (collector warning). Foreign error text is scrubbed and quoted.
+Collector messages are also capped after scrubbing.
 
 ## Config
 
