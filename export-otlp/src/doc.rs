@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! ONE JSON LINE, PARSED INTO REUSED BUFFERS. A `traces` line becomes a flat list of nodes (kind,
-//! key, subtree size) over one text pool, both cleared and refilled for the next line, so reading a
-//! record allocates nothing once the buffers have grown to the batch's largest line. A [`V`] is a
-//! cheap view of one node. The grammar, the nesting limit and every refusal are `sonic-rs`'s own
-//! (the line is driven through its serde deserializer, AGREED 223), and the numbers keep the
-//! `i64` / `u64` / `f64` split.
+//! key, subtree size) over one text pool. [`Doc`] retains the capacity of both buffers between
+//! lines. The `sonic-rs` deserializer is created for each line and may allocate scratch space to
+//! decode escaped strings. A [`V`] is a cheap view of one node. The grammar, the nesting limit and
+//! every refusal are `sonic-rs`'s own (the line is driven through its serde deserializer, AGREED
+//! 223), and the numbers keep the `i64` / `u64` / `f64` split.
 
 use std::fmt;
 
