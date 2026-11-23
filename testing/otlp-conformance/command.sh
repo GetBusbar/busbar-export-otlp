@@ -47,6 +47,7 @@ finish() {
   return "$status"
 }
 trap finish EXIT
+# Defer signals until the supervisor PID is recorded so cleanup always owns it.
 trap 'interrupted=2' INT
 trap 'interrupted=15' TERM
 mkfifo "$work/result" "$work/hold" || exit "$UNAVAILABLE_EXIT"
@@ -64,15 +65,21 @@ set -m
 child=$!
 set +m
 
+interrupt() {
+  echo "otlp: $shown interrupted by signal $1" >&2
+  exit $((SIGNAL_EXIT_OFFSET + $1))
+}
+# Exit from the trap itself: a trapped signal must not leave read waiting for
+# the result pipe or race between the pending-signal check and that read.
+trap 'interrupt 2' INT
+trap 'interrupt 15' TERM
+if [ -n "$interrupted" ]; then
+  interrupt "$interrupted"
+fi
+
 status=
 read_status=0
-if [ -z "$interrupted" ]; then
-  read -r -t "$seconds" status <&3 || read_status=$?
-fi
-if [ -n "$interrupted" ]; then
-  echo "otlp: $shown interrupted by signal $interrupted" >&2
-  exit $((SIGNAL_EXIT_OFFSET + interrupted))
-fi
+read -r -t "$seconds" status <&3 || read_status=$?
 if [ "$read_status" -gt 128 ]; then
   echo "otlp: $shown timed out after ${seconds}s" >&2
   exit "$TIMEOUT_EXIT"
