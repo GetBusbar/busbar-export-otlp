@@ -25,10 +25,11 @@ restart or reload. The first HTTP response for an active instance logs `OTLP tra
 including when the collector returns an error status.
 
 Collector partial rejections report the rejected count, and collector warnings report their
-message. If the collector returns a 2xx status with a malformed protobuf reply, the exporter
-acknowledges the batch and warns that partial-success details are unavailable. FETCH caps the
-reply body at 64 KiB. When a size limit is exceeded, the host returns a FETCH failure without an
-HTTP status, and the exporter reports a delivery failure.
+message. A message with invalid UTF-8 displays replacement characters while preserving a valid
+rejection count. If protobuf decoding fails on a 2xx reply, the exporter acknowledges the batch
+and warns that partial-success details are unavailable. FETCH caps the reply body at 64 KiB.
+When a size limit is exceeded, the host returns a FETCH failure without an HTTP status, and the
+exporter reports a delivery failure.
 
 Diagnostics are `BUSBAR-busbar-export-otlp-7140` (disabled),
 `BUSBAR-busbar-export-otlp-7141` (non-2xx), `BUSBAR-busbar-export-otlp-7142` (delivery failure),
