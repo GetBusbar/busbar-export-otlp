@@ -206,3 +206,11 @@ mod weaver_rig;
 #[cfg(test)]
 #[path = "../../testing/otlp-conformance/driver/main.rs"]
 mod conformance_driver;
+
+#[cfg(test)]
+#[path = "../../testing/otlp-conformance/check.rs"]
+mod otlp_check;
+
+#[cfg(test)]
+#[path = "../../testing/otlp-conformance/command_tests.rs"]
+mod otlp_command_tests;
