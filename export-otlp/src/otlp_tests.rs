@@ -2,9 +2,10 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The plugin's private pieces, tested where they are private: what each delivery answers and logs
-//! (`Otlp::settle`), what a batch makes (`batch_body`), what a request carries (`Endpoint`) and what
-//! the settings refuse (`parsed`). The calls themselves (describe, check, open, deliver over a FETCH
-//! Need) run through the SDK's export suite in `busbar-export-otlp-plugin`'s `tests/suite.rs`.
+//! (`Otlp::settle_with_clock`), what a batch makes (`batch_body`), what a request carries
+//! (`Endpoint`) and what the settings refuse (`parsed`). The calls themselves (describe, check,
+//! open, deliver over a FETCH Need) run through the SDK's export suite in
+//! `busbar-export-otlp-plugin`'s `tests/suite.rs`.
 
 use super::*;
 use busbar_plugin_abi::fail::{failed, refused};
@@ -808,4 +809,109 @@ fn a_stated_line_count_the_batch_does_not_hold_is_refused_naming_both() {
         .expect("records")
         .validate_count(3)
         .is_ok());
+}
+
+impl Otlp {
+    fn settle(&self, result: Result<Fetched, NeedErr>) -> Settled {
+        self.settle_with_clock(result, || panic!("unexpected host clock read"))
+    }
+}
+
+fn response_with_headers(status: u16, headers: &[(&str, &[u8])]) -> Result<Fetched, NeedErr> {
+    Ok(Fetched {
+        status,
+        headers: headers
+            .iter()
+            .map(|&(name, value)| (name.to_string(), SecureVec::from(value)))
+            .collect(),
+        body: SecureVec::default(),
+    })
+}
+
+#[test]
+fn throttling_responses_forward_a_single_decimal_retry_after() {
+    let otlp = admitted("https://c.example/v1/traces");
+    for (status, value, seconds) in [
+        (429, &b" \t012\t "[..], 12),
+        (503, b"0", 0),
+        (503, b"18446744073709551615", u64::MAX),
+    ] {
+        let result = response_with_headers(status, &[("ReTrY-AfTeR", value)]);
+        let fail = otlp.settle(result).answer.expect_err("non-2xx");
+        assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
+        assert!(fail.facts().eq([
+            (fact::FACT_RETRY_AFTER_S, seconds),
+            (fact::FACT_BACKEND_STATUS, u64::from(status)),
+        ]));
+    }
+}
+
+#[test]
+fn ambiguous_malformed_or_unsupported_retry_after_supplies_no_hint() {
+    let otlp = admitted("https://c.example/v1/traces");
+    let cases: &[&[(&str, &[u8])]] = &[
+        &[],
+        &[("retry-after", b"\t ")],
+        &[("retry-after", b"+12")],
+        &[("retry-after", b"12 34")],
+        &[("retry-after", b"12, 34")],
+        &[("retry-after", b"18446744073709551616")],
+        &[("retry-after", b"\xff")],
+        &[("retry-after", b"15"), ("Retry-After", b"15")],
+        &[("retry-after", b"15"), ("Retry-After", b"unknown")],
+        &[("retry-after", b"Sun, 06 Nov 1994 08:49:37 GMT\r")],
+        &[("retry-after", b"Sunday, 06-Nov-94X08:49:37 GMT")],
+        &[("retry-after", b"Sun, 06 Nov 1994 08:49:37 GMT, 12")],
+        &[("retry-after", b"Wed, 31 Dec 1969 00:00:00 GMT")],
+        // Wednesday matches 1969. The obsolete year 69 maps to 2069, whose weekday differs.
+        &[("retry-after", b"Wednesday, 31-Dec-69 00:00:00 GMT")],
+    ];
+    for status in [429, 503] {
+        for headers in cases {
+            let fail = otlp
+                .settle(response_with_headers(status, headers))
+                .answer
+                .expect_err("non-2xx");
+            assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
+            assert!(
+                fail.facts()
+                    .eq([(fact::FACT_BACKEND_STATUS, u64::from(status))]),
+                "{headers:?}"
+            );
+        }
+    }
+
+    let fail = otlp
+        .settle(response_with_headers(500, &[("retry-after", b"15")]))
+        .answer
+        .expect_err("non-2xx");
+    assert!(fail.facts().eq([(fact::FACT_BACKEND_STATUS, 500)]));
+}
+
+#[test]
+fn retry_after_dates_use_the_host_clock_and_saturate_at_zero() {
+    const DATE_S: u64 = 784_111_777;
+    let otlp = admitted("https://c.example/v1/traces");
+    for (value, now_s, seconds) in [
+        (
+            &b" \tSun, 06 Nov 1994 08:49:37 GMT "[..],
+            DATE_S - 30,
+            Some(30),
+        ),
+        (b"Sunday, 06-Nov-94 08:49:37 GMT", DATE_S + 1, Some(0)),
+        (b"Sun Nov  6 08:49:37 1994", DATE_S, Some(0)),
+        (b"Wednesday, 09-Nov-94 08:49:37 GMT", DATE_S, Some(259_200)),
+        (b"Sun, 06 Nov 1994 08:49:37 GMT", 0, None),
+    ] {
+        let result = response_with_headers(503, &[("retry-after", value)]);
+        let fail = otlp
+            .settle_with_clock(result, || now_s)
+            .answer
+            .expect_err("non-2xx");
+        assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
+        assert!(fail.facts().eq(seconds
+            .map(|seconds| (fact::FACT_RETRY_AFTER_S, seconds))
+            .into_iter()
+            .chain([(fact::FACT_BACKEND_STATUS, 503)])));
+    }
 }
