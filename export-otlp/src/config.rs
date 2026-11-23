@@ -118,8 +118,12 @@ fn diagnostic_prefix<'a>(error: &sonic_rs::Error, text: &'a str) -> Option<&'a s
 }
 
 fn data_words(text: &str) -> &str {
-    if matches!(text, "missing field `url`" | "duplicate field `url`") {
-        return text;
+    match text {
+        "missing field `url`" | "duplicate field `url`" => return text,
+        "invalid length 0, expected struct WireSettings with 1 element" => {
+            return "invalid length 0, expected struct OtlpSettings with 1 element";
+        }
+        _ => {}
     }
     if let Some(field) = text
         .strip_prefix("unknown field `")
@@ -141,7 +145,7 @@ fn data_words(text: &str) -> &str {
         return if text.ends_with(", expected a string") {
             "invalid type, expected a string"
         } else {
-            "invalid type, expected OTLP settings"
+            "invalid type, expected struct OtlpSettings"
         };
     }
     INVALID_SETTINGS
