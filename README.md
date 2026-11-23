@@ -25,9 +25,10 @@ restart or reload. The first HTTP response for an active instance logs `OTLP tra
 including when the collector returns an error status.
 
 An HTTP 429 or 503 can supply a single `Retry-After` header as a delay in seconds or an HTTP-date.
-The exporter converts a date to seconds using the host clock and reports zero for a past date.
-Duplicate or malformed headers and dates received without a host timestamp supply no hint.
-Core applies its retry policy and delay limits.
+The pinned date parser accepts four-digit years from 1970 through 9999 and maps obsolete two-digit
+years to 1970–2069. The exporter converts parsed dates to seconds using the host clock. A parsed
+past date supplies a zero-second hint. Duplicate or malformed headers, unsupported dates, and dates
+received without a host timestamp supply no hint. Core applies its retry policy and delay limits.
 
 Collector partial rejections report the rejected count, and collector warnings report their
 message. A message with invalid UTF-8 displays replacement characters while preserving a valid

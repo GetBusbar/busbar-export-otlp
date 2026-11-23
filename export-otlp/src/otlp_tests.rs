@@ -811,7 +811,7 @@ fn throttling_responses_forward_a_single_decimal_retry_after() {
 }
 
 #[test]
-fn ambiguous_or_malformed_retry_after_supplies_no_hint() {
+fn ambiguous_malformed_or_unsupported_retry_after_supplies_no_hint() {
     let otlp = admitted("https://c.example/v1/traces");
     let cases: &[&[(&str, &[u8])]] = &[
         &[],
@@ -826,6 +826,9 @@ fn ambiguous_or_malformed_retry_after_supplies_no_hint() {
         &[("retry-after", b"Sun, 06 Nov 1994 08:49:37 GMT\r")],
         &[("retry-after", b"Sunday, 06-Nov-94X08:49:37 GMT")],
         &[("retry-after", b"Sun, 06 Nov 1994 08:49:37 GMT, 12")],
+        &[("retry-after", b"Wed, 31 Dec 1969 00:00:00 GMT")],
+        // Wednesday matches 1969. The obsolete year 69 maps to 2069, whose weekday differs.
+        &[("retry-after", b"Wednesday, 31-Dec-69 00:00:00 GMT")],
     ];
     for status in [429, 503] {
         for headers in cases {
