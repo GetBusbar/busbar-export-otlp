@@ -303,13 +303,16 @@ fi
 
 # ---- CONTROL: telemetrygen -> collector, over HTTP and gRPC, all three signals -------------------
 say "control: telemetrygen $TELEMETRYGEN_VERSION -> collector $COLLECTOR_VERSION"
-# pinned <variable>: pulls the image its value names through the Artifact Registry pull-through repositories
-# (busbar-release ci/instruments/registry.sh in the policy checkout P: same digest, upstream last) and points the
-# variable at the ref that pulled. The pull keeps the harness command timeout.
+# With the policy checkout, use the pull-through repositories and keep the successful ref.
+# A standalone run pulls the digest-pinned upstream ref directly.
 pinned() {
+  if [ -z "${P:-}" ]; then
+    run_tool docker pull "${!1}" >&2
+    return $?
+  fi
   local f="$OUT/work/pulled-$1"
   run_tool bash -c '. "$1/ci/instruments/registry.sh" && pull_pinned "$2" >&2 && printf %s "$img" > "$3"' pinned \
-    "${P:-}" "${!1}" "$f" || return 1
+    "$P" "${!1}" "$f" || return 1
   printf -v "$1" %s "$(cat "$f")"
 }
 if [ "$NATIVE" = 0 ] && { ! pinned COLLECTOR_IMAGE || ! pinned TELEMETRYGEN_IMAGE; }; then
@@ -400,7 +403,7 @@ fi
 
 if [ "${#REASONS[@]}" -eq 0 ]; then
   verdict pass true "control (telemetrygen http+grpc, traces+metrics+logs) round-tripped; corrupt protobuf and wrong content-type refused; planted losses caught; every plugin span arrived intact"
-  exit 0
+  exit $?
 fi
 reason="$(printf '%s; ' "${REASONS[@]}")"
 verdict fail true "${reason%; }"

@@ -581,6 +581,36 @@ fn samples(capture: &Path) -> Res<(Vec<Value>, usize)> {
 
 // ---- evaluation --------------------------------------------------------------------------------
 
+fn count_map<'a>(statistics: &'a Value, key: &str) -> Res<&'a Map<String, Value>> {
+    statistics
+        .get(key)
+        .and_then(Value::as_object)
+        .filter(|counts| counts.values().all(Value::is_u64))
+        .ok_or_else(|| {
+            format!("Weaver statistics.{key} must be an object of nonnegative integer counts")
+        })
+}
+
+/// The fields used for the verdict from Weaver v0.28.0's cumulative statistics.
+fn report_counts(
+    report: &Value,
+    expected_samples: usize,
+) -> Res<(&Map<String, Value>, &Map<String, Value>)> {
+    let reported = report
+        .get("samples")
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    let statistics = &report["statistics"];
+    let total = statistics.get("total_entities").and_then(Value::as_u64);
+    if reported != Some(expected_samples) || !total.is_some_and(|count| count > 0) {
+        return Err("Weaver produced incomplete/empty assessment".into());
+    }
+    Ok((
+        count_map(statistics, "advice_level_counts")?,
+        count_map(statistics, "advice_type_counts")?,
+    ))
+}
+
 /// One official `weaver registry live-check` over `sample`, with its report's required shape.
 fn evaluate(
     tool: &Path,
@@ -638,21 +668,10 @@ fn evaluate(
     });
     let report_path = directory.join("live_check.json");
     let report = read_json(&report_path)?;
-    let reported = report
-        .get("samples")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let statistics = report.get("statistics").cloned().unwrap_or(Value::Null);
-    if reported != sample.len() || !statistics.get("total_entities").is_some_and(truthy) {
-        return Err(format!(
-            "{name}: Weaver produced incomplete/empty assessment"
-        ));
-    }
-    let levels = required(&statistics, "advice_level_counts")?.clone();
-    let types = required(&statistics, "advice_type_counts")?.clone();
+    let (levels, types) = report_counts(&report, sample.len()).map_err(ctx(name))?;
     Ok(json!({
         "exit_code": rc,
-        "violations": levels.get("violation").cloned().unwrap_or(json!(0)),
+        "violations": levels.get("violation").and_then(Value::as_u64).unwrap_or_default(),
         "advice_level_counts": levels,
         "advice_type_counts": types,
         "report_sha256": digest(&report_path)?,
@@ -893,24 +912,52 @@ fn missing_confined_inputs_fail_without_download_fallback() {
 
 #[test]
 fn empty_official_report_cannot_pass() {
-    let scratch = Scratch::new("report");
-    fs::create_dir(scratch.0.join("subject")).unwrap();
-    write(
-        &scratch.0.join("subject/live_check.json"),
-        json!({"samples": [], "statistics": {"total_entities": 0}}),
-    )
-    .unwrap();
-    // `true` stands in for Weaver: it exits 0 and leaves the planted report.
-    let sample = [json!({"attribute": {"name": "service.name"}})];
-    let error = evaluate(
-        Path::new("true"),
-        Path::new("registry"),
-        "subject",
-        &sample,
-        &scratch.0,
-    )
-    .unwrap_err();
+    let report = json!({"samples": [], "statistics": {"total_entities": 0}});
+    let error = report_counts(&report, 1).unwrap_err();
     assert!(error.contains("incomplete/empty"), "{error}");
+}
+
+#[test]
+fn official_report_counts_require_the_pinned_statistics_shape() {
+    let clean = json!({
+        "samples": [{"attribute": {"name": "service.name"}}],
+        "statistics": {
+            "total_entities": 1,
+            "advice_level_counts": {},
+            "advice_type_counts": {"type_mismatch": 0}
+        }
+    });
+    let (levels, types) = report_counts(&clean, 1).unwrap();
+    assert!(levels.is_empty());
+    assert_eq!(types["type_mismatch"], json!(0));
+
+    for total in [
+        json!(0),
+        json!(-1),
+        json!(1.0),
+        json!(true),
+        json!("1"),
+        json!({"attribute": 1}),
+    ] {
+        let mut report = clean.clone();
+        report["statistics"]["total_entities"] = total;
+        assert!(report_counts(&report, 1).is_err(), "{report}");
+    }
+    for key in ["advice_level_counts", "advice_type_counts"] {
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!(0),
+            json!({"violation": -1}),
+            json!({"violation": 0.5}),
+            json!({"violation": "1"}),
+        ] {
+            let mut report = clean.clone();
+            report["statistics"][key] = invalid;
+            let error = report_counts(&report, 1).unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
+    }
 }
 
 #[test]
