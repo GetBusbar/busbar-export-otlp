@@ -1019,6 +1019,40 @@ fn path_and_query_candidates_are_split_before_decoding() {
 }
 
 #[test]
+fn query_inventory_keeps_whole_fields_and_alternate_pair_values() {
+    let query = "color=navy+blue;shade=pale%20green?accent=gold%2Bwhite&size=wide";
+    assert_eq!(
+        query_values(query).collect::<Vec<_>>(),
+        [
+            "navy+blue;shade=pale%20green?accent=gold%2Bwhite",
+            "navy+blue",
+            "pale%20green",
+            "gold%2Bwhite",
+            "wide",
+        ]
+    );
+    let parts = secret_parts(&format!("https://collector.invalid/?{query}"));
+    for expected in [
+        "navy+blue;shade=pale green?accent=gold+white",
+        "navy blue;shade=pale green?accent=gold+white",
+        "navy blue",
+        "pale green",
+        "gold+white",
+    ] {
+        assert!(parts.iter().any(|part| userinfo::text(part) == expected));
+    }
+}
+
+#[test]
+fn the_authority_tail_decision_reads_the_source_for_https() {
+    let parsed = parsed_url("https://parsed.invalid/colors/@blue").expect("parsed fixture");
+    assert!(!has_at_after_authority(
+        "https://source.invalid/colors/blue",
+        &parsed
+    ));
+}
+
+#[test]
 fn basic_credentials_exclude_ascii_control_characters_from_both_fields() {
     for control in ["%00", "%1F", "%7F"] {
         let field = format!("example{control}");

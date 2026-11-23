@@ -500,7 +500,7 @@ pub(crate) fn batch_body(batch: &[u8]) -> Result<Batched, Unreadable> {
 }
 
 /// The settings as [`OtlpSettings`], or the one refusal `check` and `open` both give: serde's words,
-/// a url that is not `http://` or `https://`, or an ambiguous credential-bearing url.
+/// a non-object bag, a non-HTTP(S) URL, or an ambiguous credential-bearing URL.
 pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
     let settings = OtlpSettings::parse(bag).map_err(|error| {
         Fail::refused_because(
@@ -508,6 +508,13 @@ pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
             format!("settings: {}", crate::config::words(&error)),
         )
     })?;
+    // A Serde struct may also deserialize positionally. Its settings schema requires an object.
+    if bag.trim_ascii_start().starts_with(b"[") {
+        return Err(Fail::refused_because(
+            refused::R_CONFIG,
+            "settings: expected a JSON object",
+        ));
+    }
     if let Some(refusal) = crate::ambiguous_url(&settings.url) {
         return Err(Fail::refused_because(refused::R_CONFIG, refusal));
     }
@@ -551,8 +558,9 @@ impl Open for Otlp {
     fn check(h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let _ = h;
         let settings = parsed(config)?;
-        let (endpoint, _) = Endpoint::of(&settings);
-        ends.fetch(&endpoint.collector, egress::LOOPBACK_ALLOWED);
+        let (mut collector, _) = split_credentials(&settings.url);
+        ends.fetch(&collector, egress::LOOPBACK_ALLOWED);
+        crate::owners::wipe(&mut collector);
         Ok(())
     }
 
