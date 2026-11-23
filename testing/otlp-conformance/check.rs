@@ -847,7 +847,10 @@ fn metric_points(value: &Value) -> Result<usize, Failure> {
             return Err(format!("ValueError: {kind} point has no valid timestamp"));
         }
         let valid = if kind == "histogram" {
-            fields.get("count").and_then(collector_u64).is_some()
+            // The Collector omits an observation count of zero.
+            fields
+                .get("count")
+                .is_none_or(|count| collector_u64(count).is_some())
         } else {
             match (fields.get("asInt"), fields.get("asDouble")) {
                 (Some(v), None) => collector_i64(v).is_some(),
@@ -1275,6 +1278,7 @@ mod tests {
             ("gauge", json!({"timeUnixNano": "1", "asInt": "7"})),
             ("sum", json!({"timeUnixNano": "1", "asDouble": 0.5})),
             ("histogram", json!({"timeUnixNano": "1", "count": "2"})),
+            ("histogram", json!({"timeUnixNano": "1"})),
         ] {
             let metric = json!({(kind): {"dataPoints": [&point, &point]}});
             assert_eq!(metric_points(&metric), Ok(2));
@@ -1285,6 +1289,7 @@ mod tests {
             json!({"gauge": {"dataPoints": [{"timeUnixNano": "1", "asInt": 7.5}]}}),
             json!({"sum": {"dataPoints": [{"timeUnixNano": false, "asDouble": 1.0}]}}),
             json!({"histogram": {"dataPoints": [{"timeUnixNano": "1", "count": "-1"}]}}),
+            json!({"histogram": {"dataPoints": [{"timeUnixNano": "1", "count": null}]}}),
         ] {
             assert!(metric_points(&metric).is_err(), "{metric}");
         }
