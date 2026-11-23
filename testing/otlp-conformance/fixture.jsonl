@@ -1,6 +1,6 @@
 {"trace_id":"00000000000000a1","span_id":"00000000000000b1","name":"unit.request","start":1700000000000000,"duration_us":2500,"zone":"main","source":"alpha","op":"run","lane":"fast","backend":"one","label":"x1"}
 {"trace_id":"00000000000000a1","span_id":"00000000000000b2","parent_span_id":"00000000000000b1","name":"unit.call","start":1700000000000100,"duration_us":2000,"zone":"main","backend":"one"}
-{"trace_id":"00000000000000a2","span_id":"00000000000000b3","name":"typed.attributes","start":1700000001000000,"duration_us":1,"zone":"p","op":"x","lane":7,"label":true}
+{"trace_id":"00000000000000a2","span_id":"00000000000000b3","name":"typed.attributes","start":1700000001000000,"duration_us":1,"attr.zone":"old","op":"x","lane":7,"label":true,"attr.zone":"p"}
 {"trace_id":"00000000000000A3","span_id":"00000000000000B4","name":"upper.hex.ids","start":1700000002000000,"duration_us":0}
 this line is not json
 {"trace_id":"00000000000000a4","span_id":"0000000000000000","name":"zero.span.id.is.no.span","start":1,"duration_us":1}
