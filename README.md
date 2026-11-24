@@ -19,22 +19,37 @@ The host's exact one-member JSON markers `{"$busbar_f64":"NaN"}`,
 `{"$busbar_f64":"inf"}` and `{"$busbar_f64":"-inf"}` become OTLP double values,
 preserving non-finite attributes. Ordinary strings and other objects keep their existing encoding.
 
-Core owns retries, backoff and the drop policy: a transport failure or non-2xx response is answered as a failed delivery. A connector refusal on the first delivery disables the run until
-reload. `OTLP tracing enabled` means
-the host admitted the connection, and can accompany a collector error status. Collector partial
-rejections report the rejected count; collector warnings report their message. Malformed or
-oversized 2xx replies warn that partial-success details are unavailable, without assuming the
-whole batch was rejected.
+Core owns retries, backoff and the drop policy. A transport failure or non-2xx response fails
+the delivery. A connector refusal on the first completed FETCH disables the exporter until
+restart or reload. The first HTTP response for an active instance logs `OTLP tracing enabled`,
+including when the collector returns an error status.
 
-Diagnostics are `BUSBAR-7140` (disabled), `7141` (non-2xx), `7142` (delivery failure), `7143`
-(partial rejection), `7144` (skipped record), and `7145` (collector warning). Foreign error text is
-scrubbed and quoted; collector messages are also capped after scrubbing.
+An HTTP 429 or 503 can supply a single `Retry-After` header as a delay in seconds or an HTTP-date.
+The pinned date parser accepts four-digit years from 1970 through 9999 and maps obsolete two-digit
+years to 1970–2069. The exporter converts parsed dates to seconds using the host clock. A parsed
+past date supplies a zero-second hint. Duplicate or malformed headers, unsupported dates, and dates
+received without a host timestamp supply no hint. Core applies its retry policy and delay limits.
+
+Collector partial rejections report the rejected count, and collector warnings report their
+message. A message with invalid UTF-8 displays replacement characters while preserving a valid
+rejection count. If protobuf decoding fails on a 2xx reply, the exporter acknowledges the batch
+and warns that partial-success details are unavailable. FETCH caps the reply body at 64 KiB.
+When a size limit is exceeded, the host returns a FETCH failure without an HTTP status, and the
+exporter reports a delivery failure.
+
+Diagnostics are `BUSBAR-busbar-export-otlp-7140` (disabled),
+`BUSBAR-busbar-export-otlp-7141` (non-2xx), `BUSBAR-busbar-export-otlp-7142` (delivery failure),
+`BUSBAR-busbar-export-otlp-7143` (partial rejection), `BUSBAR-busbar-export-otlp-7144` (skipped record),
+and `BUSBAR-busbar-export-otlp-7145` (collector warning). Foreign error text is scrubbed and quoted.
+Scrubbing covers standalone nondefault path segments and query values, including decoded forms.
+Collector messages are capped after scrubbing.
 
 ## Config
 
 Configured from an `export.<name>.module: otlp` block. Its `settings:` are:
 
 - `url` (required): the OTLP/HTTP traces endpoint, e.g. `https://collector.example:4318/v1/traces`. It must be `https://`; plaintext `http://` is allowed only to a loopback collector. Userinfo in the url (`https://user:pass@collector/…`) is not sent in the url: it becomes an `Authorization: Basic` header, and every log line masks it. A url whose credential holds an unescaped `/`, `?` or `#` is refused as ambiguous; percent-encode it (`%2F`, `%3F`, `%23`).
+  Write any `@` in the path, query or fragment as `%40` to avoid an ambiguous URL.
 
 Private destinations are governed by busbar's one destination guard, not by this plugin: the plugin never dials on its own, and one setting, `advanced.block_private_addresses` with `advanced.allow_destinations`, governs every outbound connection busbar and its plugins make. A collector on a private address (an in-cluster collector, say) is refused until `allow_destinations` names it:
 
@@ -59,11 +74,10 @@ one shared trace producer; each export instance has its own endpoint and deliver
   to the previous tracer setup and no longer applies to independent export sinks.
 
 - A url whose username holds a `:` (written `%3A`, e.g. `https://us%3Aer:pass@collector/…`)
-  cannot be an `Authorization: Basic` credential: RFC 7617 forbids a `:` in the user-id, since
-  the collector would split the credential at it. busbar 1.5.5 sent `Basic base64(us:er:pass)`
-  anyway, which a collector reads as user `us`. Now the userinfo is still cut from the url the
-  host dials, no `Authorization` is sent, and opening the instance writes a warning (the userinfo
-  masked) that its exports go without the credential.
+  cannot be an `Authorization: Basic` credential under RFC 7617. Busbar 1.5.5 sent
+  `Basic base64(us:er:pass)`, which a collector reads as user `us`. RFC 7617 also forbids ASCII
+  control characters in either field. In both cases the exporter removes userinfo from the dial
+  URL, omits the Authorization header, and logs a warning with userinfo masked.
 
 ## Build
 

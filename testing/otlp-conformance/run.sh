@@ -16,7 +16,7 @@
 #                     events, status, resource and scope.
 #
 # The plugin exports traces only (its `traces` stream); metrics and logs are covered by the control.
-# Verdict: pass only when all three legs hold. Contract: testing/conformance/suites.tsv.
+# Verdict: pass only when all three legs hold. Contract: testing/conformance/run.sh.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,7 +33,7 @@ COLLECTOR_STOP_SECONDS=20
 COMMAND_TIMEOUT_SECONDS="${OTLP_CONFORMANCE_COMMAND_TIMEOUT_SECONDS:-$READINESS_TIMEOUT_SECONDS}"
 
 COLLECTOR_VERSION=0.163.2
-COLLECTOR_IMAGE="otel/opentelemetry-collector-contrib@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849"
+COLLECTOR_IMAGE="docker.io/otel/opentelemetry-collector-contrib@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849"
 TELEMETRYGEN_VERSION=0.163.0
 TELEMETRYGEN_IMAGE="ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen@sha256:569b79a39f8313db839a727e8eac161c66b8a6c2e633f2da4ad352ce7b383c23"
 PROTO_CRATE="opentelemetry-proto $(sed -n '/name = "opentelemetry-proto"/{n;s/version = "\(.*\)"/\1/p;}' "$ROOT/Cargo.lock" | head -1)"
@@ -43,15 +43,17 @@ say() { printf 'otlp: %s\n' "$*" >&2; }
 REASONS=()
 note() { REASONS+=("$*"); say "FAIL: $*"; }
 
+source "$HERE/json.sh"
+
 verdict() { # status armed reason
-  python3 -I - "$OUT/verdict.json" "$1" "$2" "$3" "$SPEC" <<'PY'
-import json, sys
-path, status, armed, reason, spec = sys.argv[1:6]
-json.dump({"suite": "otlp", "status": status, "armed": armed == "true",
-           "standard": "OpenTelemetry Protocol (OTLP) 1.x",
-           "plan": "busbar-export-otlp exporting into the official opentelemetry-collector-contrib; every span it sent arrives intact",
-           "spec_version": spec, "reason": reason}, open(path, "w"), indent=2)
-PY
+  local armed=false
+  [ "$2" = true ] && armed=true
+  {
+    printf '{\n  "suite": "otlp",\n  "status": %s,\n  "armed": %s,\n' "$(json_string "$1")" "$armed"
+    printf '  "standard": "OpenTelemetry Protocol (OTLP) 1.x",\n'
+    printf '  "plan": "busbar-export-otlp exporting into the official opentelemetry-collector-contrib; every span it sent arrives intact",\n'
+    printf '  "spec_version": %s,\n  "reason": %s\n}\n' "$(json_string "$SPEC")" "$(json_string "$3")"
+  } > "$OUT/verdict.json"
 }
 
 # Docker names are global to the daemon: the PID alone can repeat across hosts or PID namespaces
@@ -69,7 +71,7 @@ if [ -n "${CONFORMANCE_CAPABILITIES+x}" ]; then NATIVE=1; fi
 NETWORK_REGISTERED=0
 RUNNING_TOOL=
 run_tool() {
-  python3 -I "$HERE/command.py" "$COMMAND_TIMEOUT_SECONDS" "$@" &
+  bash "$HERE/command.sh" "$COMMAND_TIMEOUT_SECONDS" "$@" &
   RUNNING_TOOL=$!
   local status=0
   wait "$RUNNING_TOOL" || status=$?
@@ -146,21 +148,38 @@ else
   run_tool docker network create "$NET" >/dev/null || { verdict fail true "docker network create failed"; exit 1; }
 fi
 
+# collector_config <collector.yaml> <dir>: the collector config for a native run: loopback only, and each
+# signal's file under <dir>. A JSON string is a valid YAML scalar, including for paths with whitespace.
+collector_config() {
+  local signal
+  for signal in traces metrics logs; do
+    export "OTLP_PATH_$signal=$(json_string "$2/$signal.json")"
+  done
+  awk '
+    function replace_all(line, from, to,    out, at) {
+      out = ""
+      while ((at = index(line, from)) > 0) {
+        out = out substr(line, 1, at - 1) to
+        line = substr(line, at + length(from))
+      }
+      return out line
+    }
+    {
+      line = replace_all($0, "0.0.0.0:", "127.0.0.1:")
+      line = replace_all(line, "/traces.json", ENVIRON["OTLP_PATH_traces"])
+      line = replace_all(line, "/metrics.json", ENVIRON["OTLP_PATH_metrics"])
+      line = replace_all(line, "/logs.json", ENVIRON["OTLP_PATH_logs"])
+      print line
+    }' "$1"
+}
+
 # collector_start <name>: a fresh collector; sets PORT (host-published OTLP/HTTP).
 collector_start() {
   local name="$RUN-$1"
   if [ "$NATIVE" = 1 ]; then
     local dir="$OUT/work/$1"
     mkdir -p "$dir" || return 1
-    python3 -I - "$HERE/collector.yaml" "$dir" <<'PYCONFIG' || return 1
-import json, pathlib, sys
-source, directory = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
-config = source.read_text().replace("0.0.0.0:", "127.0.0.1:")
-for signal in ("traces", "metrics", "logs"):
-    # JSON strings are valid YAML scalars, including paths with whitespace.
-    config = config.replace("/" + signal + ".json", json.dumps(str(directory / (signal + ".json"))))
-(directory / "collector.yaml").write_text(config)
-PYCONFIG
+    collector_config "$HERE/collector.yaml" "$(cd "$dir" && pwd -P)" > "$dir/collector.yaml" || return 1
     "$NATIVE_TOOLS/otelcol-contrib" --config "$dir/collector.yaml" > "$dir/collector.log" 2>&1 &
     COLLECTOR_PID=$!
     COLLECTOR_PIDS+=("$COLLECTOR_PID")
@@ -241,11 +260,62 @@ collector_finish() {
   return "$failed"
 }
 
-CHECK=(python3 -I "$HERE/check.py")
+# check <mode> <args...>: a normal executable sharing the independently derived oracle
+# with the library regression tests. Its verdict lines are in `$p`.
+p=
+check() {
+  if [ "$BUILT" != 1 ]; then p="the checker did not build"; return 1; fi
+  p="$("$CHECKER" "$@")"
+  local status=$?
+  if [ -z "$p" ]; then p="the checker produced no verdict"; status=1; fi
+  return "$status"
+}
+
+# ---- SUBJECT build ------------------------------------------------------------------------------
+say "subject: building the driver with the plugin workspace's lock and pinned contract"
+# The example uses dev-dependencies; the driver stays in the private library test target.
+# An explicit target directory gives the checker a known bootstrap path, including when
+# Cargo paths contain quotes or spaces. The checker then decodes the driver artifact JSON.
+BUILD_TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+mkdir -p "$BUILD_TARGET" || { verdict fail true "cannot create the Cargo target directory"; exit 1; }
+BUILD_TARGET="$(cd "$BUILD_TARGET" && pwd -P)"
+CHECKER="$BUILD_TARGET/release/examples/otlp-check"
+BUILT=0
+if cargo build --locked --release --manifest-path "$ROOT/Cargo.toml" -p busbar-export-otlp \
+  --target-dir "$BUILD_TARGET" --example otlp-check >"$OUT/work/check-build.log" 2>&1 \
+  && cargo test --locked --release --manifest-path "$ROOT/Cargo.toml" -p busbar-export-otlp \
+  --target-dir "$BUILD_TARGET" \
+  --lib --no-run --message-format=json >"$OUT/work/build.jsonl" 2>"$OUT/work/build.log"; then
+  BUILT=1
+else
+  tail -30 "$OUT/work/check-build.log" "$OUT/work/build.log" >&2
+  note "subject: the checker or driver does not build with the plugin's pinned dependencies"
+fi
+# The executable of the plugin's lib test target, from cargo's JSON messages.
+DRIVER=
+if [ "$BUILT" = 1 ]; then
+  if ! DRIVER="$("$CHECKER" artifact "$OUT/work/build.jsonl" busbar_export_otlp)" || [ ! -x "$DRIVER" ]; then
+    BUILT=0
+    note "subject: cargo reported no test executable for the driver: $DRIVER"
+  fi
+fi
+
 
 # ---- CONTROL: telemetrygen -> collector, over HTTP and gRPC, all three signals -------------------
 say "control: telemetrygen $TELEMETRYGEN_VERSION -> collector $COLLECTOR_VERSION"
-if [ "$NATIVE" = 0 ] && { ! run_tool docker pull -q "$COLLECTOR_IMAGE" >/dev/null || ! run_tool docker pull -q "$TELEMETRYGEN_IMAGE" >/dev/null; }; then
+# With the policy checkout, use the pull-through repositories and keep the successful ref.
+# A standalone run pulls the digest-pinned upstream ref directly.
+pinned() {
+  if [ -z "${P:-}" ]; then
+    run_tool docker pull "${!1}" >&2
+    return $?
+  fi
+  local f="$OUT/work/pulled-$1"
+  run_tool bash -c '. "$1/ci/instruments/registry.sh" && pull_pinned "$2" >&2 && printf %s "$img" > "$3"' pinned \
+    "$P" "${!1}" "$f" || return 1
+  printf -v "$1" %s "$(cat "$f")"
+}
+if [ "$NATIVE" = 0 ] && { ! pinned COLLECTOR_IMAGE || ! pinned TELEMETRYGEN_IMAGE; }; then
   verdict fail true "the pinned collector or telemetrygen image could not be pulled"; exit 1
 fi
 if collector_start control; then
@@ -270,32 +340,12 @@ if collector_start control; then
   collector_finish control "$OUT/work/control" traces metrics logs || note "control: collector stop or output capture failed"
   for proto in http grpc; do
     for sig in traces metrics logs; do
-      p="$("${CHECK[@]}" control "$OUT/work/control" "ctl-$proto" "$sig" 5)" || note "control ($proto $sig): $p"
+      check control "$OUT/work/control" "ctl-$proto" "$sig" 5 || note "control ($proto $sig): $p"
     done
   done
 else
   note "control: the collector did not start"
 fi
-
-# ---- SUBJECT build ------------------------------------------------------------------------------
-say "subject: building the driver with the plugin workspace's lock and pinned contract"
-# The private driver compiles inside the implementation test target; production exports remain narrow.
-BUILT=0
-if cargo test --locked --release --manifest-path "$ROOT/Cargo.toml" -p busbar-export-otlp \
-  --lib --no-run --message-format=json >"$OUT/work/build.jsonl" 2>"$OUT/work/build.log"; then
-  BUILT=1
-else
-  tail -30 "$OUT/work/build.log" >&2
-  note "subject: the driver does not build with the plugin's pinned dependencies"
-fi
-DRIVER="$(python3 - "$OUT/work/build.jsonl" <<'PYDRIVER'
-import json, sys
-for line in open(sys.argv[1]):
-    item = json.loads(line)
-    if item.get("reason") == "compiler-artifact" and item.get("executable") and item["target"]["name"] == "busbar_export_otlp":
-        print(item["executable"])
-PYDRIVER
-)"
 
 # ---- SUBJECT + NEGATIVE CONTROL ------------------------------------------------------------------
 if [ "$BUILT" = 1 ]; then
@@ -335,13 +385,16 @@ if [ "$BUILT" = 1 ]; then
     fi
 
     collector_finish subject "$OUT/work/subject" traces || note "subject: collector stop or output capture failed"
-    p="$("${CHECK[@]}" compare "$HERE/fixture.jsonl" "$OUT/work/subject/traces.json")" || note "subject: $p"
+    check compare "$HERE/fixture.jsonl" "$OUT/work/subject/traces.json" || note "subject: $p"
     echo "$p" >&2
     # the refused payloads wrote nothing: the file holds exactly the one delivery's spans
-    n="$(python3 -I -c 'import json,sys;print(sum(len(ss["spans"]) for l in open(sys.argv[1]) if l.strip() for rs in json.loads(l)["resourceSpans"] for ss in rs["scopeSpans"]))' "$OUT/work/subject/traces.json")"
-    want="$(python3 -I -c 'import sys;sys.path.insert(0,sys.argv[1]);import check;print(len(check.expected(sys.argv[2])))' "$HERE" "$HERE/fixture.jsonl")"
-    [ "$n" = "$want" ] || note "negative control: the collector holds $n spans, the one good delivery had $want"
-    p="$("${CHECK[@]}" bites "$HERE/fixture.jsonl" "$OUT/work/subject/traces.json")" || note "negative control: $p"
+    n=; want=
+    if check count "$OUT/work/subject/traces.json" && n="$p" && check want "$HERE/fixture.jsonl" && want="$p"; then
+      [ "$n" = "$want" ] || note "negative control: the collector holds $n spans, the one good delivery had $want"
+    else
+      note "negative control: the spans could not be counted: $p"
+    fi
+    check bites "$HERE/fixture.jsonl" "$OUT/work/subject/traces.json" || note "negative control: $p"
     echo "$p" >&2
   else
     note "subject: the collector did not start"
@@ -350,7 +403,7 @@ fi
 
 if [ "${#REASONS[@]}" -eq 0 ]; then
   verdict pass true "control (telemetrygen http+grpc, traces+metrics+logs) round-tripped; corrupt protobuf and wrong content-type refused; planted losses caught; every plugin span arrived intact"
-  exit 0
+  exit $?
 fi
 reason="$(printf '%s; ' "${REASONS[@]}")"
 verdict fail true "${reason%; }"

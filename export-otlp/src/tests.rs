@@ -59,9 +59,7 @@ pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> 
 
 /// The request the sink's one pipeline ([`otlp::batch_body`]) builds for `records`, each its own
 /// record, as the host hands a `traces` batch.
-fn export_request<'a>(
-    records: impl IntoIterator<Item = &'a serde_json::Value>,
-) -> Option<prost::bytes::Bytes> {
+fn export_request<'a>(records: impl IntoIterator<Item = &'a serde_json::Value>) -> Option<Vec<u8>> {
     let lines: Vec<String> = records.into_iter().map(ToString::to_string).collect();
     let batch = self::records(lines.iter().map(String::as_bytes));
     otlp::batch_body(&batch).expect("records").body
@@ -75,7 +73,7 @@ fn is_span(record: &serde_json::Value) -> bool {
 #[test]
 fn parseable_url_fragments_stay_out_of_diagnostics_even_when_echoed_separately() {
     let url = "https://collector.example/v1/traces#fragment%2Dcredential";
-    assert!(ambiguous_url(url, ParsedUrl::parse(url).ok().as_deref()).is_none());
+    assert!(ambiguous_url(url).is_none());
     assert_eq!(log_target(url), "https://collector.example/v1/traces");
     let endpoint = otlp::Endpoint::of(&OtlpSettings { url: url.into() }).0;
     assert!(!format!("{endpoint:?}").contains("fragment"));
@@ -440,17 +438,21 @@ fn the_small_encoders_match_their_standards() {
         ("http://localhost:4318/v1/traces".into(), None)
     );
     assert_eq!(
-        mask_url("https://u:p@collector.example/v1"),
-        "https://***@collector.example/v1"
+        mask_url("https://u:p@collector.example/v1").as_slice(),
+        b"https://***@collector.example/v1"
     );
-    assert_eq!(mask_url("not a url"), "not a url");
+    assert_eq!(mask_url("not a url").as_slice(), b"not a url");
     assert_eq!(
-        mask_url("https://tok@collector.example/v1"),
-        "https://***@collector.example/v1"
+        mask_url("https://tok@collector.example/v1").as_slice(),
+        b"https://***@collector.example/v1"
     );
     assert_eq!(
-        mask_url("https://:p@collector.example/v1"),
-        "https://***@collector.example/v1"
+        mask_url("https://:p@collector.example/v1").as_slice(),
+        b"https://***@collector.example/v1"
+    );
+    assert_eq!(
+        mask_url("https://collector.example/v1?code=x&key=y").as_slice(),
+        b"https://collector.example/v1?code=***&key=***"
     );
 }
 
@@ -486,6 +488,11 @@ fn every_shape_of_userinfo_leaves_the_url_for_a_basic_header() {
             basic(format!("{user}:{pass}@with:escapes")),
         ),
         (
+            format!(" hTt\tPs:/\n\\{user}%2Fwest:{pass}@[::1]:4318/v1/traces"),
+            "https://[::1]:4318/v1/traces",
+            basic(format!("{user}/west:{pass}")),
+        ),
+        (
             "https://collector.example.com:4318/v1/traces".to_string(),
             "https://collector.example.com:4318/v1/traces",
             None,
@@ -497,6 +504,7 @@ fn every_shape_of_userinfo_leaves_the_url_for_a_basic_header() {
         ),
     ];
     for (endpoint, clean, want_auth) in cases {
+        assert!(ambiguous_url(&endpoint).is_none(), "{endpoint:?}");
         let (got_clean, got_auth) = authorization(split_credentials(&endpoint));
         assert_eq!(
             (got_clean.as_str(), got_auth.as_deref()),
@@ -513,6 +521,26 @@ fn every_shape_of_userinfo_leaves_the_url_for_a_basic_header() {
     }
 }
 
+#[test]
+fn raw_http_authority_keeps_whitespace_after_the_last_separator() {
+    for (url, authority, tail) in [
+        (
+            "https:/\n\\\r[::1]:4318/v1/traces",
+            "\r[::1]:4318",
+            "/v1/traces",
+        ),
+        (
+            "https:\tcollector.example/v1/%40traces",
+            "\tcollector.example",
+            "/v1/%40traces",
+        ),
+    ] {
+        let parsed = parsed_url(url).expect("valid collector endpoint");
+        assert_eq!(http_authority(url, &parsed), Some((authority, tail)));
+        assert!(ambiguous_url(url).is_none(), "{url:?}");
+    }
+}
+
 /// A password with an unescaped `/`, `?` or `#` makes the url unparsable (the text before it reads as
 /// a port) and ends a first-delimiter "authority" inside the password: the userinfo cut must still
 /// remove the whole password from the log form, the dial target and the settings Debug.
@@ -525,6 +553,7 @@ fn an_unescaped_delimiter_in_a_password_does_not_defeat_the_userinfo_cut() {
     ] {
         assert!(url::Url::parse(url).is_err(), "{url} must be unparsable");
         let masked = mask_url(url);
+        let masked = std::str::from_utf8(masked.as_slice()).expect("masked URL is UTF-8");
         assert!(!masked.contains(secret), "mask_url leaked: {masked}");
         let (clean, auth) = split_credentials(url);
         assert!(!clean.contains(secret), "split_credentials leaked: {clean}");
@@ -554,8 +583,8 @@ fn an_unparsable_url_keeps_its_userinfo_out_of_lines_debug_and_the_target() {
     let url = "https://ops:hunter2@collector.example:99999/v1/traces";
     assert!(url::Url::parse(url).is_err(), "the fixture does not parse");
     assert_eq!(
-        mask_url(url),
-        "https://***@collector.example:99999/v1/traces"
+        mask_url(url).as_slice(),
+        b"https://***@collector.example:99999/v1/traces"
     );
     let (collector, auth) = crate::split_credentials(url);
     assert!(!collector.contains("hunter2"), "{collector}");
@@ -740,10 +769,7 @@ fn log_target_masks_a_credential_in_its_fall_through_branches() {
 #[test]
 fn a_hostless_urls_scheme_word_stays_out_of_lines() {
     for text in ["admin:CANARYhostless", "admin:CANARYhostless/v1/traces"] {
-        assert!(
-            ambiguous_url(text, ParsedUrl::parse(text).ok().as_deref()).is_none(),
-            "{text} is accepted"
-        );
+        assert!(ambiguous_url(text).is_none(), "{text} is accepted");
         let shown = log_target(text);
         assert!(!shown.contains("admin"), "{text}: {shown}");
         assert_eq!(shown, "***", "{text}");
@@ -930,10 +956,12 @@ fn credential_results_keep_the_shared_secure_owner() {
     let _: Option<SecureVec> = userinfo::basic_authorization("owned", Some("credential"));
     let _: (String, Option<SecureVec>) = split_credentials("https://owned:credential@host/");
     let _: Vec<SecureVec> = secret_parts("https://owned:credential@host/");
+    let _: fn(SecureVec) -> Result<Option<(i64, prost::bytes::Bytes)>, prost::DecodeError> =
+        proto::collector_response;
 }
 
 #[test]
-fn secure_scrubbing_preserves_longest_first_and_lossy_octets() {
+fn secure_scrubbing_covers_prefixes_and_lossy_octets() {
     let parts = secret_parts("https://user:token%FFsuffix@collector.example/v1/traces");
     assert_eq!(
         scrub("token%FFsuffix token\u{fffd}suffix", &parts),
@@ -941,6 +969,96 @@ fn secure_scrubbing_preserves_longest_first_and_lossy_octets() {
     );
     let parts = secret_parts("https://prefix:prefix-tail@collector.example/v1/traces");
     assert_eq!(scrub("prefix-tail prefix", &parts), "*** ***");
+}
+
+#[test]
+fn scrub_merges_overlapping_matches_in_the_original_text() {
+    let parts = ["éé", "éà", "sample", "*"].map(|part| SecureVec::from(part.as_bytes()));
+    assert_eq!(
+        scrub("before éééà sample after", &parts),
+        "before *** *** after"
+    );
+}
+
+#[test]
+fn scrub_borrows_text_when_no_part_matches() {
+    let parts = [SecureVec::from("sample".as_bytes())];
+    assert!(matches!(
+        scrub("collector warning", &parts),
+        std::borrow::Cow::Borrowed("collector warning")
+    ));
+}
+
+#[test]
+fn path_and_query_candidates_are_split_before_decoding() {
+    let parts = secret_parts(
+        "https://collector.example/labels%2Fwest/blue+green?label=navy%26white&color=blue+green%2Byellow&label=navy%26white&empty=",
+    );
+    for expected in [
+        "labels%2Fwest",
+        "labels/west",
+        "blue+green",
+        "navy%26white",
+        "navy&white",
+        "blue+green%2Byellow",
+        "blue+green+yellow",
+        "blue green+yellow",
+    ] {
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|part| userinfo::text(part) == expected)
+                .count(),
+            1,
+            "{expected}"
+        );
+    }
+    for excluded in ["", "labels", "west", "navy", "white", "blue green", "color"] {
+        assert!(!parts.iter().any(|part| userinfo::text(part) == excluded));
+    }
+}
+
+#[test]
+fn query_inventory_keeps_whole_fields_and_alternate_pair_values() {
+    let query = "color=navy+blue;shade=pale%20green?accent=gold%2Bwhite&size=wide";
+    assert_eq!(
+        query_values(query).collect::<Vec<_>>(),
+        [
+            "navy+blue;shade=pale%20green?accent=gold%2Bwhite",
+            "navy+blue",
+            "pale%20green",
+            "gold%2Bwhite",
+            "wide",
+        ]
+    );
+    let parts = secret_parts(&format!("https://collector.invalid/?{query}"));
+    for expected in [
+        "navy+blue;shade=pale green?accent=gold+white",
+        "navy blue;shade=pale green?accent=gold+white",
+        "navy blue",
+        "pale green",
+        "gold+white",
+    ] {
+        assert!(parts.iter().any(|part| userinfo::text(part) == expected));
+    }
+}
+
+#[test]
+fn the_authority_tail_decision_reads_the_source_for_https() {
+    let parsed = parsed_url("https://parsed.invalid/colors/@blue").expect("parsed fixture");
+    assert!(!has_at_after_authority(
+        "https://source.invalid/colors/blue",
+        &parsed
+    ));
+}
+
+#[test]
+fn basic_credentials_exclude_ascii_control_characters_from_both_fields() {
+    for control in ["%00", "%1F", "%7F"] {
+        let field = format!("example{control}");
+        assert!(userinfo::basic_authorization(&field, Some("example")).is_none());
+        assert!(userinfo::basic_authorization("example", Some(&field)).is_none());
+    }
 }
 
 #[test]
