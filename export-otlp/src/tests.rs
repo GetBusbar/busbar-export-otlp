@@ -59,7 +59,9 @@ pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> 
 
 /// The request the sink's one pipeline ([`otlp::batch_body`]) builds for `records`, each its own
 /// record, as the host hands a `traces` batch.
-fn export_request<'a>(records: impl IntoIterator<Item = &'a serde_json::Value>) -> Option<Vec<u8>> {
+fn export_request<'a>(
+    records: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> Option<prost::bytes::Bytes> {
     let lines: Vec<String> = records.into_iter().map(ToString::to_string).collect();
     let batch = self::records(lines.iter().map(String::as_bytes));
     otlp::batch_body(&batch).expect("records").body

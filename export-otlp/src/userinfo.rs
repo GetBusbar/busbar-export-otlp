@@ -6,6 +6,8 @@
 //! credential is cut from foreign text (a collector's reply) before a line carries it. Every
 //! intermediate that holds a credential is a `SecureVec` buffer, wiped when it drops.
 
+use std::borrow::Cow;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_plugin_abi::secure::SecureVec;
@@ -154,20 +156,26 @@ pub(crate) fn lossy_text(mut bytes: &[u8]) -> SecureVec {
 /// `parts` replaced by `***`. The parts are a credential-bearing URL's own
 /// (`crate::secret_parts`): none empty, longest first so a prefix never leaves its suffix showing.
 #[must_use]
-pub(crate) fn scrub(input: &str, parts: &[SecureVec]) -> String {
-    let mut out = SecureVec::from(input.as_bytes());
+pub(crate) fn scrub<'a>(input: &'a str, parts: &[SecureVec]) -> Cow<'a, str> {
+    let mut scrubbed = None;
     for needle in parts.iter().map(text) {
-        if text(&out).contains(needle) {
-            let mut cut = SecureVec::new();
-            let mut from = 0;
-            for (at, _) in text(&out).match_indices(needle) {
-                cut.extend_from_slice(&out[from..at]);
-                cut.extend_from_slice(CUT.as_bytes());
-                from = at + needle.len();
-            }
-            cut.extend_from_slice(&out[from..]);
-            out = cut;
+        let current = scrubbed.as_ref().map_or(input, text);
+        let mut matches = current.match_indices(needle).peekable();
+        if matches.peek().is_none() {
+            continue;
         }
+        let mut cut = SecureVec::new();
+        let mut from = 0;
+        for (at, _) in matches {
+            cut.extend_from_slice(&current.as_bytes()[from..at]);
+            cut.extend_from_slice(CUT.as_bytes());
+            from = at + needle.len();
+        }
+        cut.extend_from_slice(&current.as_bytes()[from..]);
+        scrubbed = Some(cut);
     }
-    text(&out).to_string()
+    match scrubbed {
+        Some(out) => Cow::Owned(text(&out).to_owned()),
+        None => Cow::Borrowed(input),
+    }
 }
