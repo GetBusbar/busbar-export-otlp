@@ -32,8 +32,7 @@ use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::Export;
 
 use crate::{
-    carries_userinfo, log_target, proto, scrub, secret_parts, split_credentials, OtlpSettings,
-    CONTENT_TYPE,
+    log_target, proto, scrub, secret_parts, split_credentials, OtlpSettings, CONTENT_TYPE,
 };
 
 /// The settings schema this plugin's describe publishes (`url` is a `D_REF_PATH` position, so its plain
@@ -128,25 +127,13 @@ impl std::fmt::Debug for Endpoint {
 }
 
 impl Endpoint {
-    /// The endpoint `settings` name, and the lines opening it writes. A userinfo no Basic credential
-    /// can carry is cut from the collector all the same, and a warn line says its exports go without it.
+    /// The endpoint `settings` name, and the lines opening it writes. A userinfo no Basic credential can carry never
+    /// reaches here: [`parsed`] refuses those settings.
     pub(crate) fn of(settings: &OtlpSettings) -> (Self, Vec<Note>) {
         let (collector, authorization) = split_credentials(&settings.url);
         let secrets = secret_parts(&settings.url, &collector, authorization.as_deref());
         let shown = log_target(&settings.url);
-        let mut notes = Vec::new();
-
-        if authorization.is_none() && carries_userinfo(&settings.url) {
-            notes.push(Note::new(
-                level::WARN,
-                0,
-                format!(
-                    "endpoint={shown} OTLP url's userinfo cannot be an Authorization: Basic \
-                     credential (Basic forbids a colon in the username and ASCII control \
-                     characters in either field); exports go without it"
-                ),
-            ));
-        }
+        let notes = Vec::new();
         (
             Self {
                 shown,
@@ -554,6 +541,12 @@ pub(crate) fn batch_body(batch: &[u8]) -> Result<Batched, Unreadable> {
     })
 }
 
+/// Why settings whose userinfo no Basic credential can carry are refused: no part of the URL is named.
+const USERINFO_REFUSED: &str =
+    "settings: url's userinfo cannot be sent as an Authorization: Basic credential \
+     as written (RFC 7617: no colon in the username, no ASCII control characters, UTF-8 text); \
+     percent-encode it correctly or remove it";
+
 /// The settings as [`OtlpSettings`], or the one refusal `check` and `open` both give: serde's words,
 /// a non-object bag, a non-HTTP(S) URL, or an ambiguous credential-bearing URL.
 pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
@@ -572,6 +565,9 @@ pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
     }
     if let Some(refusal) = crate::ambiguous_url(&settings.url) {
         return Err(Fail::refused_because(refused::R_CONFIG, refusal));
+    }
+    if crate::userinfo_unsendable(&settings.url) {
+        return Err(Fail::refused_because(refused::R_CONFIG, USERINFO_REFUSED));
     }
     match crate::parsed_url(&settings.url) {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Ok(settings),
