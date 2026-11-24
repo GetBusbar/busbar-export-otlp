@@ -764,6 +764,38 @@ fn log_target_masks_a_credential_in_its_fall_through_branches() {
     assert!(!shown.contains(KEY), "{shown}");
 }
 
+/// A parsed url's nondefault path is `/***` and its query `?***`: a collector key may ride in
+/// either. `/` and OTLP's own `/v1/traces` are shown as they are.
+#[test]
+fn log_target_masks_a_parsed_urls_path_and_query() {
+    const KEY: &str = "CANARYpath3";
+    for (text, want) in [
+        (
+            format!("https://c.example/{KEY}/v1/traces"),
+            "https://c.example/***",
+        ),
+        (
+            format!("https://c.example:4318/v1/traces?api-key={KEY}"),
+            "https://c.example:4318/v1/traces?***",
+        ),
+        (
+            format!("https://c.example/{KEY}?k={KEY}"),
+            "https://c.example/***?***",
+        ),
+        ("https://c.example/".to_string(), "https://c.example"),
+        (
+            "https://c.example/v1/traces".to_string(),
+            "https://c.example/v1/traces",
+        ),
+    ] {
+        let shown = log_target(&text);
+        assert!(!shown.contains(KEY), "{text}: {shown}");
+        assert_eq!(shown, want, "{text}");
+        let endpoint = otlp::Endpoint::of(&OtlpSettings { url: text.clone() }).0;
+        assert!(!format!("{endpoint:?}").contains(KEY), "{endpoint:?}");
+    }
+}
+
 /// A hostless url that parses (`user:secret`, no `@`) names its first word as a scheme, and that
 /// word may be the credential's front: a line shows it no more than an unparsed url's.
 #[test]

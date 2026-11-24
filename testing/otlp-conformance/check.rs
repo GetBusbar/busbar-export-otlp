@@ -7,6 +7,7 @@
 //!   control  <dir> <service> <signal> <min>    telemetrygen data arrived well-formed
 //!   count    <traces.json>                     print the number of spans the collector wrote
 //!   want     <fixture.jsonl>                   print the number of spans the fixture must deliver
+//!   artifact <build.jsonl> <name>              print the executable cargo built for target <name>
 //!
 //! `<traces.json>` is the collector file exporter's output: one OTLP/JSON request per line. The
 //! expected spans are derived here from the fixture, independently of the sink's encoder, from the
@@ -608,7 +609,7 @@ fn compare(fixture: &str, traces: &str) -> Result<Vec<String>, Failure> {
 
 type Spans<'a> = Vec<&'a mut Value>;
 
-/// Every span of one OTLP/JSON request, with the path to it.
+/// Every span of one OTLP/JSON request.
 fn span_refs(doc: &mut Value) -> Spans<'_> {
     let mut out = Vec::new();
     if let Some(rss) = doc.get_mut("resourceSpans").and_then(Value::as_array_mut) {

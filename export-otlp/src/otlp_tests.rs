@@ -212,6 +212,7 @@ fn a_partial_success_message_is_quoted_capped_and_need_not_be_utf8() {
     body.extend_from_slice(&inner);
     let note = one_note(&otlp, fetched(200, body));
     assert!(note.text.contains("rejected_spans=4"), "{:?}", note.text);
+    assert!(note.text.contains("\"\u{fffd}a\""), "{:?}", note.text);
 }
 
 #[test]

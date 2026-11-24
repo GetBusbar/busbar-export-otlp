@@ -340,8 +340,10 @@ fn extract(tar_path: &Path, destination: &Path) -> Res<()> {
 /// Decompress, validate every member, and only then unpack into a new `destination`.
 fn unpack(archive: &Path, compression: Compression, destination: &Path, limit: u64) -> Res<()> {
     let stream = archive.with_extension("tar-stream");
-    decompress(archive, compression, &stream)?;
-    let result = validate(&stream, limit).and_then(|()| extract(&stream, destination));
+    // A failed or oversized decompression leaves a partial stream; it is removed with the rest.
+    let result = decompress(archive, compression, &stream)
+        .and_then(|()| validate(&stream, limit))
+        .and_then(|()| extract(&stream, destination));
     let _ = fs::remove_file(&stream);
     result
 }
@@ -1130,4 +1132,24 @@ fn members_beyond_the_size_bound_refuse_the_archive() {
     assert!(error.contains("oversized"), "{error}");
     assert!(!destination.exists());
     unpack(&archive, Compression::Gzip, &destination, 20).unwrap();
+}
+
+/// A stream that fails to decompress leaves no partial `.tar-stream` behind.
+#[test]
+fn a_failed_decompression_removes_its_partial_stream() {
+    let scratch = Scratch::new("corrupt");
+    let archive = scratch.0.join("tool.tar.gz");
+    // A gzip header followed by a body that is not deflate data.
+    fs::write(
+        &archive,
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03not deflate data at all",
+    )
+    .unwrap();
+    let destination = scratch.0.join("tool");
+    unpack(&archive, Compression::Gzip, &destination, MAX_UNPACKED).unwrap_err();
+    assert!(!destination.exists());
+    assert!(
+        !scratch.0.join("tool.tar-stream").exists(),
+        "a failed decompression removes its partial stream"
+    );
 }
