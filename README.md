@@ -76,8 +76,9 @@ one shared trace producer; each export instance has its own endpoint and deliver
 - A url whose username holds a `:` (written `%3A`, e.g. `https://us%3Aer:pass@collector/…`)
   cannot be an `Authorization: Basic` credential under RFC 7617. Busbar 1.5.5 sent
   `Basic base64(us:er:pass)`, which a collector reads as user `us`. RFC 7617 also forbids ASCII
-  control characters in either field. In both cases the exporter removes userinfo from the dial
-  URL, omits the Authorization header, and logs a warning with userinfo masked.
+  control characters in either field, and its `charset=UTF-8` needs both fields to decode to
+  UTF-8. In each case `check` and `open` refuse the settings (`R_CONFIG`) without naming the
+  credential, so the exporter never sends without the credential the operator configured.
 
 ## Build
 

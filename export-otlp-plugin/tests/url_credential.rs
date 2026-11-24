@@ -2,16 +2,11 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! PLUGIN-URL-CREDENTIAL (pm/triage/PLUGIN-URL-CREDENTIAL.md): a credential written in the `url` setting is either
-//! sent exactly as configured or the settings are refused. Today a userinfo whose username holds a `:` or whose
-//! username or password holds an ASCII control character opens anyway: `userinfo::basic_authorization`
-//! (export-otlp/src/userinfo.rs:62-88) answers `None`, `Endpoint::of` (export-otlp/src/otlp.rs:133-162) writes one
-//! WARN line and every export goes to the collector WITHOUT the credential. These tests assert the fail-closed
-//! rule hook-webrequest already applies: `check` and `open` refuse with R_CONFIG, the words carry nothing of the
-//! credential, and no FETCH is ever made.
-//!
-//! EXPECTED RED at the pinned revision until the shared rule lands (consolidation step 6); the fix also has to
-//! flip `a_userinfo_no_basic_credential_can_carry_is_cut_and_said` in export-otlp/src/otlp_tests.rs, which pins
-//! today's warn-and-send-unauthenticated reading.
+//! sent exactly as configured or the settings are refused. A userinfo whose username holds a `:`, whose username or
+//! password holds an ASCII control character, or whose halves do not percent-decode to UTF-8 is refused: `check`
+//! and `open` answer R_CONFIG, the words carry nothing of the credential, and no FETCH is ever made (the
+//! fail-closed rule hook-webrequest also applies). Before this rule such a url opened, logged one WARN line and
+//! exported to the collector WITHOUT the credential.
 
 use busbar_export_otlp::PLUGIN;
 use busbar_plugin_abi::fail::refused;
@@ -21,7 +16,7 @@ use busbar_plugin_test::FakeNeeds;
 /// Text no refusal may echo: every malformed userinfo below carries it in both halves.
 const CANARY: &str = "canary";
 
-/// Userinfo no Basic credential can carry (RFC 7617), and why: today each opens and exports unauthenticated.
+/// Userinfo no Basic credential can carry (RFC 7617), and why each is refused.
 const MALFORMED: [(&str, &str); 4] = [
     (
         "https://canary%3Auser:canarypw@collector.example:4318/v1/traces",
@@ -41,8 +36,8 @@ const MALFORMED: [(&str, &str); 4] = [
     ),
 ];
 
-/// Userinfo that does not percent-decode to UTF-8. Today it is sent as octets, which is "as configured"; the
-/// proposed single rule (webrequest's) refuses it. Kept apart so the ruling can drop it without touching the rest.
+/// Userinfo that does not percent-decode to UTF-8 (RFC 7617 `charset=UTF-8`), refused like the rest. Kept apart
+/// because it is the one case octets could otherwise carry.
 const NOT_UTF8: [(&str, &str); 2] = [
     (
         "https://canary%FFuser:canarypw@collector.example:4318/v1/traces",

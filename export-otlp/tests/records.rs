@@ -171,3 +171,37 @@ fn a_denied_collector_is_not_fetched_again() {
     assert_eq!(seen[0].dest, POSTED_URL);
     assert_eq!(seen[0].egress, egress::LOOPBACK_ALLOWED);
 }
+
+/// A batch on any stream but `traces` is refused as invalid, and nothing is fetched.
+#[test]
+fn a_batch_on_another_stream_is_refused_without_a_fetch() {
+    let needs = FakeNeeds::new();
+    let h = Harness::admit(&PLUGIN, needs).expect("the image is admitted");
+    let port = h.open_export("records", &operator()).expect("opens");
+    let line = span(1);
+    let answer = h.block_on(port.deliver(cx(), STREAM_TRACES + 1, 1, 1, &[line.as_bytes()]));
+    assert!(
+        matches!(
+            &answer,
+            Err(PortError::Refused {
+                code: refused::R_INVALID,
+                ..
+            })
+        ),
+        "{answer:?}"
+    );
+    assert!(h.seen().is_empty(), "no FETCH for another stream");
+}
+
+/// A batch with no span in it is accepted whole, without a FETCH: there is no request to send.
+#[test]
+fn a_batch_with_no_span_is_accepted_without_a_fetch() {
+    let needs = FakeNeeds::new();
+    let h = Harness::admit(&PLUGIN, needs).expect("the image is admitted");
+    let port = h.open_export("records", &operator()).expect("opens");
+    let lines: [&[u8]; 3] = [b"not json", b"{}", b" "];
+    let answer = h.block_on(port.deliver(cx(), STREAM_TRACES, 1, 1, &lines));
+    let text = format!("{:?}", answer.expect("accepted"));
+    assert!(text.contains("accepted: 3"), "{text}");
+    assert!(h.seen().is_empty(), "no FETCH for a batch with no span");
+}
