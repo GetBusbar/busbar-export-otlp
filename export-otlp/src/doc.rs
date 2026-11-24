@@ -15,12 +15,12 @@ use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 /// A range of the text pool.
 #[derive(Clone, Copy, Default)]
-struct Text {
+pub(crate) struct Text {
     at: usize,
     len: usize,
 }
 
-/// What a node holds. A string's text is the node's `text`; an array's elements and an object's
+/// What a node holds. A string carries its range in the text pool; an array's elements and an object's
 /// members are the nodes that follow it.
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -31,17 +31,14 @@ pub(crate) enum Kind {
     /// An integer past `i64::MAX`.
     Big(u64),
     Float(f64),
-    Str,
+    Str(Text),
     Array,
     Object,
 }
 
-/// One node: its member name (an object member's key; empty elsewhere), its string, and how many
-/// nodes lie below it.
-#[derive(Clone, Copy)]
+/// One node, its member name (empty outside an object), value and subtree size.
 struct Node {
     key: Text,
-    text: Text,
     kind: Kind,
     below: usize,
 }
@@ -54,9 +51,8 @@ pub(crate) struct Doc {
 }
 
 impl Doc {
-    /// Replaces the document with `line`'s value. `false` when `line` is not one JSON value (the
-    /// document is then unspecified until the next parse).
-    pub(crate) fn parse(&mut self, line: &[u8]) -> bool {
+    /// Replaces the document and returns its root when `line` is exactly one JSON value.
+    pub(crate) fn parse(&mut self, line: &[u8]) -> Option<V<'_>> {
         self.nodes.clear();
         self.text.clear();
         let mut de = sonic_rs::Deserializer::from_slice(line).use_rawnumber();
@@ -64,18 +60,12 @@ impl Doc {
             doc: &mut *self,
             key: Text::default(),
         };
-        seed.deserialize(&mut de).is_ok() && de.end().is_ok()
+        (seed.deserialize(&mut de).is_ok() && de.end().is_ok()).then_some(V { doc: self, at: 0 })
     }
 
-    /// The parsed value.
-    pub(crate) fn root(&self) -> Option<V<'_>> {
-        (!self.nodes.is_empty()).then_some(V { doc: self, at: 0 })
-    }
-
-    fn push(&mut self, key: Text, text: Text, kind: Kind) -> usize {
+    fn push(&mut self, key: Text, kind: Kind) -> usize {
         self.nodes.push(Node {
             key,
-            text,
             kind,
             below: 0,
         });
@@ -109,8 +99,8 @@ pub(crate) struct V<'d> {
 }
 
 impl<'d> V<'d> {
-    fn node(self) -> Node {
-        self.doc.nodes[self.at]
+    fn node(self) -> &'d Node {
+        &self.doc.nodes[self.at]
     }
 
     /// What the node holds.
@@ -139,7 +129,7 @@ impl<'d> V<'d> {
     /// The string, for a string node.
     pub(crate) fn as_str(self) -> Option<&'d str> {
         match self.kind() {
-            Kind::Str => Some(self.doc.slice(self.node().text)),
+            Kind::Str(text) => Some(self.doc.slice(text)),
             _ => None,
         }
     }
@@ -236,7 +226,7 @@ impl Serialize for Canon<'_> {
             Kind::Int(i) => serializer.serialize_i64(i),
             Kind::Big(u) => serializer.serialize_u64(u),
             Kind::Float(f) => serializer.serialize_f64(f),
-            Kind::Str => serializer.serialize_str(node.as_str().unwrap_or_default()),
+            Kind::Str(text) => serializer.serialize_str(node.doc.slice(text)),
             Kind::Array => {
                 let mut seq = serializer.serialize_seq(None)?;
                 for element in node.children() {
@@ -246,6 +236,13 @@ impl Serialize for Canon<'_> {
             }
             Kind::Object => {
                 let mut map = serializer.serialize_map(None)?;
+                // Canonical input already has unique keys in wire order.
+                if node.children().map(V::key).is_sorted_by(|a, b| a < b) {
+                    for member in node.children() {
+                        map.serialize_entry(member.key(), &Canon(member))?;
+                    }
+                    return map.end();
+                }
                 let mut after: Option<&str> = None;
                 loop {
                     // The next key in order: the least key past `after`, its last occurrence.
@@ -292,17 +289,17 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 
     fn visit_unit<E: Error>(self) -> Result<(), E> {
-        self.doc.push(self.key, Text::default(), Kind::Null);
+        self.doc.push(self.key, Kind::Null);
         Ok(())
     }
 
     fn visit_bool<E: Error>(self, v: bool) -> Result<(), E> {
-        self.doc.push(self.key, Text::default(), Kind::Bool(v));
+        self.doc.push(self.key, Kind::Bool(v));
         Ok(())
     }
 
     fn visit_i64<E: Error>(self, v: i64) -> Result<(), E> {
-        self.doc.push(self.key, Text::default(), Kind::Int(v));
+        self.doc.push(self.key, Kind::Int(v));
         Ok(())
     }
 
@@ -311,23 +308,23 @@ impl<'de> Visitor<'de> for Seed<'_> {
             Ok(i) => Kind::Int(i),
             Err(_) => Kind::Big(v),
         };
-        self.doc.push(self.key, Text::default(), kind);
+        self.doc.push(self.key, kind);
         Ok(())
     }
 
     fn visit_f64<E: Error>(self, v: f64) -> Result<(), E> {
-        self.doc.push(self.key, Text::default(), Kind::Float(v));
+        self.doc.push(self.key, Kind::Float(v));
         Ok(())
     }
 
     fn visit_str<E: Error>(self, v: &str) -> Result<(), E> {
         let text = self.doc.intern(v);
-        self.doc.push(self.key, text, Kind::Str);
+        self.doc.push(self.key, Kind::Str(text));
         Ok(())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let at = self.doc.push(self.key, Text::default(), Kind::Array);
+        let at = self.doc.push(self.key, Kind::Array);
         while seq
             .next_element_seed(Seed {
                 doc: &mut *self.doc,
@@ -349,10 +346,10 @@ impl<'de> Visitor<'de> for Seed<'_> {
             // copied.
             let lexeme: &str = map.next_value()?;
             let kind = number_kind(lexeme).ok_or_else(|| A::Error::custom("invalid number"))?;
-            self.doc.push(self.key, Text::default(), kind);
+            self.doc.push(self.key, kind);
             return Ok(());
         }
-        let at = self.doc.push(self.key, Text::default(), Kind::Object);
+        let at = self.doc.push(self.key, Kind::Object);
         while let Some(key) = next {
             let Key::Name(key) = key else {
                 return Err(A::Error::custom("unexpected number token"));

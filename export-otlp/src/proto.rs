@@ -23,9 +23,13 @@ use crate::doc::{Children, Doc, Kind, V};
 const RESOURCE: &[u8] = b"\x0a\x1a\x0a\x18\x0a\x0cservice.name\x12\x08\x0a\x06busbar";
 /// `ScopeSpans.scope`, encoded: the instrumentation scope named `busbar`.
 const SCOPE: &[u8] = b"\x0a\x08\x0a\x06busbar";
+/// Maximum width of a protobuf u64 varint (seven payload bits per byte).
+const MAX_VARINT_BYTES: usize = 10;
+/// Maximum decimal width of a u64 attribute encoded as a string.
+const MAX_U64_DECIMAL_DIGITS: usize = 20;
 /// The room a request's head takes at most: [`RESOURCE`], [`SCOPE`] and the tag and length of the
 /// two messages that hold them.
-const HEAD_ROOM: usize = RESOURCE.len() + SCOPE.len() + 2 * (1 + 10);
+const HEAD_ROOM: usize = RESOURCE.len() + SCOPE.len() + 2 * (1 + MAX_VARINT_BYTES);
 /// A producer-contributed attribute is the member `attr.<key>` of the export kind's record; the
 /// span attribute is named `<key>`. A count of a declared unit (`usage.<class>`) is kept whole.
 const ATTR_PREFIX: &str = "attr.";
@@ -185,11 +189,8 @@ pub(crate) struct Batch {
 impl Batch {
     /// Takes one line of the batch: its span is written to the request when it has one.
     pub(crate) fn push_line(&mut self, line: &[u8]) -> Line {
-        if !self.doc.parse(line) {
+        let Some(record) = self.doc.parse(line) else {
             return Line::NotJson;
-        }
-        let Some(record) = self.doc.root() else {
-            return Line::NoIdentity;
         };
         if self.out.is_empty() {
             self.out.resize(HEAD_ROOM, 0);
@@ -225,7 +226,7 @@ impl Batch {
 /// The tag and length of the message `field` whose body is `out[at..]`, written to end at `at`;
 /// where they start.
 fn frame_before(out: &mut [u8], at: usize, field: u32) -> usize {
-    let mut digits = [0u8; 10];
+    let mut digits = [0u8; MAX_VARINT_BYTES];
     let width = varint_digits((out.len() - at) as u64, &mut digits);
     out[at - width..at].copy_from_slice(&digits[..width]);
     out[at - width - 1] = (field << 3 | WIRE_LEN) as u8;
@@ -297,9 +298,16 @@ fn head(out: &mut Vec<u8>, ids: &Ids, name: &str) {
 /// attribute (every member that is not [`SPAN_OWN`]) it carries.
 fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
     let (mut start_us, mut duration_us) = (0, 0);
+    let mut previous_attribute = None;
+    let mut attributes_strictly_ordered = true;
     let Some((ids, name)) = read_head(record, |key, value| match key {
         field::START => start_us = value.as_u64().unwrap_or_default(),
         field::DURATION_US => duration_us = value.as_u64().unwrap_or_default(),
+        SPAN_MEMBER => {}
+        _ if attributes_strictly_ordered => {
+            attributes_strictly_ordered = previous_attribute.is_none_or(|previous| previous < key);
+            previous_attribute = Some(key);
+        }
         _ => {}
     }) else {
         return false;
@@ -318,7 +326,7 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
             }
             // A later member with the same key supersedes this one, even when it is null.
             let mut later = members;
-            if !later.any(|other| other.key() == key) {
+            if attributes_strictly_ordered || !later.any(|other| other.key() == key) {
                 attribute(
                     span,
                     fld::ATTRIBUTES,
@@ -530,9 +538,7 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
     };
     // A bare name's `busbar.` and `busbar.original.` names can be taken only by a key of the list
     // that is in Busbar's namespace already; a list with none (the usual one) is not searched.
-    let mut all = items;
-    let namespaced =
-        all.any(|item| entry(item).is_some_and(|(key, _)| key.starts_with(BUSBAR_NAMESPACE)));
+    let mut namespaced = None;
     // The bare keys met so far, each as one bit by a one-byte hash: a key whose bit is clear has no
     // earlier namesake, so only a key whose bit is set is looked for among the entries before it.
     let mut met = [0u64; 4];
@@ -563,6 +569,10 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
         }
         met[word] |= bit;
         let bare = Name::Busbar(key);
+        let namespaced = *namespaced.get_or_insert_with(|| {
+            let mut all = items;
+            all.any(|item| entry(item).is_some_and(|(key, _)| key.starts_with(BUSBAR_NAMESPACE)))
+        });
         let qualified = namespaced && names_taken(items, &bare);
         if !qualified && earlier == 0 {
             attribute(out, field, &bare, value);
@@ -607,7 +617,7 @@ fn attribute(out: &mut Vec<u8>, field: u32, name: &Name<'_>, value: V<'_>) {
 fn any_value(out: &mut Vec<u8>, value: V<'_>) {
     match value.kind() {
         Kind::Null => {}
-        Kind::Str => bytes_field(
+        Kind::Str(_) => bytes_field(
             out,
             fld::FIRST,
             value.as_str().unwrap_or_default().as_bytes(),
@@ -621,7 +631,7 @@ fn any_value(out: &mut Vec<u8>, value: V<'_>) {
             varint(out, i as u64);
         }
         Kind::Big(u) => {
-            let mut digits = [0u8; 20];
+            let mut digits = [0u8; MAX_U64_DECIMAL_DIGITS];
             bytes_field(out, fld::FIRST, decimal(u, &mut digits));
         }
         Kind::Float(f) => double(out, f),
@@ -657,7 +667,7 @@ fn double(out: &mut Vec<u8>, value: f64) {
 }
 
 /// `n`'s decimal digits, written at the end of `digits`.
-fn decimal(mut n: u64, digits: &mut [u8; 20]) -> &[u8] {
+fn decimal(mut n: u64, digits: &mut [u8; MAX_U64_DECIMAL_DIGITS]) -> &[u8] {
     let mut at = digits.len();
     loop {
         at -= 1;
@@ -676,7 +686,7 @@ fn tag(out: &mut Vec<u8>, field: u32, wire: u32) {
 }
 
 /// `n` as a base-128 varint, its bytes at the start of `digits`; how many there are (one or more).
-fn varint_digits(mut n: u64, digits: &mut [u8; 10]) -> usize {
+fn varint_digits(mut n: u64, digits: &mut [u8; MAX_VARINT_BYTES]) -> usize {
     let mut len = 0;
     while n >= 0x80 {
         digits[len] = (n & 0x7f) as u8 | 0x80;
@@ -689,7 +699,7 @@ fn varint_digits(mut n: u64, digits: &mut [u8; 10]) -> usize {
 
 /// `n` as a base-128 varint.
 fn varint(out: &mut Vec<u8>, n: u64) {
-    let mut digits = [0u8; 10];
+    let mut digits = [0u8; MAX_VARINT_BYTES];
     let len = varint_digits(n, &mut digits);
     out.extend_from_slice(&digits[..len]);
 }
@@ -723,7 +733,7 @@ fn nested(out: &mut Vec<u8>, field: u32, body: impl FnOnce(&mut Vec<u8>)) {
     let at = out.len();
     out.push(0);
     body(out);
-    let mut digits = [0u8; 10];
+    let mut digits = [0u8; MAX_VARINT_BYTES];
     let width = varint_digits((out.len() - at - 1) as u64, &mut digits);
     if width > 1 {
         let end = out.len();

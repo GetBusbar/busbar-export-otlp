@@ -476,11 +476,11 @@ pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
             format!("settings: {}", crate::config::words(&error)),
         )
     })?;
-    if let Some(refusal) = crate::ambiguous_url(&settings.url) {
+    let parsed = crate::ParsedUrl::parse(&settings.url).ok();
+    if let Some(refusal) = crate::ambiguous_url(&settings.url, parsed.as_deref()) {
         return Err(Fail::refused_because(refused::R_CONFIG, refusal));
     }
-    let http = crate::parsed_url(&settings.url)
-        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+    let http = parsed.is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
     if !http {
         return Err(Fail::refused_because(
             refused::R_CONFIG,
@@ -511,8 +511,7 @@ impl Open for Otlp {
         Ok(Self::new(endpoint))
     }
 
-    fn check(h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        let _ = h;
+    fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let settings = parsed(config)?;
         let (endpoint, _) = Endpoint::of(&settings);
         ends.fetch(&endpoint.collector, egress::LOOPBACK_ALLOWED);
@@ -534,14 +533,13 @@ impl Export for Otlp {
         &self,
         h: &'static Host,
         stream: u32,
-        delivery: u64,
-        attempt: u32,
+        _delivery: u64,
+        _attempt: u32,
         lines: u32,
         batch: ChainBytes,
     ) -> Result<Reply, Fail> {
         // The sink keeps no per-line key and does not retry (core owns both): `delivery` and `attempt`
         // name a line set an OTLP collector has no idempotency key for.
-        let _ = (delivery, attempt);
         if stream != export::STREAM_TRACES {
             return Err(Fail::refused_because(
                 refused::R_INVALID,

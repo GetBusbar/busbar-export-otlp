@@ -12,6 +12,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_plugin_abi::secure::SecureVec;
 
+/// HTTP authorization scheme and separator before a Basic credential.
+pub(crate) const BASIC_PREFIX: &[u8] = b"Basic ";
+
 /// What a cut part reads as.
 const CUT: &str = "***";
 
@@ -19,6 +22,9 @@ const CUT: &str = "***";
 /// hex digits included, stays as it is. A `+` is not a space.
 #[must_use]
 pub(crate) fn percent_decode(s: &[u8]) -> SecureVec {
+    if !s.contains(&b'%') {
+        return SecureVec::from(s);
+    }
     let hex = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
@@ -66,18 +72,18 @@ pub(crate) fn basic_authorization(username: &str, password: Option<&str>) -> Opt
     user_pass.extend_from_slice(pass);
     let encoded_length =
         base64::encoded_len(user_pass.len(), true).expect("Basic credential length");
-    let mut value = SecureVec::zeroed(6 + encoded_length);
-    value[..6].copy_from_slice(b"Basic ");
+    let mut value = SecureVec::zeroed(BASIC_PREFIX.len() + encoded_length);
+    let (prefix, token) = value.split_at_mut(BASIC_PREFIX.len());
+    prefix.copy_from_slice(BASIC_PREFIX);
     STANDARD
-        .encode_slice(&user_pass, &mut value[6..])
+        .encode_slice(&user_pass, token)
         .expect("exact Basic credential output length");
     Some(value)
 }
 
-/// `url` with the text between its scheme's `://` and its last `@` replaced by `with`: a userinfo cut
-/// out of text that is not (or may not be) a parseable URL. No `@` leaves it as it is.
+/// Remove the userinfo up to the last `@` in text the URL parser rejected.
 #[must_use]
-pub(crate) fn cut_userinfo(url: &str, with: &str) -> String {
+pub(crate) fn cut_userinfo(url: &str) -> String {
     let Some(at) = url.rfind('@') else {
         return url.to_string();
     };
@@ -92,25 +98,10 @@ pub(crate) fn cut_userinfo(url: &str, with: &str) -> String {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
         {
-            return format!("{scheme}://{with}{}", &url[at + 1..]);
+            return format!("{scheme}://{}", &url[at + 1..]);
         }
     }
-    format!("{with}{}", &url[at + 1..])
-}
-
-/// The ambiguous-URL refusal: `Some(the refusal)` when `from_path` (what follows the parsed host)
-/// carries an `@`, naming `shown` (the URL as a line may name it) and never the credential.
-#[must_use]
-pub(crate) fn ambiguous_url(shown: &str, from_path: &str) -> Option<String> {
-    if !from_path.contains('@') {
-        return None;
-    }
-    Some(format!(
-        "settings: url `{shown}` is ambiguous: it has an `@` after its host, so what comes before that \
-         `@` would be read as the host and path, not as a credential. Percent-encode a `/`, `?` or \
-         `#` inside the credential (`%2F`, `%3F`, `%23`), or write an `@` meant for the path as \
-         `%40`"
-    ))
+    url[at + 1..].to_owned()
 }
 
 /// `parts` and each part percent-decoded (a credential written escaped may be echoed unescaped).
@@ -120,7 +111,12 @@ pub(crate) fn and_decoded(mut parts: Vec<SecureVec>) -> Vec<SecureVec> {
     parts.reserve(given);
     for at in 0..given {
         let decoded = percent_decode(&parts[at]);
-        parts.push(lossy_text(&decoded));
+        let spelling = if std::str::from_utf8(&decoded).is_ok() {
+            decoded
+        } else {
+            lossy_text(&decoded)
+        };
+        parts.push(spelling);
     }
     parts
 }

@@ -45,8 +45,9 @@ mod userinfo;
 use busbar_plugin_abi::secure::SecureVec;
 pub(crate) use config::OtlpSettings;
 use mask::mask_url;
+use owners::ParsedUrl;
 use url::Position;
-use userinfo::{ambiguous_url as ambiguous_words, basic_authorization, cut_userinfo, scrub};
+use userinfo::{basic_authorization, cut_userinfo, scrub};
 
 pub use otlp::{Otlp, ERRORS, PLUGIN};
 
@@ -55,18 +56,13 @@ pub(crate) const CONTENT_TYPE: &str = "application/x-protobuf";
 /// The OTLP/HTTP traces path (the specification's default), kept in a log line: it is not a secret.
 const OTLP_TRACES_PATH: &str = "/v1/traces";
 
-/// The parsed URL, wiped when it drops.
-pub(crate) fn parsed_url(text: &str) -> Result<owners::ParsedUrl, url::ParseError> {
-    owners::ParsedUrl::parse(text)
-}
-
 /// `url` as a log line or `Debug` names it: scheme, a masked userinfo, host
 /// and port. A path becomes `/***` unless it is `/` or OTLP's own `/v1/traces`, since a collector key
 /// may ride in the path. A query becomes `?***` (`?api-key=`). A fragment is dropped. A string that
 /// is not a URL, or names no host (`admin:secret`, whose first word may be the credential), keeps
 /// only an `http`/`https` scheme (see [`unparsed_target`]).
 pub(crate) fn log_target(url: &str) -> String {
-    let Ok(u) = parsed_url(url) else {
+    let Ok(u) = ParsedUrl::parse(url) else {
         return unparsed_target(url);
     };
 
@@ -77,7 +73,7 @@ pub(crate) fn log_target(url: &str) -> String {
         return unparsed_target(url);
     };
     let mut out = format!("{}://", u.scheme());
-    if !u.username().is_empty() || u.password().is_some() {
+    if has_userinfo(&u) {
         out.push_str("***@");
     }
     out.push_str(host);
@@ -105,7 +101,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
     parts.push(SecureVec::from(url.as_bytes()));
     parts.push(SecureVec::from(mask_url(url).into_bytes()));
     parts.push(SecureVec::from(clean.as_bytes()));
-    if let Ok(u) = parsed_url(url) {
+    if let Ok(u) = ParsedUrl::parse(url) {
         if !matches!(u.path(), "" | "/" | OTLP_TRACES_PATH) {
             parts.push(SecureVec::from(u.path().as_bytes()));
         }
@@ -122,7 +118,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
     }
     let mut parts = userinfo::and_decoded(parts);
     if let Some(value) = authorization {
-        if let Some(token) = value.strip_prefix(b"Basic ") {
+        if let Some(token) = value.strip_prefix(userinfo::BASIC_PREFIX) {
             parts.push(SecureVec::from(token));
         }
         parts.push(SecureVec::from(value));
@@ -153,12 +149,18 @@ fn unparsed_target(url: &str) -> String {
 /// dropped). A parsed url with no `@` after its host is not ambiguous. The refusal shows only
 /// `<scheme>:***` ([`unparsed_target`]): the parser's host of an ambiguous url is the front of the
 /// credential, so no part of the text is echoed.
-pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
-    match parsed_url(url) {
-        Ok(parsed) => ambiguous_words(&unparsed_target(url), &parsed[Position::BeforePath..]),
-        Err(_) if url.contains('@') => ambiguous_words(&unparsed_target(url), "@"),
-        Err(_) => None,
+pub(crate) fn ambiguous_url(url: &str, parsed: Option<&url::Url>) -> Option<String> {
+    let from_path = parsed.map_or(url, |parsed| &parsed[Position::BeforePath..]);
+    if !from_path.contains('@') {
+        return None;
     }
+    let shown = unparsed_target(url);
+    Some(format!(
+        "settings: url `{shown}` is ambiguous: it has an `@` after its host, so what comes before that \
+         `@` would be read as the host and path, not as a credential. Percent-encode a `/`, `?` or \
+         `#` inside the credential (`%2F`, `%3F`, `%23`), or write an `@` meant for the path as \
+         `%40`"
+    ))
 }
 
 /// Split any userinfo OUT of `endpoint`: `(the endpoint without it, Some(Authorization: Basic
@@ -167,8 +169,8 @@ pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
 /// `:`, `%3A`) is cut all the same, with no `Authorization`: `(the endpoint without it, None)`.
 /// What the request carries never holds the secret in its URL.
 pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
-    let Ok(parsed) = parsed_url(endpoint) else {
-        return (cut_userinfo(endpoint, ""), None);
+    let Ok(parsed) = ParsedUrl::parse(endpoint) else {
+        return (cut_userinfo(endpoint), None);
     };
     if !has_userinfo(&parsed) {
         return (endpoint.to_string(), None);
@@ -192,7 +194,7 @@ fn has_userinfo(parsed: &url::Url) -> bool {
 
 /// Whether `url` parses and carries a userinfo (a username or a password).
 pub(crate) fn carries_userinfo(url: &str) -> bool {
-    parsed_url(url).is_ok_and(|parsed| has_userinfo(&parsed))
+    ParsedUrl::parse(url).is_ok_and(|parsed| has_userinfo(&parsed))
 }
 
 #[cfg(test)]

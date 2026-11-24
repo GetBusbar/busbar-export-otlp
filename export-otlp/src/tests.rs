@@ -75,7 +75,7 @@ fn is_span(record: &serde_json::Value) -> bool {
 #[test]
 fn parseable_url_fragments_stay_out_of_diagnostics_even_when_echoed_separately() {
     let url = "https://collector.example/v1/traces#fragment%2Dcredential";
-    assert!(ambiguous_url(url).is_none());
+    assert!(ambiguous_url(url, ParsedUrl::parse(url).ok().as_deref()).is_none());
     assert_eq!(log_target(url), "https://collector.example/v1/traces");
     let endpoint = otlp::Endpoint::of(&OtlpSettings { url: url.into() }).0;
     assert!(!format!("{endpoint:?}").contains("fragment"));
@@ -740,7 +740,10 @@ fn log_target_masks_a_credential_in_its_fall_through_branches() {
 #[test]
 fn a_hostless_urls_scheme_word_stays_out_of_lines() {
     for text in ["admin:CANARYhostless", "admin:CANARYhostless/v1/traces"] {
-        assert!(ambiguous_url(text).is_none(), "{text} is accepted");
+        assert!(
+            ambiguous_url(text, ParsedUrl::parse(text).ok().as_deref()).is_none(),
+            "{text} is accepted"
+        );
         let shown = log_target(text);
         assert!(!shown.contains("admin"), "{text}: {shown}");
         assert_eq!(shown, "***", "{text}");
