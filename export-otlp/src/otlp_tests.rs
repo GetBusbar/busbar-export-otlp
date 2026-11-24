@@ -330,42 +330,36 @@ fn a_first_transport_error_closes_admission_and_an_http_response_announces_traci
 }
 
 #[test]
-fn a_userinfo_no_basic_credential_can_carry_is_cut_and_said() {
+fn a_userinfo_no_basic_credential_can_carry_is_refused() {
+    // Was: cut, one WARN line, exports without it. Flipped by the doctor's ruling: the settings are refused.
     for (username, password) in [
         ("us%3Aer", "sample-pass"),
         ("display%1Fname", "sample-pass"),
         ("display-name", "sample%7Fpass"),
+        ("display-name", "sample%0Apass"),
+        ("display%FFname", "sample-pass"),
+        ("display-name", "sample%FFpass"),
     ] {
-        let url = format!("https://{username}:{password}@collector.example:4318/v1/traces");
-        let (endpoint, notes) = Endpoint::of(&OtlpSettings { url });
-        assert_eq!(
-            endpoint.collector,
-            "https://collector.example:4318/v1/traces"
+        let bag = format!(
+            r#"{{"url":"https://{username}:{password}@collector.example:4318/v1/traces"}}"#
         );
-        assert_eq!(endpoint.headers().len(), 1, "no Authorization is sent");
-        assert_eq!(
-            notes,
-            [Note {
-                level: level::WARN,
-                error: 0,
-                text:
-                    "endpoint=https://***@collector.example:4318/v1/traces OTLP url's userinfo cannot \
-                     be an Authorization: Basic credential (Basic forbids a colon in the username and \
-                     ASCII control characters in either field); exports go without it"
-                        .to_string()
-            }]
-        );
-        let text = format!("{notes:?} {endpoint:?}");
+        let fail = parsed(bag.as_bytes()).expect_err(&bag);
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        let text = fail.text();
+        assert!(text.contains("url"), "{text}");
         assert!(
-            !text.contains(username) && !text.contains(password),
+            !text.contains(username) && !text.contains(password) && !text.contains("collector"),
             "{text}"
         );
     }
 
     for url in [
         "https://user:pass@collector.example/v1/traces",
+        "https://user:p%40ss@collector.example/v1/traces",
         "https://collector.example/v1/traces",
     ] {
+        let bag = format!(r#"{{"url":"{url}"}}"#);
+        assert!(parsed(bag.as_bytes()).is_ok(), "{url}");
         let (_, notes) = Endpoint::of(&OtlpSettings { url: url.into() });
         assert!(
             notes.is_empty(),

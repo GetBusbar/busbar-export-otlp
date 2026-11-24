@@ -16,26 +16,29 @@ use busbar_plugin_abi::secure::SecureVec;
 const CUT: &str = "***";
 
 /// `%XX` (two hex digits, either case) decoded to its octet; any other byte, a `%` not followed by two
-/// hex digits included, stays as it is. A `+` is not a space.
+/// hex digits included, stays as it is. A `+` is not a space. Only the tests ask for the infallible form.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn percent_decode(s: &[u8]) -> SecureVec {
-    decode(s, false)
+    decode(s, false).expect("percent-decoded credential allocation")
 }
 
-/// A query value decoded as URL form text. Literal `+` becomes a space, and `%2B` becomes `+`.
+/// A query value decoded as URL form text. Literal `+` becomes a space, and `%2B` becomes `+`. `None` when the
+/// allocation fails (the caller then has one scrub part fewer, never a wrong credential).
 #[must_use]
-pub(crate) fn form_text(s: &[u8]) -> SecureVec {
-    lossy_text(&decode(s, true))
+pub(crate) fn form_text(s: &[u8]) -> Option<SecureVec> {
+    Some(lossy_text(&decode(s, true)?))
 }
 
-fn decode(s: &[u8], form: bool) -> SecureVec {
+/// The decoded bytes in custody, or `None` when the allocation fails.
+fn decode(s: &[u8], form: bool) -> Option<SecureVec> {
     let hex = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     };
-    let mut out = SecureVec::with_capacity(s.len()).expect("percent-decoded credential allocation");
+    let mut out = SecureVec::with_capacity(s.len()).ok()?;
     let mut i = 0;
     while let Some(&c) = s.get(i) {
         if c == b'%' {
@@ -51,7 +54,7 @@ fn decode(s: &[u8], form: bool) -> SecureVec {
         out.extend_from_slice(&[if form && c == b'+' { b' ' } else { c }]);
         i += 1;
     }
-    out
+    Some(out)
 }
 
 /// The userinfo as a Basic credential: `Basic ` and the padded standard base64 of `user:pass`
@@ -60,11 +63,14 @@ fn decode(s: &[u8], form: bool) -> SecureVec {
 /// missing password is an empty one.
 #[must_use]
 pub(crate) fn basic_authorization(username: &str, password: Option<&str>) -> Option<SecureVec> {
-    let username = percent_decode(username.as_bytes());
+    let username = decode(username.as_bytes(), false)?;
     if username.contains(&b':') || username.iter().any(u8::is_ascii_control) {
         return None;
     }
-    let password = password.map(|p| percent_decode(p.as_bytes()));
+    let password = match password {
+        Some(p) => Some(decode(p.as_bytes(), false)?),
+        None => None,
+    };
     if username.is_empty() && password.is_none() {
         return None;
     }
@@ -72,19 +78,28 @@ pub(crate) fn basic_authorization(username: &str, password: Option<&str>) -> Opt
     if pass.iter().any(u8::is_ascii_control) {
         return None;
     }
-    let mut user_pass = SecureVec::with_capacity(username.len() + 1 + pass.len())
-        .expect("Basic credential allocation");
+    let capacity = username.len().checked_add(1)?.checked_add(pass.len())?;
+    let mut user_pass = SecureVec::with_capacity(capacity).ok()?;
     user_pass.extend_from_slice(&username);
     user_pass.extend_from_slice(b":");
     user_pass.extend_from_slice(pass);
-    let encoded_length =
-        base64::encoded_len(user_pass.len(), true).expect("Basic credential length");
-    let mut value = SecureVec::zeroed(6 + encoded_length);
+    let encoded_length = base64::encoded_len(user_pass.len(), true)?;
+    let mut value = SecureVec::zeroed(encoded_length.checked_add(6)?);
     value[..6].copy_from_slice(b"Basic ");
-    STANDARD
-        .encode_slice(&user_pass, &mut value[6..])
-        .expect("exact Basic credential output length");
+    STANDARD.encode_slice(&user_pass, &mut value[6..]).ok()?;
     Some(value)
+}
+
+/// Whether the userinfo can be sent as an `Authorization: Basic` credential exactly as written: both halves
+/// percent-decode to UTF-8 (RFC 7617 `charset=UTF-8`), the username holds no `:`, neither half holds an ASCII
+/// control character, and every allocation succeeds. `false` means the settings are refused, never that the
+/// credential is dropped.
+#[must_use]
+pub(crate) fn sendable_as_basic(username: &str, password: Option<&str>) -> bool {
+    let utf8 = |text: &str| {
+        decode(text.as_bytes(), false).is_some_and(|d| std::str::from_utf8(&d).is_ok())
+    };
+    utf8(username) && password.is_none_or(utf8) && basic_authorization(username, password).is_some()
 }
 
 /// `url` with the text between its scheme's `://` and its last `@` replaced by `with`: a userinfo cut
@@ -117,8 +132,9 @@ pub(crate) fn and_decoded(mut parts: Vec<SecureVec>) -> Vec<SecureVec> {
     let given = parts.len();
     for at in 0..given {
         if parts[at].contains(&b'%') {
-            let decoded = percent_decode(&parts[at]);
-            parts.push(lossy_text(&decoded));
+            if let Some(decoded) = decode(&parts[at], false) {
+                parts.push(lossy_text(&decoded));
+            }
         }
     }
     parts

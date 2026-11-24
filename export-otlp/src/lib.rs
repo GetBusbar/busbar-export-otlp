@@ -125,7 +125,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
             for value in query_values(q) {
                 parts.push(SecureVec::from(value.as_bytes()));
                 if value.contains('+') {
-                    form_values.push(userinfo::form_text(value.as_bytes()));
+                    form_values.extend(userinfo::form_text(value.as_bytes()));
                 }
             }
         }
@@ -276,7 +276,21 @@ fn has_ignored_userinfo_controls(userinfo: &str) -> bool {
     userinfo.contains(['\t', '\r', '\n'])
 }
 
+/// Whether the userinfo `url` carries cannot be sent exactly as written as an `Authorization: Basic` credential:
+/// a `:` in the username, an ASCII control character in either half (or a tab, CR or LF the parser discards), a
+/// half that is not UTF-8, or an allocation that fails. Such settings are refused, never sent without it.
+pub(crate) fn userinfo_unsendable(url: &str) -> bool {
+    let Ok(parsed) = parsed_url(url) else {
+        return false;
+    };
+    if source_userinfo(url, &parsed).is_some_and(has_ignored_userinfo_controls) {
+        return true;
+    }
+    has_userinfo(&parsed) && !userinfo::sendable_as_basic(parsed.username(), parsed.password())
+}
+
 /// Whether `url` parses and carries a username, a password, or discarded userinfo controls.
+#[cfg(test)]
 pub(crate) fn carries_userinfo(url: &str) -> bool {
     parsed_url(url).is_ok_and(|parsed| {
         has_userinfo(&parsed)
