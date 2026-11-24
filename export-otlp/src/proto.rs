@@ -299,13 +299,20 @@ fn head(out: &mut Vec<u8>, ids: &Ids, name: &str) {
 fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
     let (mut start_us, mut duration_us) = (0, 0);
     let mut previous_attribute = None;
-    let mut attributes_strictly_ordered = true;
+    let mut attributes_ordered = true;
+    let mut repeated_attribute = false;
     let Some((ids, name)) = read_head(record, |key, value| match key {
         field::START => start_us = value.as_u64().unwrap_or_default(),
         field::DURATION_US => duration_us = value.as_u64().unwrap_or_default(),
         SPAN_MEMBER => {}
-        _ if attributes_strictly_ordered => {
-            attributes_strictly_ordered = previous_attribute.is_none_or(|previous| previous < key);
+        _ if attributes_ordered => {
+            if let Some(previous) = previous_attribute {
+                match key.cmp(previous) {
+                    std::cmp::Ordering::Less => attributes_ordered = false,
+                    std::cmp::Ordering::Equal => repeated_attribute = true,
+                    std::cmp::Ordering::Greater => {}
+                }
+            }
             previous_attribute = Some(key);
         }
         _ => {}
@@ -326,7 +333,15 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
             }
             // A later member with the same key supersedes this one, even when it is null.
             let mut later = members;
-            if attributes_strictly_ordered || !later.any(|other| other.key() == key) {
+            let superseded = if attributes_ordered {
+                repeated_attribute
+                    && later
+                        .find(|other| !SPAN_OWN.contains(&other.key()))
+                        .is_some_and(|other| other.key() == key)
+            } else {
+                later.any(|other| other.key() == key)
+            };
+            if !superseded {
                 attribute(
                     span,
                     fld::ATTRIBUTES,
@@ -529,6 +544,64 @@ fn names_taken(items: Children<'_>, name: &Name<'_>) -> bool {
     false
 }
 
+/// One bit per key hash. A clear bit rules out a collision; a set bit requires a key comparison.
+fn key_bit(key: &str) -> (usize, u64) {
+    let hash = key
+        .bytes()
+        .fold(0u8, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte));
+    (usize::from(hash >> 6), 1u64 << (hash & 63))
+}
+
+/// The qualified keys that could reserve a generated attribute name. Keep only a fixed-size
+/// filter; a possible collision is checked against the actual list.
+#[derive(Default)]
+struct ReservedNames {
+    bare: [u64; 4],
+    originals: bool,
+}
+
+impl ReservedNames {
+    fn from_items(items: Children<'_>) -> Self {
+        let mut reserved = Self::default();
+        for item in items {
+            let Some((key, _)) = entry(item) else {
+                continue;
+            };
+            if let Some(bare) = key.strip_prefix(BUSBAR_NAMESPACE) {
+                if !bare.contains('.') {
+                    let (word, bit) = key_bit(bare);
+                    reserved.bare[word] |= bit;
+                } else if key.starts_with(ORIGINAL_NAMESPACE) {
+                    reserved.originals = true;
+                }
+            }
+        }
+        reserved
+    }
+
+    /// The next unused suffix at or after `from`, skipping the first `skip` available ones.
+    fn free_suffix(
+        &self,
+        items: Children<'_>,
+        key: &str,
+        mut from: usize,
+        mut skip: usize,
+    ) -> usize {
+        if !self.originals {
+            return from + skip;
+        }
+        loop {
+            if !names_taken(items, &Name::Original(key, from)) {
+                if skip == 0 {
+                    return from;
+                }
+                skip -= 1;
+            }
+            from += 1;
+        }
+    }
+}
+
 /// `[{key, value}, …]` as `KeyValue` messages of `field`, in order. A caller can supply both `pool`
 /// and `busbar.pool`: never merge or overwrite them, the later bare one goes to its reversibly hex
 /// encoded name, taking `.original` until the name is free.
@@ -536,9 +609,9 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
     let Some(items) = list.and_then(V::array) else {
         return;
     };
-    // A bare name's `busbar.` and `busbar.original.` names can be taken only by a key of the list
-    // that is in Busbar's namespace already; a list with none (the usual one) is not searched.
-    let mut namespaced = None;
+    let mut reserved = None;
+    // Qualified and skipped entries do not consume any suffix of a bare key.
+    let mut previous_bare = None;
     // The bare keys met so far, each as one bit by a one-byte hash: a key whose bit is clear has no
     // earlier namesake, so only a key whose bit is set is looked for among the entries before it.
     let mut met = [0u64; 4];
@@ -552,44 +625,36 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
         }
         // The names already given out are every qualified key of the list, and what each earlier
         // entry took: its bare name when nothing held it, else its `original` name.
-        let hash = key
-            .bytes()
-            .fold(0u8, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte));
-        let (word, bit) = (usize::from(hash >> 6), 1u64 << (hash & 63));
-        let mut earlier = 0usize;
-        if met[word] & bit != 0 {
-            for before in items {
-                if before.index() == item.index() {
-                    break;
+        let reserved = reserved.get_or_insert_with(|| ReservedNames::from_items(items));
+        let (from, skip) = match previous_bare {
+            Some((previous, next_suffix)) if previous == key => (next_suffix, 0),
+            _ => {
+                let (word, bit) = key_bit(key);
+                let mut earlier = 0;
+                if met[word] & bit != 0 {
+                    for before in items {
+                        if before.index() == item.index() {
+                            break;
+                        }
+                        if entry(before).is_some_and(|(taken, _)| taken == key) {
+                            earlier += 1;
+                        }
+                    }
                 }
-                if entry(before).is_some_and(|(taken, _)| taken == key) {
-                    earlier += 1;
+                met[word] |= bit;
+                let bare = Name::Busbar(key);
+                let qualified = reserved.bare[word] & bit != 0 && names_taken(items, &bare);
+                if !qualified && earlier == 0 {
+                    attribute(out, field, &bare, value);
+                    previous_bare = Some((key, 0));
+                    continue;
                 }
+                // Earlier originals used the first free suffixes, skipping qualified names.
+                (0, if qualified { earlier } else { earlier - 1 })
             }
-        }
-        met[word] |= bit;
-        let bare = Name::Busbar(key);
-        let namespaced = *namespaced.get_or_insert_with(|| {
-            let mut all = items;
-            all.any(|item| entry(item).is_some_and(|(key, _)| key.starts_with(BUSBAR_NAMESPACE)))
-        });
-        let qualified = namespaced && names_taken(items, &bare);
-        if !qualified && earlier == 0 {
-            attribute(out, field, &bare, value);
-            continue;
-        }
-        // The entries before this one that went to an `original` name took its first free names.
-        let mut skip = if qualified { earlier } else { earlier - 1 };
-        let mut times = 0usize;
-        loop {
-            if !(namespaced && names_taken(items, &Name::Original(key, times))) {
-                if skip == 0 {
-                    break;
-                }
-                skip -= 1;
-            }
-            times += 1;
-        }
+        };
+        let times = reserved.free_suffix(items, key, from, skip);
+        previous_bare = Some((key, times + 1));
         attribute(out, field, &Name::Original(key, times), value);
     }
 }
