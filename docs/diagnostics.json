@@ -5,8 +5,8 @@
     "plugin": "busbar-export-otlp",
     "slug": "otlp-exporter-disabled",
     "title": "OTLP trace exporter disabled (target refused)",
-    "summary": "The host refused the OTLP exporter's first export to the configured collector (its egress class does not allow the target, or no connector is armed), so trace export to it is disabled and no spans are delivered.",
-    "action": "Fix the exporter's `url` so the host's egress policy admits the collector, then restart or reload to re-enable export.",
+    "summary": "The host refused the OTLP exporter's first completed FETCH to the configured collector (its egress class does not allow the target, or no connector is armed), so trace export to it is disabled and no spans are delivered.",
+    "action": "Check the exporter's `url` and confirm that the host has a FETCH connector configured. If the host blocks private addresses, list the intended private collector in `advanced.allow_destinations`. Restart or reload to re-enable export.",
     "since": "1.6.0",
     "retired": false
   },
@@ -16,7 +16,7 @@
     "plugin": "busbar-export-otlp",
     "slug": "otlp-export-non-2xx",
     "title": "OTLP collector answered non-2xx",
-    "summary": "The collector answered an OTLP export with a non-2xx status. The sink answers the delivery as failed and core retries or drops the batch by its own policy.",
+    "summary": "The collector answered an OTLP export with a non-2xx status. The sink answers the delivery as failed. On HTTP 429 or 503, it forwards a valid single Retry-After delay or an HTTP-date converted using the host clock. Core retries or drops the batch by its own policy.",
     "action": "Check the collector's health and that the configured `url` path and credentials are accepted; the line names the status.",
     "since": "1.6.0",
     "retired": false
@@ -27,8 +27,8 @@
     "plugin": "busbar-export-otlp",
     "slug": "otlp-export-transport-failure",
     "title": "OTLP export could not be delivered",
-    "summary": "An OTLP export could not be delivered because the host refused or failed the FETCH. The sink answers the delivery as failed and core retries or drops the batch by its own policy. A refusal after the first admission verdict does not change that verdict.",
-    "action": "Check the collector's reachability from the busbar host and the configured `url`; the line names the error.",
+    "summary": "A FETCH failed, or the host refused a FETCH after the first one completed. This includes a size limit that prevents the host from returning an HTTP status, leaving collector acceptance unknown. The sink answers the delivery as failed and core retries or drops the batch by its own policy.",
+    "action": "Check the collector's reachability from the busbar host and the configured `url`. The line names the error. For a size limit, check the request and response sizes. The response body limit is 64 KiB.",
     "since": "1.6.0",
     "retired": false
   },
@@ -60,7 +60,7 @@
     "plugin": "busbar-export-otlp",
     "slug": "otlp-collector-warning",
     "title": "OTLP collector feedback needs attention",
-    "summary": "The collector accepted an OTLP export but returned a partial-success warning, or its malformed or oversized reply left partial-success details unavailable. An unreadable reply does not establish how many spans were accepted or rejected.",
+    "summary": "The collector returned a 2xx status with a partial-success warning or an unreadable reply. With an unreadable reply, partial-success details are unavailable and the numbers of accepted and rejected spans are unknown.",
     "action": "Read the warning and check the collector's response format and health. If it reports a partial-success message, fix what it warns about, such as span age or attributes.",
     "since": "1.6.0",
     "retired": false

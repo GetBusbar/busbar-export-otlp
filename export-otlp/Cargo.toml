@@ -24,9 +24,10 @@ sonic-rs = { workspace = true }
 url = { workspace = true }
 # The userinfo's standard base64 (RFC 7617 Basic).
 base64 = { workspace = true }
-# The OTLP request's protobuf encoding (the fleet's protobuf library; its derive writes the eleven
-# messages this sink sends).
+# The fleet's protobuf library decodes the collector's response.
 prost = { workspace = true, features = ["derive"] }
+# The fleet's HTTP-date parser decodes Retry-After dates.
+httpdate = { workspace = true }
 
 [dev-dependencies]
 # The plugin test facade (SDK safe test host): the one busbar dev-dependency (IF §15 rule 1b).
@@ -47,3 +48,9 @@ tar = { workspace = true }
 
 [lints]
 workspace = true
+
+# A CLI for the collector harness, sharing the independently derived oracle with the
+# ordinary library tests. An example can use dev-dependencies without widening the plugin.
+[[example]]
+name = "otlp-check"
+path = "../testing/otlp-conformance/check_main.rs"

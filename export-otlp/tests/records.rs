@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use busbar_export_otlp::PLUGIN;
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::need::egress;
 use busbar_plugin_test::fake_needs::{FakeNeeds, FetchNeed};
 use busbar_plugin_test::suites::harness::Harness;
-use busbar_plugin_test::CallCx;
+use busbar_plugin_test::{CallCx, PortError};
 
 /// The operator's URL: userinfo (it leaves the URL as `Authorization: Basic`).
 const OPERATOR_URL: &str = "https://user:pass@collector.example:4318/v1/traces";
@@ -44,6 +46,7 @@ struct Posted {
     url: String,
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
+    max_body: u64,
 }
 
 fn read(request: FetchNeed<'_>) -> Posted {
@@ -58,6 +61,7 @@ fn read(request: FetchNeed<'_>) -> Posted {
             })
             .collect(),
         body: request.body.to_vec(),
+        max_body: request.max_body,
     }
 }
 
@@ -107,6 +111,7 @@ fn pinned(posted: &Posted) {
         ]
     );
     assert_eq!(hex(&posted.body), PINNED_REQUEST_HEX);
+    assert_eq!(posted.max_body, 64 * 1024);
 }
 
 /// PIN: a batch of several records with no newline in a value makes exactly this one request.
@@ -139,4 +144,30 @@ fn records_with_newlines_are_accepted_as_that_many_lines() {
     let text = format!("{:?}", answer.expect("delivered"));
     assert!(text.contains("accepted: 3"), "{text}");
     assert_eq!(h.seen().len(), 1, "one FETCH for the batch");
+}
+
+/// A first host refusal disables the instance, and the next batch fails without a FETCH.
+#[test]
+fn a_denied_collector_is_not_fetched_again() {
+    let mut needs = FakeNeeds::new();
+    needs.deny(POSTED_URL);
+    let h = Harness::admit(&PLUGIN, needs).expect("the image is admitted");
+    let port = h.open_export("records", &operator()).expect("opens");
+    let line = span(1);
+    for attempt in [1, 2] {
+        let answer = h.block_on(port.deliver(cx(), STREAM_TRACES, 1, attempt, &[line.as_bytes()]));
+        assert!(
+            matches!(
+                &answer,
+                Err(PortError::Refused { code: refused::R_DENIED, error: Some(error), .. })
+                    if error.number == 7140
+            ),
+            "{answer:?}"
+        );
+    }
+    let seen = h.seen();
+    assert_eq!(seen.len(), 1, "only the first delivery reaches FETCH");
+    assert_eq!(seen[0].op, "fetch");
+    assert_eq!(seen[0].dest, POSTED_URL);
+    assert_eq!(seen[0].egress, egress::LOOPBACK_ALLOWED);
 }

@@ -11,14 +11,15 @@
 //!   older settings shape and no data, so `open` converts nothing and `settled` writes nothing.
 //! * `deliver` — the batch's spans as one OTLP request, sent as one FETCH Need; the answer is `ACK` of
 //!   every line of the batch (a skipped record is logged, never retried) with no `CUSTODY` (an OTLP
-//!   2xx is ACCEPTED), or a [`Fail`] core retries or drops by its own policy. The host's first answer
-//!   settles the run: carried, `OTLP tracing enabled`; refused by the connector, `…; disabling OTLP
-//!   trace export`, and every later batch is refused without a Need.
+//!   2xx is ACCEPTED), or a [`Fail`] core retries or drops by its own policy. A refusal on the first
+//!   completed FETCH disables the exporter and every later batch is refused without a Need. The first
+//!   HTTP response for an instance that stays active logs `OTLP tracing enabled`.
 //! * `render` and `confirm` — the kind's defaults (unsupported): the sink serves no route and
 //!   declares no `M_CONFIRM`.
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::UNIX_EPOCH;
 
 use busbar_plugin_abi::export::{self, Ack};
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
@@ -66,6 +67,10 @@ const MESSAGE_CAP: usize = 256;
 const METHOD: &str = "POST";
 const CONTENT_TYPE_FIELD: &str = "content-type";
 const AUTHORIZATION_FIELD: &str = "authorization";
+const RETRY_AFTER_FIELD: &str = "retry-after";
+
+/// The longest HTTP-date has a full weekday name (e.g. Wednesday) in the obsolete RFC 850 form.
+const MAX_HTTP_DATE_LEN: usize = 33;
 
 /// One line this sink writes to the instance's own log (`Host::log_error`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +142,8 @@ impl Endpoint {
                 0,
                 format!(
                     "endpoint={shown} OTLP url's userinfo cannot be an Authorization: Basic \
-                     credential (its username holds a `:`); exports go without it"
+                     credential (Basic forbids a colon in the username and ASCII control \
+                     characters in either field); exports go without it"
                 ),
             ));
         }
@@ -199,17 +205,18 @@ pub(crate) struct Settled {
     pub(crate) answer: Result<(), Fail>,
 }
 
-/// One opened instance: its endpoint and whether the host's first answer admitted it.
+/// One opened instance: its endpoint and the state of its admission.
 pub struct Otlp {
     endpoint: Endpoint,
-    /// Whether this instance takes spans: [`UNSETTLED`] until the host's first answer makes it
-    /// [`ADMITTED`] or [`REFUSED`].
+    /// The first completed FETCH ends [`UNSETTLED`]. A refusal moves to [`REFUSED`]. Other
+    /// errors move to [`TRANSIENT`] until a response puts the instance in [`ADMITTED`].
     admitted: AtomicU8,
 }
 
 const UNSETTLED: u8 = 0;
 const ADMITTED: u8 = 1;
 const REFUSED: u8 = 2;
+const TRANSIENT: u8 = 3;
 
 impl Otlp {
     pub(crate) fn new(endpoint: Endpoint) -> Self {
@@ -227,11 +234,9 @@ impl Otlp {
 
     /// Settles an unsettled instance as `verdict`; whether this call was the one that did.
     fn settled_as(&self, verdict: u8) -> bool {
-        self.admitted.load(Ordering::Relaxed) == UNSETTLED
-            && self
-                .admitted
-                .compare_exchange(UNSETTLED, verdict, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
+        self.admitted
+            .compare_exchange(UNSETTLED, verdict, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// The answer a refused instance gives every batch.
@@ -243,14 +248,18 @@ impl Otlp {
         .with_error(DISABLED)
     }
 
-    /// What became of one export: the first answer the host gives settles whether this instance takes
-    /// spans (the line a rollout check greps for, or the refusal and that export is disabled); a
-    /// non-2xx or failed export is a `Fail` core retries or drops by its policy, logged at warn.
-    pub(crate) fn settle(&self, result: &Result<Fetched, NeedErr>) -> Settled {
+    /// What became of one export: the first FETCH can disable the instance and the first HTTP
+    /// response for an active instance logs that tracing is enabled. A non-2xx or failed export
+    /// is a `Fail` core retries or drops by its policy, logged at warn.
+    fn settle_with_clock(
+        &self,
+        result: Result<Fetched, NeedErr>,
+        now_s: impl FnOnce() -> u64,
+    ) -> Settled {
         let shown = self.endpoint.shown.as_str();
         let secrets = self.endpoint.secrets.as_slice();
         let mut notes = Vec::new();
-        match result {
+        match &result {
             Err(error @ NeedErr::Denied) if self.settled_as(REFUSED) => {
                 notes.push(Note::new(
                     level::ERROR,
@@ -265,12 +274,24 @@ impl Otlp {
                     answer: Err(Self::disabled()),
                 };
             }
-            Ok(_) if self.settled_as(ADMITTED) => notes.push(Note::new(
-                level::INFO,
-                0,
-                format!("endpoint={shown} OTLP tracing enabled"),
-            )),
-            _ => {}
+            Ok(_) => {
+                // Either the first response or the first response after an error enables tracing.
+                let first_response =
+                    self.admitted
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                            matches!(state, UNSETTLED | TRANSIENT).then_some(ADMITTED)
+                        });
+                if first_response.is_ok() {
+                    notes.push(Note::new(
+                        level::INFO,
+                        0,
+                        format!("endpoint={shown} OTLP tracing enabled"),
+                    ));
+                }
+            }
+            Err(_) => {
+                self.settled_as(TRANSIENT);
+            }
         }
         let answer = match result {
             Ok(reply) if (200..300).contains(&reply.status) => {
@@ -286,12 +307,16 @@ impl Otlp {
                         reply.status
                     ),
                 ));
-                Err(Fail::failed_because(
+                let mut fail = Fail::failed_because(
                     failed::F_UPSTREAM,
                     "the OTLP collector answered a non-2xx status",
                 )
                 .with_fact(fact::FACT_BACKEND_STATUS, u64::from(reply.status))
-                .with_error(NON_2XX))
+                .with_error(NON_2XX);
+                if let Some(seconds) = retry_after(&reply, now_s) {
+                    fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, seconds);
+                }
+                Err(fail)
             }
             Err(error) => {
                 notes.push(Note::new(
@@ -299,7 +324,7 @@ impl Otlp {
                     TRANSPORT_FAILURE,
                     format!(
                         "endpoint={shown} error={:?} OTLP span export {}",
-                        need_text(*error),
+                        need_text(error),
                         if matches!(error, NeedErr::Denied) {
                             "was refused"
                         } else {
@@ -307,17 +332,59 @@ impl Otlp {
                         }
                     ),
                 ));
-                Err(Fail::from(*error).with_error(TRANSPORT_FAILURE))
+                Err(Fail::from(error).with_error(TRANSPORT_FAILURE))
             }
         };
         Settled { notes, answer }
     }
 }
 
+/// A single Retry-After field on a throttled response is a delay hint for core's retry policy.
+fn retry_after(reply: &Fetched, now_s: impl FnOnce() -> u64) -> Option<u64> {
+    if !matches!(reply.status, 429 | 503) {
+        return None;
+    }
+    let mut fields = reply
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(RETRY_AFTER_FIELD));
+    let (_, value) = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+
+    let value = std::str::from_utf8(value).ok()?.trim_matches([' ', '\t']);
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok();
+    }
+    if value.len() > MAX_HTTP_DATE_LEN
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    {
+        return None;
+    }
+    // httpdate leaves the space after an RFC 850 two-digit year unchecked.
+    if value
+        .split_once(',')
+        .is_some_and(|(weekday, date)| weekday.len() > 3 && date.as_bytes().get(10) != Some(&b' '))
+    {
+        return None;
+    }
+    let date_s = httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let now_s = now_s();
+    // The host clock returns zero when it cannot supply a timestamp.
+    (now_s != 0).then_some(date_s.saturating_sub(now_s))
+}
+
 /// The lines a delivered 2xx's reply writes: a `partial_success` the collector reported (a rejection,
 /// a warning, a negative count), or a reply that is not a valid protobuf response.
-fn partial_success(shown: &str, secrets: &[SecureVec], reply: &Fetched, notes: &mut Vec<Note>) {
-    let partial = match proto::collector_response(&reply.body) {
+fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched, notes: &mut Vec<Note>) {
+    let partial = match proto::collector_response(reply.body) {
         Ok(partial) => partial,
         Err(decode) => {
             notes.push(Note::new(
@@ -335,8 +402,15 @@ fn partial_success(shown: &str, secrets: &[SecureVec], reply: &Fetched, notes: &
     let Some((rejected_spans, message)) = partial else {
         return;
     };
-    let message = String::from_utf8_lossy(&message);
-    let message = scrub(&message, secrets);
+    let lossy;
+    let message = match std::str::from_utf8(&message) {
+        Ok(text) => text,
+        Err(_) => {
+            lossy = crate::userinfo::lossy_text(&message);
+            crate::userinfo::text(&lossy)
+        }
+    };
+    let message = scrub(message, secrets);
     let message = capped(&message);
     let text = if rejected_spans < 0 {
         (
@@ -375,9 +449,22 @@ fn capped(text: &str) -> Cow<'_, str> {
 /// lines the batch held, and the lines skipping a record writes (one per kind of skip and batch,
 /// `records` the lines it skipped, so a bad batch cannot flood the log).
 pub(crate) struct Batched {
-    pub(crate) body: Option<prost::bytes::Bytes>,
+    pub(crate) body: Option<Vec<u8>>,
     pub(crate) lines: u64,
     pub(crate) notes: Vec<Note>,
+}
+
+impl Batched {
+    /// The count on the call must match the number of records, including blank records.
+    fn validate_count(self, stated: u32) -> Result<Self, Unreadable> {
+        if self.lines != u64::from(stated) {
+            return Err(Unreadable::Count {
+                stated,
+                found: self.lines,
+            });
+        }
+        Ok(self)
+    }
 }
 
 /// Why a delivered batch cannot be read.
@@ -468,7 +555,7 @@ pub(crate) fn batch_body(batch: &[u8]) -> Result<Batched, Unreadable> {
 }
 
 /// The settings as [`OtlpSettings`], or the one refusal `check` and `open` both give: serde's words,
-/// a url that is not `http://` or `https://`, or an ambiguous credential-bearing url.
+/// a non-object bag, a non-HTTP(S) URL, or an ambiguous credential-bearing URL.
 pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
     let settings = OtlpSettings::parse(bag).map_err(|error| {
         Fail::refused_because(
@@ -476,21 +563,33 @@ pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
             format!("settings: {}", crate::config::words(&error)),
         )
     })?;
-    let parsed = crate::ParsedUrl::parse(&settings.url).ok();
-    if let Some(refusal) = crate::ambiguous_url(&settings.url, parsed.as_deref()) {
+    // A Serde struct may also deserialize positionally. Its settings schema requires an object.
+    if bag.trim_ascii_start().starts_with(b"[") {
+        return Err(Fail::refused_because(
+            refused::R_CONFIG,
+            "settings: expected a JSON object",
+        ));
+    }
+    if let Some(refusal) = crate::ambiguous_url(&settings.url) {
         return Err(Fail::refused_because(refused::R_CONFIG, refusal));
     }
-    let http = parsed.is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
-    if !http {
-        return Err(Fail::refused_because(
+    match crate::parsed_url(&settings.url) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Ok(settings),
+        Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => Err(Fail::refused_because(
             refused::R_CONFIG,
             format!(
                 "settings: url `{}` must be an http:// or https:// URL",
                 log_target(&settings.url)
             ),
-        ));
+        )),
+        Err(error) => Err(Fail::refused_because(
+            refused::R_CONFIG,
+            format!(
+                "settings: url `{}` could not be parsed: {error}",
+                log_target(&settings.url)
+            ),
+        )),
     }
-    Ok(settings)
 }
 
 /// `ACK{accepted}`: the first `accepted` lines of the batch are the sink's. No `CUSTODY`: an OTLP 2xx is
@@ -511,10 +610,12 @@ impl Open for Otlp {
         Ok(Self::new(endpoint))
     }
 
-    fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+    fn check(h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        let _ = h;
         let settings = parsed(config)?;
-        let (endpoint, _) = Endpoint::of(&settings);
-        ends.fetch(&endpoint.collector, egress::LOOPBACK_ALLOWED);
+        let (mut collector, _) = split_credentials(&settings.url);
+        ends.fetch(&collector, egress::LOOPBACK_ALLOWED);
+        crate::owners::wipe(&mut collector);
         Ok(())
     }
 
@@ -533,13 +634,14 @@ impl Export for Otlp {
         &self,
         h: &'static Host,
         stream: u32,
-        _delivery: u64,
-        _attempt: u32,
+        delivery: u64,
+        attempt: u32,
         lines: u32,
         batch: ChainBytes,
     ) -> Result<Reply, Fail> {
         // The sink keeps no per-line key and does not retry (core owns both): `delivery` and `attempt`
         // name a line set an OTLP collector has no idempotency key for.
+        let _ = (delivery, attempt);
         if stream != export::STREAM_TRACES {
             return Err(Fail::refused_because(
                 refused::R_INVALID,
@@ -549,16 +651,9 @@ impl Export for Otlp {
         if self.refused() {
             return Err(Self::disabled());
         }
-        let batched = batch.with(batch_body).map_err(Unreadable::fail)?;
-        // The count core stated (export 4.0) and the records the batch holds are one fact said twice: a batch
-        // that disagrees with its own call is core's defect and is refused whole, before anything is sent.
-        if batched.lines != u64::from(lines) {
-            return Err(Unreadable::Count {
-                stated: lines,
-                found: batched.lines,
-            }
-            .fail());
-        }
+        let batched = batch
+            .with(|bytes| batch_body(bytes)?.validate_count(lines))
+            .map_err(Unreadable::fail)?;
         for note in &batched.notes {
             note.emit(h);
         }
@@ -577,7 +672,7 @@ impl Export for Otlp {
             egress: egress::LOOPBACK_ALLOWED,
         };
         let result = fetch(&request).await;
-        let settled = self.settle(&result);
+        let settled = self.settle_with_clock(result, || h.now_s());
         for note in &settled.notes {
             note.emit(h);
         }

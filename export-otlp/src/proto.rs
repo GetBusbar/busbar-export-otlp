@@ -2,11 +2,10 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! ONE `traces` BATCH → ONE OTLP/HTTP protobuf `ExportTraceServiceRequest`
-//! (`opentelemetry/proto/collector/trace/v1/trace_service.proto`, OTLP 1.x), encoded by `prost`
-//! over the messages it takes, declared here with their `.proto` field numbers. Not through
-//! `opentelemetry-proto`, which would link the OpenTelemetry SDK into the shipped plugin; its
-//! generated types stay the suite's oracle. One resource (`service.name = busbar`), one scope
-//! (`busbar`), one `Span` per record in batch order, from the record's projected fields.
+//! (`opentelemetry/proto/collector/trace/v1/trace_service.proto`, OTLP 1.x). The encoder writes
+//! protobuf fields using the `.proto` field numbers. The generated `opentelemetry-proto` types
+//! provide an independent reference for the tests. The request carries one resource
+//! (`service.name = busbar`), one scope (`busbar`) and one `Span` per record in batch order.
 //! When a record carries a `span` object, `full_span` maps its nanosecond timestamps,
 //! events, status and typed attributes instead of the projected-field path.
 //!
@@ -14,8 +13,8 @@
 //! in tag order with each proto3 default left out, which is the byte layout `prost`'s derive writes
 //! for these messages. Only the collector's reply is decoded with `prost`.
 
-use prost::bytes::{Buf, Bytes};
-use prost::Message as _;
+use busbar_plugin_abi::secure::SecureVec;
+use prost::{bytes::Bytes, Message as _};
 
 use crate::doc::{Children, Doc, Kind, V};
 
@@ -23,13 +22,9 @@ use crate::doc::{Children, Doc, Kind, V};
 const RESOURCE: &[u8] = b"\x0a\x1a\x0a\x18\x0a\x0cservice.name\x12\x08\x0a\x06busbar";
 /// `ScopeSpans.scope`, encoded: the instrumentation scope named `busbar`.
 const SCOPE: &[u8] = b"\x0a\x08\x0a\x06busbar";
-/// Maximum width of a protobuf u64 varint (seven payload bits per byte).
-const MAX_VARINT_BYTES: usize = 10;
-/// Maximum decimal width of a u64 attribute encoded as a string.
-const MAX_U64_DECIMAL_DIGITS: usize = 20;
 /// The room a request's head takes at most: [`RESOURCE`], [`SCOPE`] and the tag and length of the
 /// two messages that hold them.
-const HEAD_ROOM: usize = RESOURCE.len() + SCOPE.len() + 2 * (1 + MAX_VARINT_BYTES);
+const HEAD_ROOM: usize = RESOURCE.len() + SCOPE.len() + 2 * (1 + 10);
 /// A producer-contributed attribute is the member `attr.<key>` of the export kind's record; the
 /// span attribute is named `<key>`. A count of a declared unit (`usage.<class>`) is kept whole.
 const ATTR_PREFIX: &str = "attr.";
@@ -147,19 +142,25 @@ struct ExportTracePartialSuccess {
     rejected_spans: i64,
     /// A proto `string`, read as bytes (same wire type) so a message that is not UTF-8 cannot fail
     /// the decode and lose the rejected count.
-    #[prost(bytes = "vec", tag = "2")]
-    error_message: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "2")]
+    error_message: Bytes,
 }
 
 /// What a collector's 2xx body says it rejected: `Ok(Some((rejected_spans, error_message)))` when
 /// its `partial_success` states a rejected count other than zero (a negative one included, which no
-/// well-formed reply states) or carries a message (its bytes, to be read lossily as text),
+/// well-formed reply states) or carries a message (a view of the guarded reply body),
 /// `Ok(None)` for an empty body or a fully accepted batch, and the decode error for a body that is
 /// no `ExportTraceServiceResponse`: a malformed reply is never taken as a fully accepted batch.
 pub(crate) fn collector_response(
-    body: &[u8],
-) -> Result<Option<(i64, Vec<u8>)>, prost::DecodeError> {
-    let Some(partial) = ExportTraceServiceResponse::decode(body)?.partial_success else {
+    body: SecureVec,
+) -> Result<Option<(i64, Bytes)>, prost::DecodeError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    // Passing concrete Bytes lets prost keep the field as a view of the original SecureVec.
+    let Some(partial) =
+        ExportTraceServiceResponse::decode(Bytes::from_owner(body))?.partial_success
+    else {
         return Ok(None);
     };
     Ok(
@@ -189,8 +190,11 @@ pub(crate) struct Batch {
 impl Batch {
     /// Takes one line of the batch: its span is written to the request when it has one.
     pub(crate) fn push_line(&mut self, line: &[u8]) -> Line {
-        let Some(record) = self.doc.parse(line) else {
+        if !self.doc.parse(line) {
             return Line::NotJson;
+        }
+        let Some(record) = self.doc.root() else {
+            return Line::NoIdentity;
         };
         if self.out.is_empty() {
             self.out.resize(HEAD_ROOM, 0);
@@ -204,7 +208,7 @@ impl Batch {
 
     /// The encoded `ExportTraceServiceRequest` carrying the spans taken, in order, or `None` when
     /// there are none: one resource (`service.name = busbar`), one scope (`busbar`), the spans.
-    pub(crate) fn finish(self) -> Option<Bytes> {
+    pub(crate) fn finish(self) -> Option<Vec<u8>> {
         let mut out = self.out;
         if out.len() <= HEAD_ROOM {
             return None;
@@ -216,17 +220,15 @@ impl Batch {
         from = frame_before(&mut out, from, fld::SECOND);
         out[from - RESOURCE.len()..from].copy_from_slice(RESOURCE);
         from = frame_before(&mut out, from - RESOURCE.len(), fld::FIRST);
-        // Expose the request at its offset without shifting the entire batch.
-        let mut body = Bytes::from(out);
-        body.advance(from);
-        Some(body)
+        out.drain(..from);
+        Some(out)
     }
 }
 
 /// The tag and length of the message `field` whose body is `out[at..]`, written to end at `at`;
 /// where they start.
 fn frame_before(out: &mut [u8], at: usize, field: u32) -> usize {
-    let mut digits = [0u8; MAX_VARINT_BYTES];
+    let mut digits = [0u8; 10];
     let width = varint_digits((out.len() - at) as u64, &mut digits);
     out[at - width..at].copy_from_slice(&digits[..width]);
     out[at - width - 1] = (field << 3 | WIRE_LEN) as u8;
@@ -250,36 +252,18 @@ struct Ids {
     parent: Option<[u8; RECORD_ID_BYTES]>,
 }
 
-/// Read the common span head and visit the format-specific fields in the same pass.
-/// Repeated fields keep their final value.
-fn read_head<'d>(source: V<'d>, mut other: impl FnMut(&'d str, V<'d>)) -> Option<(Ids, &'d str)> {
-    if !source.is_object() {
-        return None;
-    }
-    let (mut trace_id, mut span_id, mut parent_id) = (None, None, None);
-    let mut name = "";
-    for member in source.children() {
-        match member.key() {
-            field::TRACE_ID => trace_id = Some(member),
-            field::SPAN_ID => span_id = Some(member),
-            field::PARENT_SPAN_ID => parent_id = Some(member),
-            field::NAME => name = member.as_str().unwrap_or_default(),
-            key => other(key, member),
-        }
-    }
-    let trace_id = id(trace_id?)?;
-    let span = id(span_id?)?;
-    let parent = parent_id.and_then(id);
+/// The ids `source` states; `None` when it has no usable trace or span id.
+fn ids(source: V<'_>) -> Option<Ids> {
+    let trace_id = id(source.get(field::TRACE_ID)?)?;
+    let span = id(source.get(field::SPAN_ID)?)?;
+    let parent = source.get(field::PARENT_SPAN_ID).and_then(id);
     let mut trace = [0u8; TRACE_ID_BYTES];
     trace[TRACE_ID_BYTES - RECORD_ID_BYTES..].copy_from_slice(&trace_id);
-    Some((
-        Ids {
-            trace,
-            span,
-            parent,
-        },
-        name,
-    ))
+    Some(Ids {
+        trace,
+        span,
+        parent,
+    })
 }
 
 /// The span's ids and `SPAN_KIND_INTERNAL`, in field order around its name.
@@ -297,51 +281,22 @@ fn head(out: &mut Vec<u8>, ids: &Ids, name: &str) {
 /// The span of a record's projected fields: its name, start and duration, and whichever of
 /// attribute (every member that is not [`SPAN_OWN`]) it carries.
 fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
-    let (mut start_us, mut duration_us) = (0, 0);
-    let mut previous_attribute = None;
-    let mut attributes_ordered = true;
-    let mut repeated_attribute = false;
-    let Some((ids, name)) = read_head(record, |key, value| match key {
-        field::START => start_us = value.as_u64().unwrap_or_default(),
-        field::DURATION_US => duration_us = value.as_u64().unwrap_or_default(),
-        SPAN_MEMBER => {}
-        _ if attributes_ordered => {
-            if let Some(previous) = previous_attribute {
-                match key.cmp(previous) {
-                    std::cmp::Ordering::Less => attributes_ordered = false,
-                    std::cmp::Ordering::Equal => repeated_attribute = true,
-                    std::cmp::Ordering::Greater => {}
-                }
-            }
-            previous_attribute = Some(key);
-        }
-        _ => {}
-    }) else {
+    let Some(ids) = ids(record) else {
         return false;
     };
-    let start = start_us.saturating_mul(NANOS_PER_MICROSECOND);
-    let end = start.saturating_add(duration_us.saturating_mul(NANOS_PER_MICROSECOND));
+    let start = nanos(record, field::START).saturating_mul(NANOS_PER_MICROSECOND);
+    let end = start
+        .saturating_add(nanos(record, field::DURATION_US).saturating_mul(NANOS_PER_MICROSECOND));
+    let name = text(record, field::NAME);
     nested(out, fld::SECOND, |span| {
         head(span, &ids, name);
         fixed64_field(span, fld::START, start);
         fixed64_field(span, fld::END, end);
-        let mut members = record.children();
-        while let Some(member) = members.next() {
+        for member in record.children() {
             let key = member.key();
-            if member.is_null() || SPAN_OWN.contains(&key) {
-                continue;
-            }
-            // A later member with the same key supersedes this one, even when it is null.
-            let mut later = members;
-            let superseded = if attributes_ordered {
-                repeated_attribute
-                    && later
-                        .find(|other| !SPAN_OWN.contains(&other.key()))
-                        .is_some_and(|other| other.key() == key)
-            } else {
-                later.any(|other| other.key() == key)
-            };
-            if !superseded {
+            // A key the line repeats is its last member, once.
+            let last = record.get(key).is_some_and(|v| v.index() == member.index());
+            if last && !member.is_null() && !SPAN_OWN.contains(&key) {
                 attribute(
                     span,
                     fld::ATTRIBUTES,
@@ -359,28 +314,24 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
 /// (each its time, name and attributes), and its status (an error with its message; unset the
 /// empty status), whatever `fields:` selected.
 fn full_span(out: &mut Vec<u8>, full: V<'_>) -> bool {
-    let (mut start, mut end) = (0, 0);
-    let (mut attributes, mut events, mut status) = (None, None, None);
-    let Some((ids, name)) = read_head(full, |key, value| match key {
-        span_record::START_NS => start = value.as_u64().unwrap_or_default(),
-        span_record::END_NS => end = value.as_u64().unwrap_or_default(),
-        span_record::ATTRIBUTES => attributes = Some(value),
-        span_record::EVENTS => events = value.array(),
-        span_record::STATUS => status = Some(value),
-        _ => {}
-    }) else {
+    let Some(ids) = ids(full) else {
         return false;
     };
     nested(out, fld::SECOND, |span| {
-        head(span, &ids, name);
-        fixed64_field(span, fld::START, start);
-        fixed64_field(span, fld::END, end);
-        key_values(span, fld::ATTRIBUTES, attributes);
-        if let Some(events) = events {
+        head(span, &ids, text(full, field::NAME));
+        fixed64_field(span, fld::START, nanos(full, span_record::START_NS));
+        fixed64_field(span, fld::END, nanos(full, span_record::END_NS));
+        key_values(span, fld::ATTRIBUTES, full.get(span_record::ATTRIBUTES));
+        if let Some(events) = full.get(span_record::EVENTS).and_then(V::array) {
             for event in events {
-                nested(span, fld::EVENTS, |body| write_event(body, event));
+                nested(span, fld::EVENTS, |body| {
+                    fixed64_field(body, fld::FIRST, nanos(event, span_record::TIME_NS));
+                    string_field(body, fld::SECOND, text(event, field::NAME));
+                    key_values(body, fld::THIRD, event.get(span_record::ATTRIBUTES));
+                });
             }
         }
+        let status = full.get(span_record::STATUS);
         let error = status
             .and_then(|status| status.get(span_record::CODE))
             .and_then(V::as_str)
@@ -405,31 +356,16 @@ fn text<'d>(source: V<'d>, key: &str) -> &'d str {
     source.get(key).and_then(V::as_str).unwrap_or_default()
 }
 
-/// Write an event in wire order after one pass over its members.
-fn write_event(out: &mut Vec<u8>, event: V<'_>) {
-    if !event.is_object() {
-        return;
-    }
-    let (mut time, mut name, mut attributes) = (0, "", None);
-    for member in event.children() {
-        match member.key() {
-            span_record::TIME_NS => time = member.as_u64().unwrap_or_default(),
-            field::NAME => name = member.as_str().unwrap_or_default(),
-            span_record::ATTRIBUTES => attributes = Some(member),
-            _ => {}
-        }
-    }
-    fixed64_field(out, fld::FIRST, time);
-    string_field(out, fld::SECOND, name);
-    key_values(out, fld::THIRD, attributes);
+/// `source`'s member `key` as an unsigned number; zero when it is absent or none.
+fn nanos(source: V<'_>, key: &str) -> u64 {
+    source.get(key).and_then(V::as_u64).unwrap_or_default()
 }
 
 /// A record's trace or span id — 16 hex digits — as its 8 big-endian bytes; `None` when it is not
 /// one, or is zero (the invalid id in OTLP).
 fn id(value: V<'_>) -> Option<[u8; RECORD_ID_BYTES]> {
     let text = value.as_str()?;
-    // The radix parser checks the digits but accepts a leading '+', which the record forbids.
-    if text.len() != RECORD_ID_HEX_DIGITS || text.starts_with('+') {
+    if text.len() != RECORD_ID_HEX_DIGITS || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let n = u64::from_str_radix(text, HEX_RADIX)
@@ -544,64 +480,6 @@ fn names_taken(items: Children<'_>, name: &Name<'_>) -> bool {
     false
 }
 
-/// One bit per key hash. A clear bit rules out a collision; a set bit requires a key comparison.
-fn key_bit(key: &str) -> (usize, u64) {
-    let hash = key
-        .bytes()
-        .fold(0u8, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte));
-    (usize::from(hash >> 6), 1u64 << (hash & 63))
-}
-
-/// The qualified keys that could reserve a generated attribute name. Keep only a fixed-size
-/// filter; a possible collision is checked against the actual list.
-#[derive(Default)]
-struct ReservedNames {
-    bare: [u64; 4],
-    originals: bool,
-}
-
-impl ReservedNames {
-    fn from_items(items: Children<'_>) -> Self {
-        let mut reserved = Self::default();
-        for item in items {
-            let Some((key, _)) = entry(item) else {
-                continue;
-            };
-            if let Some(bare) = key.strip_prefix(BUSBAR_NAMESPACE) {
-                if !bare.contains('.') {
-                    let (word, bit) = key_bit(bare);
-                    reserved.bare[word] |= bit;
-                } else if key.starts_with(ORIGINAL_NAMESPACE) {
-                    reserved.originals = true;
-                }
-            }
-        }
-        reserved
-    }
-
-    /// The next unused suffix at or after `from`, skipping the first `skip` available ones.
-    fn free_suffix(
-        &self,
-        items: Children<'_>,
-        key: &str,
-        mut from: usize,
-        mut skip: usize,
-    ) -> usize {
-        if !self.originals {
-            return from + skip;
-        }
-        loop {
-            if !names_taken(items, &Name::Original(key, from)) {
-                if skip == 0 {
-                    return from;
-                }
-                skip -= 1;
-            }
-            from += 1;
-        }
-    }
-}
-
 /// `[{key, value}, …]` as `KeyValue` messages of `field`, in order. A caller can supply both `pool`
 /// and `busbar.pool`: never merge or overwrite them, the later bare one goes to its reversibly hex
 /// encoded name, taking `.original` until the name is free.
@@ -609,9 +487,11 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
     let Some(items) = list.and_then(V::array) else {
         return;
     };
-    let mut reserved = None;
-    // Qualified and skipped entries do not consume any suffix of a bare key.
-    let mut previous_bare = None;
+    // A bare name's `busbar.` and `busbar.original.` names can be taken only by a key of the list
+    // that is in Busbar's namespace already; a list with none (the usual one) is not searched.
+    let mut all = items;
+    let namespaced =
+        all.any(|item| entry(item).is_some_and(|(key, _)| key.starts_with(BUSBAR_NAMESPACE)));
     // The bare keys met so far, each as one bit by a one-byte hash: a key whose bit is clear has no
     // earlier namesake, so only a key whose bit is set is looked for among the entries before it.
     let mut met = [0u64; 4];
@@ -625,36 +505,40 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
         }
         // The names already given out are every qualified key of the list, and what each earlier
         // entry took: its bare name when nothing held it, else its `original` name.
-        let reserved = reserved.get_or_insert_with(|| ReservedNames::from_items(items));
-        let (from, skip) = match previous_bare {
-            Some((previous, next_suffix)) if previous == key => (next_suffix, 0),
-            _ => {
-                let (word, bit) = key_bit(key);
-                let mut earlier = 0;
-                if met[word] & bit != 0 {
-                    for before in items {
-                        if before.index() == item.index() {
-                            break;
-                        }
-                        if entry(before).is_some_and(|(taken, _)| taken == key) {
-                            earlier += 1;
-                        }
-                    }
+        let hash = key
+            .bytes()
+            .fold(0u8, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte));
+        let (word, bit) = (usize::from(hash >> 6), 1u64 << (hash & 63));
+        let mut earlier = 0usize;
+        if met[word] & bit != 0 {
+            for before in items {
+                if before.index() == item.index() {
+                    break;
                 }
-                met[word] |= bit;
-                let bare = Name::Busbar(key);
-                let qualified = reserved.bare[word] & bit != 0 && names_taken(items, &bare);
-                if !qualified && earlier == 0 {
-                    attribute(out, field, &bare, value);
-                    previous_bare = Some((key, 0));
-                    continue;
+                if entry(before).is_some_and(|(taken, _)| taken == key) {
+                    earlier += 1;
                 }
-                // Earlier originals used the first free suffixes, skipping qualified names.
-                (0, if qualified { earlier } else { earlier - 1 })
             }
-        };
-        let times = reserved.free_suffix(items, key, from, skip);
-        previous_bare = Some((key, times + 1));
+        }
+        met[word] |= bit;
+        let bare = Name::Busbar(key);
+        let qualified = namespaced && names_taken(items, &bare);
+        if !qualified && earlier == 0 {
+            attribute(out, field, &bare, value);
+            continue;
+        }
+        // The entries before this one that went to an `original` name took its first free names.
+        let mut skip = if qualified { earlier } else { earlier - 1 };
+        let mut times = 0usize;
+        loop {
+            if !(namespaced && names_taken(items, &Name::Original(key, times))) {
+                if skip == 0 {
+                    break;
+                }
+                skip -= 1;
+            }
+            times += 1;
+        }
         attribute(out, field, &Name::Original(key, times), value);
     }
 }
@@ -682,7 +566,7 @@ fn attribute(out: &mut Vec<u8>, field: u32, name: &Name<'_>, value: V<'_>) {
 fn any_value(out: &mut Vec<u8>, value: V<'_>) {
     match value.kind() {
         Kind::Null => {}
-        Kind::Str(_) => bytes_field(
+        Kind::Str => bytes_field(
             out,
             fld::FIRST,
             value.as_str().unwrap_or_default().as_bytes(),
@@ -696,7 +580,7 @@ fn any_value(out: &mut Vec<u8>, value: V<'_>) {
             varint(out, i as u64);
         }
         Kind::Big(u) => {
-            let mut digits = [0u8; MAX_U64_DECIMAL_DIGITS];
+            let mut digits = [0u8; 20];
             bytes_field(out, fld::FIRST, decimal(u, &mut digits));
         }
         Kind::Float(f) => double(out, f),
@@ -732,7 +616,7 @@ fn double(out: &mut Vec<u8>, value: f64) {
 }
 
 /// `n`'s decimal digits, written at the end of `digits`.
-fn decimal(mut n: u64, digits: &mut [u8; MAX_U64_DECIMAL_DIGITS]) -> &[u8] {
+fn decimal(mut n: u64, digits: &mut [u8; 20]) -> &[u8] {
     let mut at = digits.len();
     loop {
         at -= 1;
@@ -751,7 +635,7 @@ fn tag(out: &mut Vec<u8>, field: u32, wire: u32) {
 }
 
 /// `n` as a base-128 varint, its bytes at the start of `digits`; how many there are (one or more).
-fn varint_digits(mut n: u64, digits: &mut [u8; MAX_VARINT_BYTES]) -> usize {
+fn varint_digits(mut n: u64, digits: &mut [u8; 10]) -> usize {
     let mut len = 0;
     while n >= 0x80 {
         digits[len] = (n & 0x7f) as u8 | 0x80;
@@ -764,7 +648,7 @@ fn varint_digits(mut n: u64, digits: &mut [u8; MAX_VARINT_BYTES]) -> usize {
 
 /// `n` as a base-128 varint.
 fn varint(out: &mut Vec<u8>, n: u64) {
-    let mut digits = [0u8; MAX_VARINT_BYTES];
+    let mut digits = [0u8; 10];
     let len = varint_digits(n, &mut digits);
     out.extend_from_slice(&digits[..len]);
 }
@@ -798,12 +682,9 @@ fn nested(out: &mut Vec<u8>, field: u32, body: impl FnOnce(&mut Vec<u8>)) {
     let at = out.len();
     out.push(0);
     body(out);
-    let mut digits = [0u8; MAX_VARINT_BYTES];
+    let mut digits = [0u8; 10];
     let width = varint_digits((out.len() - at - 1) as u64, &mut digits);
-    if width > 1 {
-        let end = out.len();
-        out.resize(end + width - 1, 0);
-        out.copy_within(at + 1..end, at + width);
-    }
+    out.extend_from_slice(&digits[1..width]);
+    out[at + 1..].rotate_right(width - 1);
     out[at..at + width].copy_from_slice(&digits[..width]);
 }

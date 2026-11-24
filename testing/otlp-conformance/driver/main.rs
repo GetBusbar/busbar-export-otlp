@@ -18,7 +18,7 @@ use crate::OtlpSettings;
 
 /// The request the sink builds for the JSON lines of a batch file: each non-blank line is one record, as the host
 /// writes a delivered batch.
-fn body(batch: &[u8]) -> prost::bytes::Bytes {
+fn body(batch: &[u8]) -> Vec<u8> {
     let lines = batch
         .split(|b| *b == b'\n')
         .filter(|line| !line.iter().all(u8::is_ascii_whitespace));
