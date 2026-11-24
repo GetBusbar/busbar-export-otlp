@@ -14,6 +14,7 @@
 //! in tag order with each proto3 default left out, which is the byte layout `prost`'s derive writes
 //! for these messages. Only the collector's reply is decoded with `prost`.
 
+use prost::bytes::{Buf, Bytes};
 use prost::Message as _;
 
 use crate::doc::{Children, Doc, Kind, V};
@@ -202,7 +203,7 @@ impl Batch {
 
     /// The encoded `ExportTraceServiceRequest` carrying the spans taken, in order, or `None` when
     /// there are none: one resource (`service.name = busbar`), one scope (`busbar`), the spans.
-    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+    pub(crate) fn finish(self) -> Option<Bytes> {
         let mut out = self.out;
         if out.len() <= HEAD_ROOM {
             return None;
@@ -214,8 +215,10 @@ impl Batch {
         from = frame_before(&mut out, from, fld::SECOND);
         out[from - RESOURCE.len()..from].copy_from_slice(RESOURCE);
         from = frame_before(&mut out, from - RESOURCE.len(), fld::FIRST);
-        out.drain(..from);
-        Some(out)
+        // Expose the request at its offset without shifting the entire batch.
+        let mut body = Bytes::from(out);
+        body.advance(from);
+        Some(body)
     }
 }
 
@@ -246,18 +249,36 @@ struct Ids {
     parent: Option<[u8; RECORD_ID_BYTES]>,
 }
 
-/// The ids `source` states; `None` when it has no usable trace or span id.
-fn ids(source: V<'_>) -> Option<Ids> {
-    let trace_id = id(source.get(field::TRACE_ID)?)?;
-    let span = id(source.get(field::SPAN_ID)?)?;
-    let parent = source.get(field::PARENT_SPAN_ID).and_then(id);
+/// Read the common span head and visit the format-specific fields in the same pass.
+/// Repeated fields keep their final value.
+fn read_head<'d>(source: V<'d>, mut other: impl FnMut(&'d str, V<'d>)) -> Option<(Ids, &'d str)> {
+    if !source.is_object() {
+        return None;
+    }
+    let (mut trace_id, mut span_id, mut parent_id) = (None, None, None);
+    let mut name = "";
+    for member in source.children() {
+        match member.key() {
+            field::TRACE_ID => trace_id = Some(member),
+            field::SPAN_ID => span_id = Some(member),
+            field::PARENT_SPAN_ID => parent_id = Some(member),
+            field::NAME => name = member.as_str().unwrap_or_default(),
+            key => other(key, member),
+        }
+    }
+    let trace_id = id(trace_id?)?;
+    let span = id(span_id?)?;
+    let parent = parent_id.and_then(id);
     let mut trace = [0u8; TRACE_ID_BYTES];
     trace[TRACE_ID_BYTES - RECORD_ID_BYTES..].copy_from_slice(&trace_id);
-    Some(Ids {
-        trace,
-        span,
-        parent,
-    })
+    Some((
+        Ids {
+            trace,
+            span,
+            parent,
+        },
+        name,
+    ))
 }
 
 /// The span's ids and `SPAN_KIND_INTERNAL`, in field order around its name.
@@ -275,22 +296,29 @@ fn head(out: &mut Vec<u8>, ids: &Ids, name: &str) {
 /// The span of a record's projected fields: its name, start and duration, and whichever of
 /// attribute (every member that is not [`SPAN_OWN`]) it carries.
 fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
-    let Some(ids) = ids(record) else {
+    let (mut start_us, mut duration_us) = (0, 0);
+    let Some((ids, name)) = read_head(record, |key, value| match key {
+        field::START => start_us = value.as_u64().unwrap_or_default(),
+        field::DURATION_US => duration_us = value.as_u64().unwrap_or_default(),
+        _ => {}
+    }) else {
         return false;
     };
-    let start = nanos(record, field::START).saturating_mul(NANOS_PER_MICROSECOND);
-    let end = start
-        .saturating_add(nanos(record, field::DURATION_US).saturating_mul(NANOS_PER_MICROSECOND));
-    let name = text(record, field::NAME);
+    let start = start_us.saturating_mul(NANOS_PER_MICROSECOND);
+    let end = start.saturating_add(duration_us.saturating_mul(NANOS_PER_MICROSECOND));
     nested(out, fld::SECOND, |span| {
         head(span, &ids, name);
         fixed64_field(span, fld::START, start);
         fixed64_field(span, fld::END, end);
-        for member in record.children() {
+        let mut members = record.children();
+        while let Some(member) = members.next() {
             let key = member.key();
-            // A key the line repeats is its last member, once.
-            let last = record.get(key).is_some_and(|v| v.index() == member.index());
-            if last && !member.is_null() && !SPAN_OWN.contains(&key) {
+            if member.is_null() || SPAN_OWN.contains(&key) {
+                continue;
+            }
+            // A later member with the same key supersedes this one, even when it is null.
+            let mut later = members;
+            if !later.any(|other| other.key() == key) {
                 attribute(
                     span,
                     fld::ATTRIBUTES,
@@ -308,24 +336,28 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
 /// (each its time, name and attributes), and its status (an error with its message; unset the
 /// empty status), whatever `fields:` selected.
 fn full_span(out: &mut Vec<u8>, full: V<'_>) -> bool {
-    let Some(ids) = ids(full) else {
+    let (mut start, mut end) = (0, 0);
+    let (mut attributes, mut events, mut status) = (None, None, None);
+    let Some((ids, name)) = read_head(full, |key, value| match key {
+        span_record::START_NS => start = value.as_u64().unwrap_or_default(),
+        span_record::END_NS => end = value.as_u64().unwrap_or_default(),
+        span_record::ATTRIBUTES => attributes = Some(value),
+        span_record::EVENTS => events = value.array(),
+        span_record::STATUS => status = Some(value),
+        _ => {}
+    }) else {
         return false;
     };
     nested(out, fld::SECOND, |span| {
-        head(span, &ids, text(full, field::NAME));
-        fixed64_field(span, fld::START, nanos(full, span_record::START_NS));
-        fixed64_field(span, fld::END, nanos(full, span_record::END_NS));
-        key_values(span, fld::ATTRIBUTES, full.get(span_record::ATTRIBUTES));
-        if let Some(events) = full.get(span_record::EVENTS).and_then(V::array) {
+        head(span, &ids, name);
+        fixed64_field(span, fld::START, start);
+        fixed64_field(span, fld::END, end);
+        key_values(span, fld::ATTRIBUTES, attributes);
+        if let Some(events) = events {
             for event in events {
-                nested(span, fld::EVENTS, |body| {
-                    fixed64_field(body, fld::FIRST, nanos(event, span_record::TIME_NS));
-                    string_field(body, fld::SECOND, text(event, field::NAME));
-                    key_values(body, fld::THIRD, event.get(span_record::ATTRIBUTES));
-                });
+                nested(span, fld::EVENTS, |body| write_event(body, event));
             }
         }
-        let status = full.get(span_record::STATUS);
         let error = status
             .and_then(|status| status.get(span_record::CODE))
             .and_then(V::as_str)
@@ -350,16 +382,31 @@ fn text<'d>(source: V<'d>, key: &str) -> &'d str {
     source.get(key).and_then(V::as_str).unwrap_or_default()
 }
 
-/// `source`'s member `key` as an unsigned number; zero when it is absent or none.
-fn nanos(source: V<'_>, key: &str) -> u64 {
-    source.get(key).and_then(V::as_u64).unwrap_or_default()
+/// Write an event in wire order after one pass over its members.
+fn write_event(out: &mut Vec<u8>, event: V<'_>) {
+    if !event.is_object() {
+        return;
+    }
+    let (mut time, mut name, mut attributes) = (0, "", None);
+    for member in event.children() {
+        match member.key() {
+            span_record::TIME_NS => time = member.as_u64().unwrap_or_default(),
+            field::NAME => name = member.as_str().unwrap_or_default(),
+            span_record::ATTRIBUTES => attributes = Some(member),
+            _ => {}
+        }
+    }
+    fixed64_field(out, fld::FIRST, time);
+    string_field(out, fld::SECOND, name);
+    key_values(out, fld::THIRD, attributes);
 }
 
 /// A record's trace or span id — 16 hex digits — as its 8 big-endian bytes; `None` when it is not
 /// one, or is zero (the invalid id in OTLP).
 fn id(value: V<'_>) -> Option<[u8; RECORD_ID_BYTES]> {
     let text = value.as_str()?;
-    if text.len() != RECORD_ID_HEX_DIGITS || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // The radix parser checks the digits but accepts a leading '+', which the record forbids.
+    if text.len() != RECORD_ID_HEX_DIGITS || text.starts_with('+') {
         return None;
     }
     let n = u64::from_str_radix(text, HEX_RADIX)
@@ -678,7 +725,10 @@ fn nested(out: &mut Vec<u8>, field: u32, body: impl FnOnce(&mut Vec<u8>)) {
     body(out);
     let mut digits = [0u8; 10];
     let width = varint_digits((out.len() - at - 1) as u64, &mut digits);
-    out.extend_from_slice(&digits[1..width]);
-    out[at + 1..].rotate_right(width - 1);
+    if width > 1 {
+        let end = out.len();
+        out.resize(end + width - 1, 0);
+        out.copy_within(at + 1..end, at + width);
+    }
     out[at..at + width].copy_from_slice(&digits[..width]);
 }

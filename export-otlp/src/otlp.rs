@@ -227,9 +227,11 @@ impl Otlp {
 
     /// Settles an unsettled instance as `verdict`; whether this call was the one that did.
     fn settled_as(&self, verdict: u8) -> bool {
-        self.admitted
-            .compare_exchange(UNSETTLED, verdict, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+        self.admitted.load(Ordering::Relaxed) == UNSETTLED
+            && self
+                .admitted
+                .compare_exchange(UNSETTLED, verdict, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
     }
 
     /// The answer a refused instance gives every batch.
@@ -373,7 +375,7 @@ fn capped(text: &str) -> Cow<'_, str> {
 /// lines the batch held, and the lines skipping a record writes (one per kind of skip and batch,
 /// `records` the lines it skipped, so a bad batch cannot flood the log).
 pub(crate) struct Batched {
-    pub(crate) body: Option<Vec<u8>>,
+    pub(crate) body: Option<prost::bytes::Bytes>,
     pub(crate) lines: u64,
     pub(crate) notes: Vec<Note>,
 }
