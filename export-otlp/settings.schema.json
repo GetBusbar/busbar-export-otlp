@@ -9,7 +9,7 @@
   "properties": {
     "url": {
       "type": "string",
-      "description": "Required OTLP/HTTP traces endpoint URL (e.g. https://collector.example:4318/v1/traces). Supply the collector's full path because /v1/traces is never appended. Userinfo is removed from the URL before the host sends it and becomes an Authorization: Basic header. Literal or module reference resolved by the host before this schema is checked (the url position is a D_REF_PATH). Check and open refuse malformed, non-HTTP(S) and ambiguous credential-bearing URLs, and a userinfo no RFC 7617 Basic credential can carry (a colon in the username, an ASCII control character, or text that is not UTF-8). Destination admission belongs to the host."
+      "description": "Required OTLP/HTTP traces endpoint URL (the port is the one the URL states, else the scheme default 80 or 443; the url position is a D_ENDPOINT_PATH FETCH position) (e.g. https://collector.example:4318/v1/traces). Supply the collector's full path because /v1/traces is never appended. Userinfo is removed from the URL before the host sends it and becomes an Authorization: Basic header. Literal or module reference resolved by the host before this schema is checked (the url position is a D_REF_PATH). Check and open refuse malformed, non-HTTP(S) and ambiguous credential-bearing URLs, and a userinfo no RFC 7617 Basic credential can carry (a colon in the username, an ASCII control character, or text that is not UTF-8). Destination admission belongs to the host."
     }
   }
 }
