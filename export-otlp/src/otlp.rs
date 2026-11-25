@@ -620,6 +620,7 @@ impl Open for Otlp {
             .facts(export::FB_SPAN_RECORDS)
             .schema(SETTINGS_SCHEMA)
             .ref_path("/url")
+            .endpoint_path(busbar_plugin_abi::records::endpoint_purpose::FETCH, "/url")
             .errors(ERRORS)
             .item(export::tag::D_STREAMS, &[export::STREAM_TRACES as u8]);
     }
