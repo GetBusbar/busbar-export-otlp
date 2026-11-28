@@ -57,7 +57,6 @@ large_futures = "deny"
 
 [workspace.dependencies]
 busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "414bb36204feaa13528e6dd5e6ba3c4258804879", version = "=1.6.0-rc.2" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "414bb36204feaa13528e6dd5e6ba3c4258804879" }
 # The plugin test facade (SDK safe test host): dev-dependency only (IF §15 rule 1b).
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
