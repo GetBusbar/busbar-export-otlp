@@ -80,11 +80,13 @@ fi
 status=
 read_status=0
 read -r -t "$seconds" status <&3 || read_status=$?
-if [ "$read_status" -gt 128 ]; then
+# The result pipe is held open read-write, so a failed read is only the deadline; bash 3.2 reports it as 1,
+# newer bash as above 128.
+if [ "$read_status" -ne 0 ]; then
   echo "otlp: $shown timed out after ${seconds}s" >&2
   exit "$TIMEOUT_EXIT"
 fi
-if [ "$read_status" -ne 0 ] || [ -z "$status" ]; then
+if [ -z "$status" ]; then
   echo "command.sh: timeout must be positive whole seconds" >&2
   exit "$USAGE_EXIT"
 fi
