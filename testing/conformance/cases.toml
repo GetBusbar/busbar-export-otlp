@@ -6,6 +6,10 @@ kind = "export"
 [image]
 former_names = ["otlp"]
 
+# R131: no `unsafe` and no raw back door in test-reachable code (was tests/abi_scan.rs).
+[source]
+dir = "../.."
+
 # M_DELIVER only. D_STREAMS (0x0180) states the traces stream (STREAM_TRACES = 2); D_ERRORS (0x004C) states
 # 7140..7145 (u16, little endian).
 [describe]
@@ -41,6 +45,7 @@ text = "url"
 
 [[open]]
 name = "a username holding a colon is refused, not dropped"
+observe = { seen = [] }
 settings = { url = "https://canary%3Auser:canarypw@collector.example:4318/v1/traces" }
 expect = "config"
 code = "R_CONFIG"
@@ -48,6 +53,7 @@ text = "url"
 
 [[open]]
 name = "a username with a control character is refused"
+observe = { seen = [] }
 settings = { url = "https://canary%1Fuser:canarypw@collector.example:4318/v1/traces" }
 expect = "config"
 code = "R_CONFIG"
@@ -55,6 +61,7 @@ text = "url"
 
 [[open]]
 name = "a password with a control character is refused"
+observe = { seen = [] }
 settings = { url = "https://canaryuser:canary%7Fpw@collector.example:4318/v1/traces" }
 expect = "config"
 code = "R_CONFIG"
@@ -62,6 +69,7 @@ text = "url"
 
 [[open]]
 name = "a password with a line feed is refused"
+observe = { seen = [] }
 settings = { url = "https://canaryuser:canary%0Apw@collector.example:4318/v1/traces" }
 expect = "config"
 code = "R_CONFIG"
@@ -69,6 +77,7 @@ text = "url"
 
 [[open]]
 name = "a username that is not UTF-8 is refused"
+observe = { seen = [] }
 settings = { url = "https://canary%FFuser:canarypw@collector.example:4318/v1/traces" }
 expect = "config"
 code = "R_CONFIG"
@@ -76,6 +85,7 @@ text = "url"
 
 [[open]]
 name = "a password that is not UTF-8 is refused"
+observe = { seen = [] }
 settings = { url = "https://canaryuser:canarypw%FF@collector.example:4318/v1/traces" }
 expect = "config"
 code = "R_CONFIG"
@@ -114,3 +124,84 @@ expect = { refused = "R_CONFIG" }
 name = "an ambiguous credential url is refused"
 bag = { url = "https://tok/en@collector.example/v1/traces" }
 expect = { refused = "R_CONFIG" }
+
+# ---- deliveries (were export-otlp/tests/records.rs, through the harness) ----
+# The request three span lines make is pinned: this URL, these headers (userinfo became Basic), this body.
+
+[[deliver]]
+name = "records without a newline post this exact request"
+settings = { url = "https://user:pass@collector.example:4318/v1/traces" }
+needs.fetch = [{ method = "POST", url = "https://collector.example:4318/v1/traces", status = 200 }]
+
+[[deliver.steps]]
+stream = 2
+lines = [
+  '{"trace_id":"0000000000000001","span_id":"0000000000000001","name":"s1","start":1,"duration_us":1}',
+  '{"trace_id":"0000000000000002","span_id":"0000000000000002","name":"s2","start":1,"duration_us":1}',
+  '{"trace_id":"0000000000000003","span_id":"0000000000000003","name":"s3","start":1,"duration_us":1}',
+]
+expect = { acked = 3 }
+
+[[deliver.observe.fetches]]
+method = "POST"
+url = "https://collector.example:4318/v1/traces"
+headers = [["content-type", "application/x-protobuf"], ["authorization", "Basic dXNlcjpwYXNz"]]
+body = { hex = "0acb010a1a0a180a0c736572766963652e6e616d6512080a0662757362617212ac010a080a0662757362617212340a1000000000000000000000000000000001120800000000000000012a027331300139e80300000000000041d00700000000000012340a1000000000000000000000000000000002120800000000000000022a027332300139e80300000000000041d00700000000000012340a1000000000000000000000000000000003120800000000000000032a027333300139e80300000000000041d007000000000000" }
+
+[[deliver]]
+name = "a newline inside a record does not split it"
+settings = { url = "https://user:pass@collector.example:4318/v1/traces" }
+needs.fetch = [{ method = "POST", url = "https://collector.example:4318/v1/traces", status = 200 }]
+
+[[deliver.steps]]
+stream = 2
+lines = [
+  "{\"trace_id\":\"0000000000000001\",\n\"span_id\":\"0000000000000001\",\n\"name\":\"s1\",\n\"start\":1,\n\"duration_us\":1}",
+  "{\"trace_id\":\"0000000000000002\",\n\"span_id\":\"0000000000000002\",\n\"name\":\"s2\",\n\"start\":1,\n\"duration_us\":1}",
+  "{\"trace_id\":\"0000000000000003\",\n\"span_id\":\"0000000000000003\",\n\"name\":\"s3\",\n\"start\":1,\n\"duration_us\":1}",
+]
+expect = { acked = 3 }
+
+[[deliver.observe.fetches]]
+method = "POST"
+url = "https://collector.example:4318/v1/traces"
+headers = [["content-type", "application/x-protobuf"], ["authorization", "Basic dXNlcjpwYXNz"]]
+body = { hex = "0acb010a1a0a180a0c736572766963652e6e616d6512080a0662757362617212ac010a080a0662757362617212340a1000000000000000000000000000000001120800000000000000012a027331300139e80300000000000041d00700000000000012340a1000000000000000000000000000000002120800000000000000022a027332300139e80300000000000041d00700000000000012340a1000000000000000000000000000000003120800000000000000032a027333300139e80300000000000041d007000000000000" }
+
+[[deliver]]
+name = "a denied collector is not fetched again"
+settings = { url = "https://collector.example:4318/v1/traces" }
+needs.deny = ["collector.example"]
+observe = { seen = [{ op = "fetch", dest = "https://collector.example:4318/v1/traces" }] }
+
+[[deliver.steps]]
+stream = 2
+attempt = 1
+lines = ['{"trace_id":"0000000000000001","span_id":"0000000000000001","name":"s1","start":1,"duration_us":1}']
+expect = { refused = "R_DENIED" }
+
+[[deliver.steps]]
+stream = 2
+attempt = 2
+lines = ['{"trace_id":"0000000000000001","span_id":"0000000000000001","name":"s1","start":1,"duration_us":1}']
+expect = { refused = "R_DENIED" }
+
+[[deliver]]
+name = "a batch on another stream is refused without a fetch"
+settings = { url = "https://collector.example:4318/v1/traces" }
+observe = { seen = [] }
+
+[[deliver.steps]]
+stream = 3
+lines = ['{"trace_id":"0000000000000001","span_id":"0000000000000001","name":"s1","start":1,"duration_us":1}']
+expect = { refused = "R_INVALID" }
+
+[[deliver]]
+name = "a batch with no span is accepted without a fetch"
+settings = { url = "https://collector.example:4318/v1/traces" }
+observe = { seen = [] }
+
+[[deliver.steps]]
+stream = 2
+lines = ["not json", "{}", " "]
+expect = { acked = 3 }
