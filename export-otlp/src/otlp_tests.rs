@@ -967,7 +967,7 @@ fn records_without_a_newline_make_this_exact_request() {
 /// A newline byte inside a record is part of that one record: the same three spans, each spread over lines, make
 /// the same request.
 #[test]
-fn a_newline_inside_a_record_does_not_split_it() {
+fn spread_records_make_the_pinned_request() {
     let spans: Vec<String> = (1..=3).map(spread).collect();
     pinned(&spans);
 }
