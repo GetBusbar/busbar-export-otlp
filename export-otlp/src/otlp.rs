@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE PLUGIN: the OTLP sink on the export kind (`busbar_plugin_abi::Export`, IF §8.5), opened by
+//! THE PLUGIN: the OTLP sink on the export kind (`busbar_plugin_sdk::Export`, IF §8.5), opened by
 //! [`Open`] and exported as [`PLUGIN`].
 //!
 //! * `check` — the settings parse as [`OtlpSettings`], refusing in serde's words, for a url that is
@@ -21,15 +21,15 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::UNIX_EPOCH;
 
-use busbar_plugin_abi::export::{self, Ack};
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::need::{fetch, Fetch, Fetched, NeedErr};
-use busbar_plugin_abi::need::{egress, ChainBytes, TrustHandle};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::Export;
+use busbar_plugin_sdk::export::{self, Ack};
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::host::{level, Host, HostExt};
+use busbar_plugin_sdk::need::need::{fetch, Fetch, Fetched, NeedErr};
+use busbar_plugin_sdk::need::{egress, ChainBytes, TrustHandle};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{tag, Records, Reply, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::Export;
 
 use crate::{
     log_target, proto, scrub, secret_parts, split_credentials, OtlpSettings, CONTENT_TYPE,
@@ -620,10 +620,21 @@ impl Open for Otlp {
             .facts(export::FB_SPAN_RECORDS)
             .schema(SETTINGS_SCHEMA)
             .ref_path("/url")
-            .endpoint_path(busbar_plugin_abi::records::endpoint_purpose::FETCH, "/url")
+            .endpoint_path(busbar_plugin_sdk::records::endpoint_purpose::FETCH, "/url")
             .errors(ERRORS)
             .item(export::tag::D_STREAMS, &[export::STREAM_TRACES as u8]);
     }
+}
+
+/// Only the `traces` stream is carried; any other is REFUSED R_INVALID.
+fn carried(stream: u32) -> Result<(), Fail> {
+    if stream != export::STREAM_TRACES {
+        return Err(Fail::refused_because(
+            refused::R_INVALID,
+            "this sink carries only the traces stream",
+        ));
+    }
+    Ok(())
 }
 
 impl Export for Otlp {
@@ -639,12 +650,7 @@ impl Export for Otlp {
         // The sink keeps no per-line key and does not retry (core owns both): `delivery` and `attempt`
         // name a line set an OTLP collector has no idempotency key for.
         let _ = (delivery, attempt);
-        if stream != export::STREAM_TRACES {
-            return Err(Fail::refused_because(
-                refused::R_INVALID,
-                "this sink carries only the traces stream",
-            ));
-        }
+        carried(stream)?;
         if self.refused() {
             return Err(Self::disabled());
         }
@@ -678,7 +684,7 @@ impl Export for Otlp {
     }
 }
 
-busbar_plugin_abi::plugin!(Export, Otlp, former_names: "otlp");
+busbar_plugin_sdk::plugin!(Export, Otlp, former_names: "otlp");
 
 #[cfg(test)]
 #[path = "otlp_tests.rs"]

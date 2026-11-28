@@ -8,7 +8,7 @@
 
 use std::io::Write as _;
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use serde::Deserialize;
 use sonic_rs::error::Category;
 

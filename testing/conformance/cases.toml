@@ -1,0 +1,96 @@
+# Conformance cases for busbar-export-otlp (format busbar.conformance.cases/1), run in CI by
+# busbar-plugin-conformance against the built image. `suites.tsv` beside it is the separate third-party-suite list.
+format = "busbar.conformance.cases/1"
+kind = "export"
+
+[image]
+former_names = ["otlp"]
+
+[describe]
+name = "busbar-export-otlp"
+
+[[open]]
+name = "a collector url opens"
+settings = { url = "https://collector.example:4318/v1/traces" }
+expect = "ok"
+
+[[open]]
+name = "a url with a sendable credential opens"
+settings = { url = "https://user:p%40ss@collector.example:4318/v1/traces" }
+expect = "ok"
+
+[[open]]
+name = "a bag without a url is refused"
+settings = {}
+expect = "config"
+code = "R_CONFIG"
+text = "url"
+
+[[open]]
+name = "a username holding a colon is refused, not dropped"
+settings = { url = "https://canary%3Auser:canarypw@collector.example:4318/v1/traces" }
+expect = "config"
+code = "R_CONFIG"
+text = "url"
+
+[[open]]
+name = "a username with a control character is refused"
+settings = { url = "https://canary%1Fuser:canarypw@collector.example:4318/v1/traces" }
+expect = "config"
+code = "R_CONFIG"
+text = "url"
+
+[[open]]
+name = "a password with a control character is refused"
+settings = { url = "https://canaryuser:canary%7Fpw@collector.example:4318/v1/traces" }
+expect = "config"
+code = "R_CONFIG"
+text = "url"
+
+[[open]]
+name = "a password with a line feed is refused"
+settings = { url = "https://canaryuser:canary%0Apw@collector.example:4318/v1/traces" }
+expect = "config"
+code = "R_CONFIG"
+text = "url"
+
+[[open]]
+name = "a username that is not UTF-8 is refused"
+settings = { url = "https://canary%FFuser:canarypw@collector.example:4318/v1/traces" }
+expect = "config"
+code = "R_CONFIG"
+text = "url"
+
+[[open]]
+name = "a password that is not UTF-8 is refused"
+settings = { url = "https://canaryuser:canarypw%FF@collector.example:4318/v1/traces" }
+expect = "config"
+code = "R_CONFIG"
+text = "url"
+
+[[export]]
+name = "the export suite over a scripted FETCH"
+settings = { url = "https://collector.example:4318/v1/traces" }
+[export.needs]
+fetch = [{ method = "POST", url = "https://collector.example:4318/v1/traces", status = 200, headers = [], body = "" }]
+
+[[export]]
+name = "the export suite for a url with userinfo"
+settings = { url = "https://user:pw@collector.example:4318/v1/traces" }
+[export.needs]
+fetch = [{ method = "POST", url = "https://collector.example:4318/v1/traces", status = 200, headers = [], body = "" }]
+
+[[migrate]]
+name = "a current bag settles nothing"
+bag = { url = "https://collector.example:4318/v1/traces" }
+expect = { settled = {} }
+
+[[migrate]]
+name = "a bag without a url is refused"
+bag = {}
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "an ambiguous credential url is refused"
+bag = { url = "https://tok/en@collector.example/v1/traces" }
+expect = { refused = "R_CONFIG" }

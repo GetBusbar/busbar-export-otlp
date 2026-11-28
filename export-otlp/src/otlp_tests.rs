@@ -4,12 +4,12 @@
 //! The plugin's private pieces, tested where they are private: what each delivery answers and logs
 //! (`Otlp::settle_with_clock`), what a batch makes (`batch_body`), what a request carries
 //! (`Endpoint`) and what the settings refuse (`parsed`). The calls themselves (describe, check,
-//! open, deliver over a FETCH Need) run through the SDK's export suite in
-//! `busbar-export-otlp-plugin`'s `tests/suite.rs`.
+//! open, deliver over a FETCH Need) run through the conformance runner with
+//! `testing/conformance/cases.toml`.
 
 use super::*;
-use busbar_plugin_abi::fail::{failed, refused};
-use busbar_plugin_abi::host::level;
+use busbar_plugin_sdk::fail::{failed, refused};
+use busbar_plugin_sdk::host::level;
 
 /// An `ExportTraceServiceResponse` body carrying `partial_success`, encoded by the OpenTelemetry
 /// project's own types.
@@ -223,7 +223,7 @@ fn a_first_non_2xx_answer_enables_tracing_and_fails_delivery() {
     assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
     assert_eq!(
         fail.facts().collect::<Vec<_>>(),
-        [(busbar_plugin_abi::fail::fact::FACT_BACKEND_STATUS, 503)]
+        [(busbar_plugin_sdk::fail::fact::FACT_BACKEND_STATUS, 503)]
     );
     assert_eq!(
         settled.notes,
@@ -908,5 +908,174 @@ fn retry_after_dates_use_the_host_clock_and_saturate_at_zero() {
             .map(|seconds| (fact::FACT_RETRY_AFTER_S, seconds))
             .into_iter()
             .chain([(fact::FACT_BACKEND_STATUS, 503)])));
+    }
+}
+
+// ---- the deliveries and credential refusals the harness tests (records.rs, url_credential.rs, suite.rs) made ----
+
+/// The operator's URL: userinfo (it leaves the URL as `Authorization: Basic`).
+const OPERATOR_URL: &str = "https://user:pass@collector.example:4318/v1/traces";
+/// What the sink POSTs to.
+const POSTED_URL: &str = "https://collector.example:4318/v1/traces";
+
+/// A `traces` line for the span with id `n`, on one line.
+fn span(n: u64) -> String {
+    format!(
+        r#"{{"trace_id":"{n:016x}","span_id":"{n:016x}","name":"s{n}","start":1,"duration_us":1}}"#
+    )
+}
+
+/// The same span with a newline byte between its members: still one JSON value, so still one record.
+fn spread(n: u64) -> String {
+    format!(
+        "{{\"trace_id\":\"{n:016x}\",\n\"span_id\":\"{n:016x}\",\n\"name\":\"s{n}\",\n\"start\":1,\n\"duration_us\":1}}"
+    )
+}
+
+fn batch_of_spans(spans: &[String]) -> Batched {
+    let batch = crate::tests::records(spans.iter().map(String::as_bytes));
+    batch_body(&batch).expect("a readable batch")
+}
+
+/// The request the sink makes for a batch: this URL, these headers, this body, this reply bound.
+fn pinned(spans: &[String]) {
+    let (endpoint, _) = Endpoint::of(&OtlpSettings {
+        url: OPERATOR_URL.into(),
+    });
+    assert_eq!(METHOD, "POST");
+    assert_eq!(endpoint.collector, POSTED_URL);
+    let headers: Vec<(&str, &[u8])> = endpoint.headers().to_vec();
+    assert_eq!(
+        headers,
+        [
+            ("content-type", b"application/x-protobuf".as_slice()),
+            ("authorization", b"Basic dXNlcjpwYXNz".as_slice()),
+        ]
+    );
+    let batched = batch_of_spans(spans);
+    assert_eq!(hex(&batched.body.expect("a request")), PINNED_REQUEST_HEX);
+    assert_eq!(REPLY_LIMIT, 64 * 1024);
+}
+
+/// PIN: a batch of several records with no newline in a value makes exactly this one request.
+#[test]
+fn records_without_a_newline_make_this_exact_request() {
+    let spans: Vec<String> = (1..=3).map(span).collect();
+    pinned(&spans);
+}
+
+/// A newline byte inside a record is part of that one record: the same three spans, each spread over lines, make
+/// the same request.
+#[test]
+fn a_newline_inside_a_record_does_not_split_it() {
+    let spans: Vec<String> = (1..=3).map(spread).collect();
+    pinned(&spans);
+}
+
+/// Three records are three lines, accepted as three (one request for the batch).
+#[test]
+fn records_with_newlines_are_counted_as_that_many_lines() {
+    let spans: Vec<String> = (1..=3).map(spread).collect();
+    let batched = batch_of_spans(&spans);
+    assert_eq!(batched.lines, 3);
+    assert!(batched.body.is_some());
+}
+
+/// A batch on any stream but `traces` is refused as invalid (and so nothing is fetched).
+#[test]
+fn a_batch_on_another_stream_is_refused() {
+    assert!(carried(export::STREAM_TRACES).is_ok());
+    let fail = carried(export::STREAM_TRACES + 1).expect_err("another stream");
+    assert_eq!(fail.code(), refused::R_INVALID);
+}
+
+/// A batch with no span in it is accepted whole, with no request to send.
+#[test]
+fn a_batch_with_no_span_makes_no_request() {
+    let lines: [&[u8]; 3] = [b"not json", b"{}", b" "];
+    let batched = batch_body(&crate::tests::records(lines)).expect("readable");
+    assert!(batched.body.is_none());
+    assert_eq!(batched.lines, 3);
+}
+
+/// Userinfo no Basic credential can carry (RFC 7617), and why each is refused; every one carries the canary in
+/// both halves so a refusal that echoed it would show.
+const MALFORMED: [(&str, &str); 6] = [
+    (
+        "https://canary%3Auser:canarypw@collector.example:4318/v1/traces",
+        "username holds ':'",
+    ),
+    (
+        "https://canary%1Fuser:canarypw@collector.example:4318/v1/traces",
+        "username holds a control character",
+    ),
+    (
+        "https://canaryuser:canary%7Fpw@collector.example:4318/v1/traces",
+        "password holds a control character",
+    ),
+    (
+        "https://canaryuser:canary%0Apw@collector.example:4318/v1/traces",
+        "password holds a line feed",
+    ),
+    (
+        "https://canary%FFuser:canarypw@collector.example:4318/v1/traces",
+        "username is not UTF-8",
+    ),
+    (
+        "https://canaryuser:canarypw%FF@collector.example:4318/v1/traces",
+        "password is not UTF-8",
+    ),
+];
+
+/// A credential written in the `url` setting is sent exactly as configured or the settings are refused (R_CONFIG,
+/// words that name `url` and carry nothing of the credential). `check` and `open` both read the bag through
+/// `parsed`, and `check` states its FETCH endpoint only after `parsed` accepts, so a refusal makes no FETCH.
+#[test]
+fn a_url_credential_basic_cannot_carry_is_refused_not_dropped() {
+    for (url, why) in MALFORMED {
+        let bag = format!(r#"{{"url":"{url}"}}"#);
+        let fail = parsed(bag.as_bytes()).err().unwrap_or_else(|| {
+            panic!("accepted a url whose {why}: {url}");
+        });
+        assert_eq!(fail.code(), refused::R_CONFIG, "{why}");
+        assert!(fail.text().contains("url"), "{why}: {}", fail.text());
+        assert!(!fail.text().contains("canary"), "{why}: {}", fail.text());
+    }
+}
+
+/// The control: a credential Basic can carry is accepted, so the refusals above are about the credential.
+#[test]
+fn a_url_credential_basic_can_carry_is_accepted() {
+    let bag = r#"{"url":"https://user:p%40ss@collector.example:4318/v1/traces"}"#;
+    assert!(parsed(bag.as_bytes()).is_ok());
+}
+
+/// A bag without a url and an ambiguous credential url are refused R_CONFIG (were the migrate-suite refusals).
+#[test]
+fn a_bag_without_a_url_and_an_ambiguous_credential_url_are_refused() {
+    for bag in [
+        r"{}".to_string(),
+        r#"{"url":"https://tok/en@collector.example/v1/traces"}"#.to_string(),
+    ] {
+        let fail = parsed(bag.as_bytes()).err().expect("refused");
+        assert_eq!(fail.code(), refused::R_CONFIG, "{bag}");
+    }
+}
+
+/// The error numbers the sink declares are the diagnostics file's rows (C-ERRORS' otlp arm).
+#[test]
+fn the_diagnostics_file_matches_the_declared_error_numbers() {
+    const FILE: &str = include_str!("../../docs/diagnostics.json");
+    let numbers: Vec<u16> = FILE
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("\"number\": "))
+        .map(|n| n.trim_end_matches(',').parse().expect("a number"))
+        .collect();
+    assert_eq!(numbers, ERRORS);
+    for code in FILE
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("\"code\": "))
+    {
+        assert!(code.starts_with("\"BUSBAR-busbar-export-otlp-"), "{code}");
     }
 }
