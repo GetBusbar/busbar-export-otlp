@@ -3,7 +3,7 @@
 
 use std::ops::Deref;
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// Hand an owned text to the shared ABI owner, which wipes its bytes as it drops (adopted without a
 /// copy); `text` is left empty.
