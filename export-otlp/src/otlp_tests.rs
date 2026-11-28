@@ -1057,7 +1057,7 @@ fn a_bag_without_a_url_and_an_ambiguous_credential_url_are_refused() {
         r"{}".to_string(),
         r#"{"url":"https://tok/en@collector.example/v1/traces"}"#.to_string(),
     ] {
-        let fail = parsed(bag.as_bytes()).err().expect("refused");
+        let fail = parsed(bag.as_bytes()).expect_err("refused");
         assert_eq!(fail.code(), refused::R_CONFIG, "{bag}");
     }
 }

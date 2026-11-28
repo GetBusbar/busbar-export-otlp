@@ -988,8 +988,8 @@ fn credential_results_keep_the_shared_secure_owner() {
     let _: Option<SecureVec> = userinfo::basic_authorization("owned", Some("credential"));
     let _: (String, Option<SecureVec>) = split_credentials("https://owned:credential@host/");
     let _: Vec<SecureVec> = secret_parts("https://owned:credential@host/");
-    let _: fn(SecureVec) -> Result<Option<(i64, prost::bytes::Bytes)>, prost::DecodeError> =
-        proto::collector_response;
+    type Collected = Result<Option<(i64, prost::bytes::Bytes)>, prost::DecodeError>;
+    let _: fn(SecureVec) -> Collected = proto::collector_response;
 }
 
 #[test]

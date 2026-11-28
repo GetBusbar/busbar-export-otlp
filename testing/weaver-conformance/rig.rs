@@ -73,6 +73,7 @@ const MAX_TAR_STREAM: u64 = 1024 * 1024 * 1024;
 const WEAVER_TIMEOUT: Duration = Duration::from_secs(180);
 
 type Res<T> = Result<T, String>;
+type CountMaps<'a> = (&'a Map<String, Value>, &'a Map<String, Value>);
 
 fn ctx<E: std::fmt::Display>(what: impl std::fmt::Display) -> impl FnOnce(E) -> String {
     move |error| format!("{what}: {error}")
@@ -594,10 +595,7 @@ fn count_map<'a>(statistics: &'a Value, key: &str) -> Res<&'a Map<String, Value>
 }
 
 /// The fields used for the verdict from Weaver v0.28.0's cumulative statistics.
-fn report_counts(
-    report: &Value,
-    expected_samples: usize,
-) -> Res<(&Map<String, Value>, &Map<String, Value>)> {
+fn report_counts(report: &Value, expected_samples: usize) -> Res<CountMaps<'_>> {
     let reported = report
         .get("samples")
         .and_then(Value::as_array)
