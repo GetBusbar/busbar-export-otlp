@@ -6,8 +6,21 @@ kind = "export"
 [image]
 former_names = ["otlp"]
 
+# M_DELIVER only. D_STREAMS (0x0180) states the traces stream (STREAM_TRACES = 2); D_ERRORS (0x004C) states
+# 7140..7145 (u16, little endian).
 [describe]
 name = "busbar-export-otlp"
+version = "1.6.0"
+schema = true
+methods = 1
+
+[[describe.items]]
+tag = 384
+body = { hex = "02" }
+
+[[describe.items]]
+tag = 76
+body = { hex = "e4 1b e5 1b e6 1b e7 1b e8 1b e9 1b" }
 
 [[open]]
 name = "a collector url opens"
@@ -64,6 +77,13 @@ text = "url"
 [[open]]
 name = "a password that is not UTF-8 is refused"
 settings = { url = "https://canaryuser:canarypw%FF@collector.example:4318/v1/traces" }
+expect = "config"
+code = "R_CONFIG"
+text = "url"
+
+[[open]]
+name = "an ambiguous credential url is refused"
+settings = { url = "https://tok/en@collector.example/v1/traces" }
 expect = "config"
 code = "R_CONFIG"
 text = "url"

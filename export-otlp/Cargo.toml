@@ -30,6 +30,8 @@ prost = { workspace = true, features = ["derive"] }
 httpdate = { workspace = true }
 
 [dev-dependencies]
+# Host-driven tests the conformance cases cannot state (scripted FETCH, wrong stream), pending the owner ruling.
+busbar-plugin-test = { workspace = true }
 jsonschema = { workspace = true }
 # Test-only JSON values for building records and reading the schema file.
 serde_json = { workspace = true }
