@@ -30,6 +30,8 @@ prost = { workspace = true, features = ["derive"] }
 httpdate = { workspace = true }
 
 [dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
+busbar-plugin-sdk = { workspace = true, features = ["host"] }
 jsonschema = { workspace = true }
 # Test-only JSON values for building records and reading the schema file.
 serde_json = { workspace = true }
