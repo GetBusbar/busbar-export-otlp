@@ -24,5 +24,9 @@ busbar-export-otlp = { path = "../export-otlp" }
 # `export!` (busbar-ffi's one macro, re-exported): the image's only `unsafe` token, in the SDK's own macro.
 busbar-plugin-sdk = { workspace = true }
 
+[dev-dependencies]
+# The wire golden recorder (tests/golden) needs the logic crate's `golden` feature: the SDK's host side.
+busbar-export-otlp = { path = "../export-otlp", features = ["golden"] }
+
 [lints]
 workspace = true
