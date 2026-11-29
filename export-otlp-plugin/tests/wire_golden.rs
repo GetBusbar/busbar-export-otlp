@@ -44,25 +44,25 @@ fn span(id: u8) -> Vec<u8> {
 
 #[test]
 fn the_wire_is_the_recorded_golden() {
-    let plugin = &busbar_export_otlp::PLUGIN;
+    let plugin = &busbar_export_otlp_plugin::PLUGIN;
     let (a, b, c) = (span(1), span(2), span(3));
     let (a, b, c) = (a.as_slice(), b.as_slice(), c.as_slice());
     let batches: Vec<Vec<&[u8]>> = vec![
         vec![a, b, c],
         vec![a],
         vec![],
-        vec![b"", b"  "],
+        vec![&b""[..], &b"  "[..]],
         vec![
             a,
-            b"not json",
-            b"{}",
-            br#"{"trace_id":"zz","span_id":"1"}"#,
-            b"[1]",
+            &b"not json"[..],
+            &b"{}"[..],
+            &br#"{"trace_id":"zz","span_id":"1"}"#[..],
+            &b"[1]"[..],
             b,
         ],
-        vec![b"not json"],
-        vec![b"{}"],
-        vec![a, b"", b],
+        vec![&b"not json"[..]],
+        vec![&b"{}"[..]],
+        vec![a, &b""[..], b],
     ];
     let mut delivers = Vec::new();
     for (n, lines) in batches.iter().enumerate() {
