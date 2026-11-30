@@ -984,8 +984,8 @@ fn records_with_newlines_are_counted_as_that_many_lines() {
 /// A batch on any stream but `traces` is refused as invalid (and so nothing is fetched).
 #[test]
 fn a_batch_on_another_stream_is_refused() {
-    assert!(carried(export::STREAM_TRACES).is_ok());
-    let fail = carried(export::STREAM_TRACES + 1).expect_err("another stream");
+    assert!(carried(Stream::TRACES).is_ok());
+    let fail = carried(Stream::COSTS).expect_err("another stream");
     assert_eq!(fail.code(), refused::R_INVALID);
 }
 
