@@ -864,7 +864,8 @@ fn throttling_responses_forward_a_single_decimal_retry_after() {
         (503, b"18446744073709551615", u64::MAX),
     ] {
         let result = response_with_headers(status, &[("ReTrY-AfTeR", value)]);
-        let fail = otlp.settle(result).answer.as_ref().expect_err("non-2xx");
+        let settled = otlp.settle(result);
+        let fail = settled.answer.as_ref().expect_err("non-2xx");
         assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
         assert!(fail.facts().eq([
             (fact::FACT_RETRY_AFTER_S, seconds),
