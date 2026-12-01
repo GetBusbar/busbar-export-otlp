@@ -4,7 +4,7 @@
 //! A partially masked URL spelling for the scrub inventory. The spelling can still contain
 //! sensitive bytes, so [`mask_url`] builds it in wiping storage.
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// What a masked part reads as.
 const MASK: &[u8] = b"***";

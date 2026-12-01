@@ -43,7 +43,7 @@ mod owners;
 pub(crate) mod proto;
 mod userinfo;
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 pub(crate) use config::OtlpSettings;
 use mask::mask_url;
 use url::Position;

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Wiping custody goes through the one busbar facade a plugin names (IF §15 rule 1a): the ABI's
-//! `busbar_plugin_abi::secure::SecureVec`. The crate declares no wiping crate of its own and its
+//! `busbar_plugin_sdk::secure::SecureVec`. The crate declares no wiping crate of its own and its
 //! sources call no wiping primitive besides that owner.
 
 use std::path::{Path, PathBuf};
@@ -55,7 +55,7 @@ fn the_sources_wipe_only_through_the_abi_secure_owner() {
     }
     assert!(
         found.is_empty(),
-        "wipe outside busbar_plugin_abi::secure:\n{}",
+        "wipe outside busbar_plugin_sdk::secure:\n{}",
         found.join("\n")
     );
 }

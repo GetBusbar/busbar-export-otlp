@@ -22,13 +22,11 @@ dropped-in = []
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-export-otlp = { path = "../export-otlp" }
 # `export!` (busbar-ffi's one macro, re-exported): the image's only `unsafe` token, in the SDK's own macro.
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The tests run this crate's own image WITH the entry on.
-busbar-export-otlp-plugin = { path = ".", features = ["dropped-in"] }
-# The plugin test facade (SDK safe test host): the one busbar dev-dependency (IF §15 rule 1b).
-busbar-plugin-test = { workspace = true }
+# The wire golden recorder (tests/golden) needs the logic crate's `golden` feature: the SDK's host side.
+busbar-export-otlp = { path = "../export-otlp", features = ["golden"] }
 
 [lints]
 workspace = true
