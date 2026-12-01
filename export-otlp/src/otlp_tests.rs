@@ -44,16 +44,24 @@ fn admitted(url: &str) -> Otlp {
     let otlp = Otlp::new(endpoint(url));
     let first = otlp.settle(fetched(200, Vec::new()));
     assert!(first.answer.is_ok());
-    assert_eq!(first.notes.len(), 1);
-    assert!(first.notes[0].text.ends_with("OTLP tracing enabled"));
+    assert_eq!(first.notes().count(), 1);
+    assert!(first
+        .notes()
+        .next()
+        .unwrap()
+        .text
+        .ends_with("OTLP tracing enabled"));
     otlp
 }
 
 /// The one line `settle` wrote for `result`.
 fn one_note(otlp: &Otlp, result: Result<Fetched, NeedErr>) -> Note {
-    let mut settled = otlp.settle(result);
-    assert_eq!(settled.notes.len(), 1, "{settled:?}");
-    settled.notes.remove(0)
+    let settled = otlp.settle(result);
+    assert_eq!(settled.notes().count(), 1, "{settled:?}");
+    settled
+        .transition_note
+        .or(settled.response_note)
+        .expect("one note")
 }
 
 #[test]
@@ -78,7 +86,7 @@ fn a_partial_success_reply_is_a_warn_line_and_an_empty_one_is_silent() {
 
     for body in [partial_success_body(0, ""), Vec::new()] {
         let settled = otlp.settle(fetched(200, body.clone()));
-        assert!(settled.notes.is_empty(), "{body:?}: {settled:?}");
+        assert!(settled.notes().next().is_none(), "{body:?}: {settled:?}");
     }
 }
 
@@ -120,8 +128,8 @@ fn a_malformed_collector_response_warns_without_echoing_its_body() {
     for body in [b"<html>SECRETpw</html>".to_vec(), vec![0x0a, 0x80]] {
         let settled = otlp.settle(fetched(200, body));
         assert!(settled.answer.is_ok(), "{settled:?}");
-        assert_eq!(settled.notes.len(), 1, "{settled:?}");
-        let note = &settled.notes[0];
+        assert_eq!(settled.notes().count(), 1, "{settled:?}");
+        let note = settled.notes().next().unwrap();
         assert_eq!((note.level, note.error), (level::WARN, 7145));
         assert!(
             note.text
@@ -219,31 +227,32 @@ fn a_partial_success_message_is_quoted_capped_and_need_not_be_utf8() {
 fn a_first_non_2xx_answer_enables_tracing_and_fails_delivery() {
     let otlp = Otlp::new(endpoint("https://c.example/v1/traces"));
     let settled = otlp.settle(fetched(503, Vec::new()));
-    let fail = settled.answer.expect_err("a non-2xx is a failure");
+    let fail = settled.answer.as_ref().expect_err("a non-2xx is a failure");
     assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
     assert_eq!(
         fail.facts().collect::<Vec<_>>(),
         [(busbar_plugin_sdk::fail::fact::FACT_BACKEND_STATUS, 503)]
     );
-    assert_eq!(
-        settled.notes,
-        [
-            Note {
-                level: level::INFO,
-                error: 0,
-                text: "endpoint=https://c.example/v1/traces OTLP tracing enabled".to_string(),
-            },
-            Note {
-                level: level::WARN,
-                error: 7141,
-                text:
-                    "endpoint=https://c.example/v1/traces status=503 OTLP span export returned a \
+    assert!(settled.notes().eq([
+        Note {
+            level: level::INFO,
+            error: 0,
+            text: "endpoint=https://c.example/v1/traces OTLP tracing enabled".to_string(),
+        },
+        Note {
+            level: level::WARN,
+            error: 7141,
+            text: "endpoint=https://c.example/v1/traces status=503 OTLP span export returned a \
                        non-2xx status"
-                        .to_string(),
-            },
-        ]
-    );
-    assert!(otlp.settle(fetched(200, Vec::new())).notes.is_empty());
+                .to_string(),
+        },
+    ]
+    .iter()));
+    assert!(otlp
+        .settle(fetched(200, Vec::new()))
+        .notes()
+        .next()
+        .is_none());
 }
 
 #[test]
@@ -261,8 +270,8 @@ fn a_failed_fetch_maps_to_its_failure_and_names_no_credential() {
             .as_ref()
             .expect_err("a failed fetch fails the delivery");
         assert_eq!((fail.code(), fail.error()), (code, 7142), "{error:?}");
-        assert_eq!(settled.notes.len(), 1);
-        assert_eq!(settled.notes[0].error, 7142);
+        assert_eq!(settled.notes().count(), 1);
+        assert_eq!(settled.notes().next().unwrap().error, 7142);
         assert!(
             !format!("{settled:?}").contains("SECRET"),
             "{error:?}: {settled:?}"
@@ -275,15 +284,15 @@ fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
     let otlp = Otlp::new(endpoint("https://u:SECRETpw@c.example/v1/traces"));
     assert!(!otlp.refused());
     let settled = otlp.settle(Err(NeedErr::Denied));
-    assert_eq!(settled.notes.len(), 1);
-    assert_eq!(settled.notes[0].level, level::ERROR);
-    assert_eq!(settled.notes[0].error, 7140);
+    assert_eq!(settled.notes().count(), 1);
+    assert_eq!(settled.notes().next().unwrap().level, level::ERROR);
+    assert_eq!(settled.notes().next().unwrap().error, 7140);
     assert_eq!(
-        settled.notes[0].text,
+        settled.notes().next().unwrap().text,
         "endpoint=https://***@c.example/v1/traces \"the host refused the collector\"; disabling \
          OTLP trace export"
     );
-    let fail = settled.answer.expect_err("disabled");
+    let fail = settled.answer.as_ref().expect_err("disabled");
     assert_eq!((fail.code(), fail.error()), (refused::R_DENIED, 7140));
     assert!(otlp.refused());
     assert_eq!(fail.code(), Otlp::disabled().code());
@@ -300,7 +309,11 @@ fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
     assert!(!note.text.contains("disabling"));
     assert!(!admitted.refused());
     // And a 2xx after a verdict does not lift it.
-    assert!(otlp.settle(fetched(200, Vec::new())).notes.is_empty());
+    assert!(otlp
+        .settle(fetched(200, Vec::new()))
+        .notes()
+        .next()
+        .is_none());
     assert!(otlp.refused());
 }
 
@@ -308,26 +321,48 @@ fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
 fn a_first_transport_error_closes_admission_and_an_http_response_announces_tracing() {
     let otlp = Otlp::new(endpoint("https://c.example/v1/traces"));
     let tls = otlp.settle(Err(NeedErr::Tls));
-    let fail = tls.answer.expect_err("the TLS error fails delivery");
+    let fail = tls
+        .answer
+        .as_ref()
+        .expect_err("the TLS error fails delivery");
     assert_eq!((fail.code(), fail.error()), (failed::F_UNAVAILABLE, 7142));
-    assert_eq!(tls.notes.len(), 1);
-    assert_eq!(tls.notes[0].error, 7142);
+    assert_eq!(tls.notes().count(), 1);
+    assert_eq!(tls.notes().next().unwrap().error, 7142);
 
     let denied = otlp.settle(Err(NeedErr::Denied));
-    assert_eq!(denied.answer.expect_err("delivery refused").error(), 7142);
-    assert_eq!(denied.notes.len(), 1);
-    assert_eq!(denied.notes[0].error, 7142);
+    assert_eq!(
+        denied
+            .answer
+            .as_ref()
+            .expect_err("delivery refused")
+            .error(),
+        7142
+    );
+    assert_eq!(denied.notes().count(), 1);
+    assert_eq!(denied.notes().next().unwrap().error, 7142);
     assert!(!otlp.refused());
 
     let response = otlp.settle(fetched(200, Vec::new()));
     assert!(response.answer.is_ok());
-    assert_eq!(response.notes.len(), 1);
+    assert_eq!(response.notes().count(), 1);
     assert_eq!(
-        (response.notes[0].level, response.notes[0].error),
+        (
+            response.notes().next().unwrap().level,
+            response.notes().next().unwrap().error
+        ),
         (level::INFO, 0)
     );
-    assert!(response.notes[0].text.ends_with("OTLP tracing enabled"));
-    assert!(otlp.settle(fetched(200, Vec::new())).notes.is_empty());
+    assert!(response
+        .notes()
+        .next()
+        .unwrap()
+        .text
+        .ends_with("OTLP tracing enabled"));
+    assert!(otlp
+        .settle(fetched(200, Vec::new()))
+        .notes()
+        .next()
+        .is_none());
 }
 
 #[test]
@@ -418,7 +453,7 @@ fn a_batch_is_split_into_its_span_lines() {
     }
     for empty in [&b""[..], b"\n\r\n  \n"] {
         let made = batch_of(empty);
-        assert!(made.body.is_none() && made.lines == 0 && made.notes.is_empty());
+        assert!(made.body.is_none() && made.lines == 0 && made.notes().next().is_none());
     }
 }
 
@@ -437,9 +472,9 @@ fn a_newline_inside_a_record_does_not_split_it() {
     let spread = "{\"trace_id\":\"0000000000000001\",\n\"span_id\":\"0000000000000001\",\n\"name\":\"s1\",\n\"start\":1,\n\"duration_us\":1}";
     let batch = crate::tests::records([spread.as_bytes(), b"", b"  ", line(2).as_bytes()]);
     let made = batch_body(&batch).expect("records");
-    assert_eq!(span_ids(&made.body.expect("two spans")), [1, 2]);
+    assert_eq!(span_ids(made.body.as_ref().expect("two spans")), [1, 2]);
     assert_eq!(made.lines, 4);
-    assert!(made.notes.is_empty());
+    assert!(made.notes().next().is_none());
 }
 
 /// A record that is not generic TEXT, or a batch that does not frame, is refused whole.
@@ -466,7 +501,7 @@ fn pinned_request_bytes_of_a_clean_batch() {
     let batch: String = (1..=3).map(|n| format!("{}\n", line(n))).collect();
     let made = batch_of(batch.as_bytes());
     assert_eq!(made.lines, 3);
-    assert_eq!(hex(&made.body.expect("a body")), PINNED_REQUEST_HEX);
+    assert_eq!(hex(made.body.as_ref().expect("a body")), PINNED_REQUEST_HEX);
 }
 
 /// A `traces` line for the span with id `n`.
@@ -499,26 +534,23 @@ fn skipped_records_are_one_counted_line_per_kind_and_batch() {
         b = line(2)
     );
     let made = batch_of(batch.as_bytes());
-    assert_eq!(span_ids(&made.body.expect("the two spans")), [1, 2]);
-    assert_eq!(
-        made.notes,
-        [
-            Note {
-                level: level::WARN,
-                error: 7144,
-                text: "records=3 OTLP span export skipped a line that is not JSON".to_string()
-            },
-            Note {
-                level: level::WARN,
-                error: 7144,
-                text: "records=2 OTLP span export skipped a record with no span identity"
-                    .to_string()
-            },
-        ]
-    );
+    assert_eq!(span_ids(made.body.as_ref().expect("the two spans")), [1, 2]);
+    assert!(made.notes().eq([
+        Note {
+            level: level::WARN,
+            error: 7144,
+            text: "records=3 OTLP span export skipped a line that is not JSON".to_string()
+        },
+        Note {
+            level: level::WARN,
+            error: 7144,
+            text: "records=2 OTLP span export skipped a record with no span identity".to_string()
+        },
+    ]
+    .iter()));
     let none = batch_of(b"not json\n{\"name\":\"no ids\"}\n");
     assert!(none.body.is_none());
-    assert_eq!((none.lines, none.notes.len()), (2, 2));
+    assert_eq!((none.lines, none.notes().count()), (2, 2));
 }
 
 /// The declaration is exactly the six numbers the sink raises, ascending (`d.errors` needs that), and
@@ -530,7 +562,7 @@ fn every_declared_error_number_is_raised() {
 
     let mut raised: Vec<u16> = Vec::new();
     let mut take = |settled: Settled| {
-        raised.extend(settled.notes.iter().map(|n| n.error));
+        raised.extend(settled.notes().map(|n| n.error));
         raised.extend(settled.answer.err().map(|f| f.error()));
     };
     let otlp = admitted("https://c.example/v1/traces");
@@ -539,7 +571,7 @@ fn every_declared_error_number_is_raised() {
     take(otlp.settle(fetched(200, partial_success_body(1, ""))));
     take(otlp.settle(fetched(200, partial_success_body(0, "slow down"))));
     take(Otlp::new(endpoint("https://c.example/v1/traces")).settle(Err(NeedErr::Denied)));
-    raised.extend(batch_of(b"not json\n{}\n").notes.iter().map(|n| n.error));
+    raised.extend(batch_of(b"not json\n{}\n").notes().map(|n| n.error));
     for number in ERRORS {
         assert!(
             raised.contains(number),
@@ -832,7 +864,8 @@ fn throttling_responses_forward_a_single_decimal_retry_after() {
         (503, b"18446744073709551615", u64::MAX),
     ] {
         let result = response_with_headers(status, &[("ReTrY-AfTeR", value)]);
-        let fail = otlp.settle(result).answer.expect_err("non-2xx");
+        let settled = otlp.settle(result);
+        let fail = settled.answer.as_ref().expect_err("non-2xx");
         assert_eq!((fail.code(), fail.error()), (failed::F_UPSTREAM, 7141));
         assert!(fail.facts().eq([
             (fact::FACT_RETRY_AFTER_S, seconds),

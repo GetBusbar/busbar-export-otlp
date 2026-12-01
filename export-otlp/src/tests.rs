@@ -1110,3 +1110,76 @@ fn guarded_lossy_text_matches_utf8_replacement_boundaries() {
 
 #[path = "tests/generic_attrs.rs"]
 mod generic_attrs;
+
+#[test]
+fn collector_partial_success_keeps_warning_and_rejection_diagnostics_distinct() {
+    let endpoint = "https://collector.example/v1/traces";
+    for (rejected, code, phrase) in [
+        (-1, 7145, "negative rejected span count"),
+        (0, 7145, "collector warned about this batch"),
+        (2, 7143, "collector rejected part of this batch"),
+    ] {
+        let note = crate::cold::partial_note(endpoint, rejected, "fixture-detail");
+        assert_eq!(note.level, busbar_plugin_sdk::host::level::WARN);
+        assert_eq!(note.error, code);
+        assert!(note.text.contains(endpoint));
+        assert!(note.text.contains(phrase));
+        assert!(note.text.contains("fixture-detail"));
+    }
+}
+
+/// export-otlp PRODUCES busbar-semconv: its gate judges its spans against the registry in the commit under
+/// test (the exact bytes `publish semconv` publishes from it, held to busbar-semconv.pin), never a published
+/// copy. An off-pin or missing file is refused.
+#[test]
+fn weaver_gating_registry_is_the_in_tree_published_source() {
+    use crate::weaver_rig::busbar_registry_from;
+    use std::path::Path;
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/weaver-conformance/registry");
+    let scratch = |label: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "busbar-otlp-semconv-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+
+    let work = scratch("in-tree");
+    let (dir, provenance) = busbar_registry_from(&work, &tree).unwrap();
+    for name in ["manifest.yaml", "busbar.yaml"] {
+        assert_eq!(
+            std::fs::read(dir.join(name)).unwrap(),
+            std::fs::read(tree.join(name)).unwrap()
+        );
+        assert!(provenance["sha256"][name].is_string(), "{provenance}");
+    }
+    assert_eq!(dir, work.join("gating/busbar-semconv-1.6.0"));
+    assert_eq!(provenance["origin"], json!("ours"));
+    assert_eq!(provenance["version"], json!("1.6.0"));
+    assert!(
+        provenance["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("in-tree")),
+        "{provenance}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+
+    // An edited registry file without a new pinned version is refused.
+    let edited = scratch("edited-source");
+    std::fs::copy(tree.join("manifest.yaml"), edited.join("manifest.yaml")).unwrap();
+    std::fs::write(edited.join("busbar.yaml"), b"groups: []\n").unwrap();
+    let work = scratch("edited");
+    let error = busbar_registry_from(&work, &edited).unwrap_err();
+    assert!(error.contains("checksum"), "{error}");
+    let _ = std::fs::remove_dir_all(&work);
+
+    // A missing file is refused, never filled from elsewhere.
+    std::fs::remove_file(edited.join("busbar.yaml")).unwrap();
+    let work = scratch("missing");
+    let error = busbar_registry_from(&work, &edited).unwrap_err();
+    assert!(error.contains("busbar.yaml"), "{error}");
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(&edited);
+}

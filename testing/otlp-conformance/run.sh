@@ -14,6 +14,11 @@
 #                     delivers the fixture batch; the collector's file output is compared with what
 #                     the fixture says must arrive: ids, names, timestamps, attributes (typed),
 #                     events, status, resource and scope.
+#                     NOT YET THE GATE'S SUBJECT (K-AUDIT-otlp O-3): the request builder runs from the
+#                     plugin's lib test target, not the built library in BUSBAR_CONFORMANCE_SUBJECT_PLUGIN.
+#                     No host path exists yet that delivers a known batch through the built library with a
+#                     real FETCH (the shipped busbar only exports live tracing; busbar-plugin-conformance
+#                     [[deliver]] answers FETCH from fakes). The verdict states what was exercised.
 #
 # The plugin exports traces only (its `traces` stream); metrics and logs are covered by the control.
 # Verdict: pass only when all three legs hold. Contract: testing/conformance/run.sh.
@@ -65,7 +70,10 @@ source "$HERE/json.sh"
 report() {
   {
     printf '{\n  "schema": "busbar.conformance.report/1",\n'
-    printf '  "suite": {"name": "opentelemetry-collector-contrib", "version": %s, "commit": %s},\n' \
+    # Our own check (kind ours, origin ours); the collector is only its receiver, never the suite.
+    printf '  "kind": "ours",\n  "origin": "ours",\n'
+    printf '  "suite": {"name": %s, "version": %s, "commit": %s},\n' \
+      "$(json_string "busbar otlp round-trip check (receiver: opentelemetry-collector-contrib $COLLECTOR_VERSION)")" \
       "$(json_string "$COLLECTOR_VERSION")" "$(json_string "${COLLECTOR_IMAGE##*@}")"
     printf '  "passed": %d,\n  "total": %d,\n  "failed": %d,\n  "skipped": 0,\n' \
       "$PASSED" "$TOTAL" "$((TOTAL - PASSED))"
@@ -80,7 +88,7 @@ verdict() { # status armed reason
   {
     printf '{\n  "suite": "otlp",\n  "status": %s,\n  "armed": %s,\n' "$(json_string "$1")" "$armed"
     printf '  "standard": "OpenTelemetry Protocol (OTLP) 1.x",\n'
-    printf '  "plan": "Busbar own check using the OpenTelemetry Collector as receiver: busbar-export-otlp exports into opentelemetry-collector-contrib and every span it sent must arrive intact (pass and total come from our check.rs)",\n'
+    printf '  "plan": %s,\n' "$(json_string "Busbar own check using the OpenTelemetry Collector as receiver: busbar-export-otlp exports into opentelemetry-collector-contrib and every span it sent must arrive intact (pass and total come from our check.rs); exercised: the plugin's request builder from its lib test target (driver/main.rs), not the gate's built subject (${BUSBAR_CONFORMANCE_SUBJECT_TEXT:-none staged})")"
     printf '  "spec_version": %s,\n  "reason": %s\n}\n' "$(json_string "$SPEC")" "$(json_string "$3")"
   } > "$OUT/verdict.json"
 }

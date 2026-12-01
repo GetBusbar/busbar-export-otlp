@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Official Weaver checks on this invocation's real Collector-captured plugin spans.
 //!
-//! No custom advice policy, finding filter, or severity override. The gating verdict is the unmodified base
-//! semconv registry result. Our Busbar registry result is reported separately (origin `ours`). This evaluates
-//! traces/resources only: the plugin does not export metrics or logs.
+//! No custom advice policy, finding filter, or severity override. The gating verdict is unmodified Weaver
+//! (built-in policies) against the official semconv v1.45.0 registry plus our PUBLISHED busbar-semconv
+//! registry (origin `ours`), resolved by its pinned version and sha256s through Weaver's own manifest
+//! dependencies. The official base registry alone is a diagnostic run (origin `ours`, never gating). This
+//! evaluates traces/resources only: the plugin does not export metrics or logs.
 //!
 //! `testing/weaver-conformance/run.sh` runs [`weaver_conformance`] (ignored by ordinary test runs)
 //! with `CONFORMANCE_OUT` set; the remaining tests are this rig's own targeted tests.
@@ -71,8 +73,11 @@ const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
 /// The decompressed tar stream (members plus headers and padding): a decompression-bomb bound.
 const MAX_TAR_STREAM: u64 = 1024 * 1024 * 1024;
 const WEAVER_TIMEOUT: Duration = Duration::from_secs(180);
+/// The diagnostic run (ours, never gating): its counts never reach report.json passed/total.
+const DIAGNOSTIC_NAME: &str =
+    "weaver live-check, official semconv v1.45.0 base registry alone, diagnostic only";
 
-type Res<T> = Result<T, String>;
+pub(crate) type Res<T> = Result<T, String>;
 type CountMaps<'a> = (&'a Map<String, Value>, &'a Map<String, Value>);
 
 fn ctx<E: std::fmt::Display>(what: impl std::fmt::Display) -> impl FnOnce(E) -> String {
@@ -403,25 +408,104 @@ fn provision(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<(PathB
     ))
 }
 
-/// Weaver's supported registry dependency mechanism, never policy filters.
-fn custom_registry(work: &Path, official: &Path) -> Res<(PathBuf, String)> {
-    let directory = work.join("busbar-registry");
+/// busbar-semconv, our published registry (origin ours): its version and every published file's sha256.
+const BUSBAR_SEMCONV_PIN: &str = include_str!("busbar-semconv.pin");
+/// A parsed [`BUSBAR_SEMCONV_PIN`].
+struct Pin {
+    version: String,
+    /// `(file name, sha256)` in publication order.
+    files: Vec<(String, String)>,
+}
+
+/// The pin file: `version<TAB>x.y.z`, then one `name<TAB>sha256` row per published file; `#` comments.
+fn parse_pin(text: &str) -> Res<Pin> {
+    let mut version = None;
+    let mut files: Vec<(String, String)> = Vec::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let (key, value) = line
+            .split_once('\t')
+            .ok_or_else(|| format!("busbar-semconv pin: malformed row {line:?}"))?;
+        if key == "version" {
+            let parts: Vec<&str> = value.split('.').collect();
+            if version.is_some()
+                || parts.len() != 3
+                || !parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(format!("busbar-semconv pin: bad version {value:?}"));
+            }
+            version = Some(value.to_owned());
+            continue;
+        }
+        let plain = !key.is_empty()
+            && !key.starts_with('.')
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_');
+        let sha = value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !plain || !sha || files.iter().any(|(n, _)| n == key) {
+            return Err(format!("busbar-semconv pin: bad file row {line:?}"));
+        }
+        files.push((key.to_owned(), value.to_owned()));
+    }
+    let version = version.ok_or("busbar-semconv pin: no version")?;
+    if !files.iter().any(|(n, _)| n == "manifest.yaml") {
+        return Err("busbar-semconv pin: no manifest.yaml".into());
+    }
+    Ok(Pin { version, files })
+}
+
+/// The repository's own busbar-semconv source (`testing/weaver-conformance/registry/`): the files
+/// busbar-release `publish semconv` publishes from this commit.
+fn in_tree_registry() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/weaver-conformance/registry")
+}
+
+/// busbar-semconv for the gating run, copied from `source` into `work/gating/busbar-semconv-<version>`
+/// and held file by file to busbar-semconv.pin (the same pin `publish semconv` enforces). export-otlp
+/// PRODUCES this registry, so its gate reads the commit under test ([`in_tree_registry`]): the exact
+/// bytes that commit publishes, never a fetched copy (circular before the first publication, stale after
+/// an edit). A missing, non-regular or off-pin file is refused. The manifest names the official registry
+/// by an absolute, commit-pinned upstream URL (Weaver's own manifest dependency mechanism; Weaver
+/// fetches it itself). Returns the registry directory and its provenance record.
+pub(crate) fn busbar_registry_from(work: &Path, source: &Path) -> Res<(PathBuf, Value)> {
+    let pin = parse_pin(BUSBAR_SEMCONV_PIN)?;
+    let gating = work.join("gating");
+    fs::create_dir(&gating).map_err(ctx(format!("create {}", gating.display())))?;
+    let directory = gating.join(format!("busbar-semconv-{}", pin.version));
     fs::create_dir(&directory).map_err(ctx(format!("create {}", directory.display())))?;
-    let extension = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../testing/weaver-conformance/registry/busbar.yaml");
-    fs::copy(&extension, directory.join("busbar.yaml"))
-        .map_err(ctx(format!("copy {}", extension.display())))?;
-    // JSON is YAML; its serializer safely quotes the local dependency path.
-    write(
-        &directory.join("manifest.yaml"),
-        json!({
-            "schema_url": "https://example.com/schemas/otel/1.6.0",
-            "description": "Busbar custom dynamic metadata plus official OTel semantic conventions",
-            "dependencies": [{"schema_url": "https://opentelemetry.io/schemas/1.45.0",
-                              "registry_path": official.to_str().ok_or("non-UTF-8 registry path")?}],
-        }),
-    )?;
-    Ok((directory, digest(&extension)?))
+    let mut digests = Map::new();
+    for (name, sha) in &pin.files {
+        let file = source.join(name);
+        let regular = fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file());
+        if !regular {
+            return Err(format!(
+                "busbar-semconv {} file {name} is not a regular file in {}",
+                pin.version,
+                source.display()
+            ));
+        }
+        let target = directory.join(name);
+        fs::copy(&file, &target).map_err(ctx(format!("copy {}", file.display())))?;
+        verify_download(&target, sha)?;
+        digests.insert(name.clone(), json!(sha));
+    }
+    let provenance = json!({
+        "name": "busbar-semconv",
+        "version": pin.version.as_str(),
+        "origin": "ours",
+        "source": "in-tree (the commit under test; publish semconv publishes these bytes)",
+        "path": "testing/weaver-conformance/registry",
+        "sha256": digests,
+    });
+    Ok((directory, provenance))
 }
 
 // ---- samples -----------------------------------------------------------------------------------
@@ -644,9 +728,25 @@ fn negative_held(negative: &Value) -> bool {
         && is_number(&negative["violations"], 1)
 }
 
+/// One evaluation's `(entities, violating)` counts as recorded in `assessment[key]`; `(0, 0)` when
+/// that run never evaluated.
+fn run_counts(assessment: &Map<String, Value>, key: &str) -> (u64, u64) {
+    assessment.get(key).map_or((0, 0), |s| {
+        let total = s["entities"].as_u64().unwrap_or_default();
+        (
+            total,
+            s["violating_entities"].as_u64().unwrap_or(total).min(total),
+        )
+    })
+}
+
 /// `$CONFORMANCE_OUT/report.json` (busbar.conformance.report/1) from the evaluations recorded in
-/// `assessment`: the subject's entity counts and both controls' states (`not-run` when a leg never
-/// evaluated). `suite.commit` is the pinned semantic-conventions registry commit Weaver judges against.
+/// `assessment`: the GATING run's entity counts (`assessment.gating`, never any other run's) and
+/// both controls' states (`not-run` when a leg never evaluated). The report is third-party
+/// conformance (`kind` conformance, `origin` third-party): unmodified Weaver with its built-in
+/// policies. A diagnostic run (`assessment.diagnostic`) is ours and never gating: its counts are
+/// reported in the separate `diagnostic` field, never in passed/total/failed. `suite.commit` is the
+/// pinned semantic-conventions registry commit Weaver judges against.
 fn suite_report(assessment: &Map<String, Value>) -> Value {
     let control = match assessment.get("control") {
         None => "not-run",
@@ -658,28 +758,38 @@ fn suite_report(assessment: &Map<String, Value>) -> Value {
         Some(n) if negative_held(n) => "graded-red",
         Some(_) => "not-red",
     };
-    let (total, failed) = assessment.get("subject").map_or((0, 0), |s| {
-        let total = s["entities"].as_u64().unwrap_or_default();
-        (
-            total,
-            s["violating_entities"].as_u64().unwrap_or(total).min(total),
-        )
+    let (total, failed) = run_counts(assessment, "gating");
+    let diagnostic = assessment.get("diagnostic").map(|_| {
+        let (entities, violating) = run_counts(assessment, "diagnostic");
+        json!({
+            "kind": "ours",
+            "origin": "ours",
+            "gating": false,
+            "name": DIAGNOSTIC_NAME,
+            "entities": entities,
+            "violating_entities": violating,
+        })
     });
     json!({
         "schema": "busbar.conformance.report/1",
+        "kind": "conformance",
+        "origin": "third-party",
         "suite": {"name": "weaver registry live-check", "version": VERSION, "commit": REGISTRY_COMMIT},
         "passed": total - failed,
         "total": total,
         "failed": failed,
         "skipped": 0,
         "controls": {"control": control, "negative_control": negative, "baseline": null},
+        "diagnostic": diagnostic,
     })
 }
 
-/// One official `weaver registry live-check` over `sample`, with its report's required shape.
+/// One official `weaver registry live-check` over `sample`, with its report's required shape, run from
+/// `cwd` (where a registry's relative manifest dependency paths resolve).
 fn evaluate(
     tool: &Path,
     registry: &Path,
+    cwd: &Path,
     name: &str,
     sample: &[Value],
     evidence: &Path,
@@ -693,6 +803,7 @@ fn evaluate(
     let log =
         File::create(evidence.join(format!("{name}.log"))).map_err(ctx("create Weaver log"))?;
     let mut child = Command::new(tool)
+        .current_dir(cwd)
         .args(["registry", "live-check", "--config"])
         .arg(&config)
         .arg("--registry")
@@ -753,6 +864,12 @@ fn evaluate(
 }
 
 /// Everything after the evidence directories exist; any error is the verdict's reason.
+///
+/// THE GATING RUN is unmodified Weaver (built-in policies, no advice policies, no filters, empty config)
+/// against our published busbar-semconv registry, which depends on the unmodified official semantic
+/// conventions v1.45.0 through Weaver's own manifest dependency mechanism. Its counts are report.json's.
+/// Both controls run against that same gating registry. The official base registry alone is run once more
+/// as a DIAGNOSTIC (ours, never gating): it shows which findings the busbar registry accounts for.
 fn assess(
     out: &Path,
     work: &Path,
@@ -760,15 +877,24 @@ fn assess(
     assessment: &mut Map<String, Value>,
 ) -> Res<(bool, String)> {
     let staged = std::env::var_os("CONFORMANCE_CAPABILITIES").map(|_| Path::new(STAGED));
-    let (tool, registry) = provision(work, staged, &fetch)?;
-    let (combined, extension_sha) = custom_registry(work, &registry)?;
-    assessment.insert("custom_registry_sha256".into(), json!(extension_sha));
+    let (tool, official) = provision(work, staged, &fetch)?;
+    let (gating, provenance) = busbar_registry_from(work, &in_tree_registry())?;
+    let cwd = gating.parent().ok_or("the gating registry has no parent")?;
+    assessment.insert(
+        "registries".into(),
+        json!([
+            {"name": "semantic-conventions", "version": "1.45.0", "commit": REGISTRY_COMMIT,
+             "sha256": REGISTRY_SHA, "origin": "third-party", "modified": false,
+             "gating_source": format!("https://github.com/open-telemetry/semantic-conventions/archive/{REGISTRY_COMMIT}.tar.gz[model], fetched by Weaver from the busbar-semconv manifest")},
+            provenance,
+        ]),
+    );
     let control = vec![
         json!({"attribute": {"name": "service.name", "value": "busbar-control", "type": "string"}}),
     ];
     let negative = vec![json!({"attribute": {"name": "service.name", "value": 42, "type": "int"}})];
-    let control = evaluate(&tool, &registry, "control", &control, evidence)?;
-    let negative = evaluate(&tool, &registry, "negative", &negative, evidence)?;
+    let control = evaluate(&tool, &gating, cwd, "control", &control, evidence)?;
+    let negative = evaluate(&tool, &gating, cwd, "negative", &negative, evidence)?;
     assessment.insert("control".into(), control.clone());
     assessment.insert("negative".into(), negative.clone());
     if !control_held(&control) {
@@ -798,26 +924,32 @@ fn assess(
         json!(digest(&prior.join("verdict.json"))?),
     );
     assessment.insert("spans".into(), json!(count));
-    // Keep the base-only result visible: a custom-registry pass is never
-    // presented as if custom Busbar fields belonged to official semconv.
-    let base = evaluate(&tool, &registry, "official-base-only", &sample, evidence)?;
-    assessment.insert("official_base_only".into(), base.clone());
-    let subject = evaluate(&tool, &combined, "subject", &sample, evidence)?;
-    assessment.insert("subject".into(), subject.clone());
-    assessment.insert("gating".into(), json!("official_base_only"));
-    assessment.insert("origin_official_base_only".into(), json!("third-party"));
-    assessment.insert("origin_subject".into(), json!("ours"));
-    Ok(gate(count, &base, &subject))
+    let run = evaluate(&tool, &gating, cwd, "gating", &sample, evidence)?;
+    assessment.insert("gating".into(), run.clone());
+    assessment.insert("gating_origin".into(), json!("third-party"));
+    let diagnostic = evaluate(
+        &tool,
+        &official,
+        cwd,
+        "diagnostic-base-only",
+        &sample,
+        evidence,
+    )?;
+    assessment.insert("diagnostic".into(), diagnostic.clone());
+    assessment.insert("diagnostic_name".into(), json!(DIAGNOSTIC_NAME));
+    assessment.insert("diagnostic_origin".into(), json!("ours"));
+    Ok(gate(count, &run, &diagnostic))
 }
 
-/// The gating verdict and its reason from the two evaluations' own reports.
-fn gate(count: usize, base: &Value, ours: &Value) -> (bool, String) {
-    let pass = is_number(&base["exit_code"], 0) && is_number(&base["violations"], 0);
+/// The gating verdict and its reason from the gating run's own report; the diagnostic is reported only.
+fn gate(count: usize, gating: &Value, diagnostic: &Value) -> (bool, String) {
+    let pass = is_number(&gating["exit_code"], 0) && is_number(&gating["violations"], 0);
     let reason = format!(
-        "GATING (third-party, official semconv v1.45.0 base registry, unmodified): {} entities run, \
-         {} violations; {count} actual exported spans. Reported separately, origin ours \
-         (Busbar custom registry busbar.yaml, not gating): {} violations; traces only",
-        base["entities_run"], base["violations"], ours["violations"]
+        "GATING (third-party, unmodified Weaver {VERSION}, built-in policies): official semconv v1.45.0 \
+         + published busbar-semconv registry (origin ours): {} entities run, {} violations; {count} \
+         actual exported spans. Diagnostic, origin ours, not gating (official base registry alone): {} \
+         violations; traces only",
+        gating["entities_run"], gating["violations"], diagnostic["violations"]
     );
     (pass, reason)
 }
@@ -854,9 +986,9 @@ fn run() -> Res<bool> {
         &out.join("verdict.json"),
         json!({
             "suite": "otel-semconv-weaver", "status": status, "armed": true,
-            "standard": "OpenTelemetry semantic conventions v1.45.0 base registry (exported traces); verdict is the unmodified base-registry result",
+            "standard": "OpenTelemetry semantic conventions v1.45.0 (exported traces) plus the published busbar-semconv registry (origin ours) through Weaver's manifest dependencies; verdict is that unmodified Weaver run",
             "plan": format!("{criteria}; positive and invalid-type controls; actual captured exporter spans"),
-            "spec_version": format!("Weaver {VERSION}; semantic-conventions v1.45.0 ({REGISTRY_COMMIT})"),
+            "spec_version": format!("Weaver {VERSION}; semantic-conventions v1.45.0 ({REGISTRY_COMMIT}); busbar-semconv {} (origin ours)", parse_pin(BUSBAR_SEMCONV_PIN).map(|p| p.version).unwrap_or_default()),
             "reason": reason,
         }),
     )?;
@@ -1072,7 +1204,7 @@ fn the_suite_report_counts_graded_entities_and_states_both_controls() {
             "negative".into(),
             json!({"exit_code": 1, "violations": 1, "advice_type_counts": {"type_mismatch": 1}}),
         );
-        a.insert("subject".into(), subject);
+        a.insert("gating".into(), subject);
         a
     };
     let report = suite_report(&held(json!({"entities": 34, "violating_entities": 0})));
@@ -1310,18 +1442,174 @@ fn a_failed_decompression_removes_its_partial_stream() {
     );
 }
 
+// ---- the published busbar-semconv registry (origin ours) ------------------------------------------
+
+/// The registry source this repository publishes (busbar-release `publish semconv`), read for comparison.
+fn registry_source(name: &str) -> Vec<u8> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testing/weaver-conformance/registry")
+        .join(name);
+    fs::read(&source).unwrap_or_else(|e| panic!("read {}: {e}", source.display()))
+}
+
 #[test]
-fn gating_verdict_uses_the_base_registry_only() {
-    let base = json!({"exit_code": 1, "violations": 22});
-    let ours = json!({"exit_code": 0, "violations": 0});
-    let (pass, reason) = gate(40, &base, &ours);
-    assert!(
-        !pass,
-        "base-registry violations must fail the gate: {reason}"
+fn the_busbar_registry_pin_names_a_version_and_every_published_file() {
+    let pin = parse_pin(BUSBAR_SEMCONV_PIN).unwrap();
+    assert_eq!(pin.version, "1.6.0");
+    let names: Vec<&str> = pin.files.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["manifest.yaml", "busbar.yaml"]);
+    for bad in [
+        "version\t1.6\nmanifest.yaml\tab\n",
+        "manifest.yaml\t0000000000000000000000000000000000000000000000000000000000000000\n",
+        "version\t1.6.0\n../busbar.yaml\t0000000000000000000000000000000000000000000000000000000000000000\n",
+        "version\t1.6.0\n",
+        "version\t1.6.0-rc\nbusbar.yaml\t0000000000000000000000000000000000000000000000000000000000000000\n",
+    ] {
+        assert!(parse_pin(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// A source edit without a new version (and its publication) is refused: the published bytes are immutable.
+#[test]
+fn the_registry_source_is_exactly_what_its_pin_publishes() {
+    let pin = parse_pin(BUSBAR_SEMCONV_PIN).unwrap();
+    for (name, sha) in &pin.files {
+        let mut hasher = Sha256::new();
+        hasher.update(registry_source(name));
+        assert_eq!(&format!("{:x}", hasher.finalize()), sha, "{name}");
+    }
+}
+
+/// Weaver's own dependency mechanism: the published manifest declares the official registry by its schema
+/// URL, at the path the rig provisions beside it.
+#[test]
+fn the_published_manifest_depends_on_the_pinned_official_registry() {
+    let manifest = String::from_utf8(registry_source("manifest.yaml")).unwrap();
+    let pin = parse_pin(BUSBAR_SEMCONV_PIN).unwrap();
+    assert!(manifest.contains(&format!(
+        "schema_url: https://forge.example/schemas/busbar-semconv/{}\n",
+        pin.version
+    )));
+    assert!(manifest.contains("file_format: definition_manifest/2.0\n"));
+    assert!(manifest.contains("  - schema_url: https://opentelemetry.io/schemas/1.45.0\n"));
+}
+
+/// The gating registry is the in-tree source held to its pin; a symlink in place of a file is refused.
+#[test]
+fn the_gating_registry_is_the_pinned_in_tree_source_and_refuses_a_symlink() {
+    let scratch = Scratch::new("in-tree");
+    let (dir, provenance) = busbar_registry_from(&scratch.0, &in_tree_registry()).unwrap();
+    for name in ["manifest.yaml", "busbar.yaml"] {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), registry_source(name));
+    }
+    assert_eq!(
+        provenance["path"],
+        json!("testing/weaver-conformance/registry")
     );
-    let clean = json!({"exit_code": 0, "violations": 0});
-    assert!(gate(40, &clean, &clean).0);
-    // A custom-registry failure alone never changes the gating verdict.
-    let ours_bad = json!({"exit_code": 1, "violations": 3});
-    assert!(gate(40, &clean, &ours_bad).0);
+
+    let linked = Scratch::new("linked-source");
+    fs::write(
+        linked.0.join("manifest.yaml"),
+        registry_source("manifest.yaml"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        in_tree_registry().join("busbar.yaml"),
+        linked.0.join("busbar.yaml"),
+    )
+    .unwrap();
+    let scratch = Scratch::new("linked");
+    let error = busbar_registry_from(&scratch.0, &linked.0).unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+/// The gate is the gating run alone (official base + published busbar registry); the diagnostic base-only
+/// run never changes it.
+#[test]
+fn gating_verdict_is_the_base_plus_published_registry_run() {
+    let clean = json!({"exit_code": 0, "violations": 0, "entities_run": 34});
+    let red = json!({"exit_code": 1, "violations": 3, "entities_run": 34});
+    assert!(gate(7, &clean, &red).0, "a diagnostic red never gates");
+    let (pass, reason) = gate(7, &red, &clean);
+    assert!(!pass);
+    assert!(reason.contains("busbar-semconv"), "{reason}");
+}
+
+/// PM ruling (3): the published manifest references absolute, versioned URLs a third party can resolve,
+/// never a path relative to whoever runs Weaver. The official dependency is the commit-pinned upstream
+/// semantic-conventions archive (the bytes REGISTRY_SHA pins), its `model` directory.
+#[test]
+fn the_published_manifest_references_only_absolute_versioned_urls() {
+    let manifest = String::from_utf8(registry_source("manifest.yaml")).unwrap();
+    let want = format!(
+        "    registry_path: https://github.com/open-telemetry/semantic-conventions/archive/{REGISTRY_COMMIT}.tar.gz[model]\n"
+    );
+    assert!(manifest.contains(&want), "{manifest}");
+    for line in manifest
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+    {
+        if let Some(value) = line.trim_start().strip_prefix("registry_path:") {
+            assert!(value.trim().starts_with("https://"), "relative: {line}");
+        }
+        if let Some(value) = line.trim_start().strip_prefix("- schema_url:") {
+            assert!(value.trim().starts_with("https://"), "{line}");
+        }
+    }
+    // Nothing is provisioned beside the published registry for Weaver to find by a relative path.
+    let scratch = Scratch::new("abs-published");
+    let (dir, _) = busbar_registry_from(&scratch.0, &in_tree_registry()).unwrap();
+    let beside: Vec<_> = fs::read_dir(dir.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(beside, [dir.file_name().unwrap().to_owned()]);
+}
+
+/// O-1: report.json passed/total/failed are the gating run's own counts. A diagnostic run's counts
+/// (ours, never gating) are reported in their own labelled field and never reach passed/total.
+#[test]
+fn report_counts_come_from_the_gating_run_and_never_from_a_diagnostic_run() {
+    let mut a = Map::new();
+    a.insert("control".into(), json!({"exit_code": 0, "violations": 0}));
+    a.insert(
+        "negative".into(),
+        json!({"exit_code": 1, "violations": 1, "advice_type_counts": {"type_mismatch": 1}}),
+    );
+    a.insert(
+        "gating".into(),
+        json!({"entities": 34, "violating_entities": 22}),
+    );
+    a.insert(
+        "diagnostic".into(),
+        json!({"entities": 34, "violating_entities": 0}),
+    );
+    // A clean run under any other key (the former overlay key included) is never the count source.
+    a.insert(
+        "subject".into(),
+        json!({"entities": 34, "violating_entities": 0}),
+    );
+    let report = suite_report(&a);
+    assert_eq!(
+        (&report["passed"], &report["total"], &report["failed"]),
+        (&json!(12), &json!(34), &json!(22)),
+        "passed/total/failed are the gating run's: {report}"
+    );
+    assert_eq!(report["kind"], json!("conformance"));
+    assert_eq!(report["origin"], json!("third-party"));
+    let diagnostic = &report["diagnostic"];
+    assert_eq!(diagnostic["kind"], json!("ours"));
+    assert_eq!(diagnostic["origin"], json!("ours"));
+    assert_eq!(diagnostic["gating"], json!(false));
+    assert_eq!(
+        (&diagnostic["entities"], &diagnostic["violating_entities"]),
+        (&json!(34), &json!(0))
+    );
+    // No gating run: zero cases, never a diagnostic run's counts.
+    a.remove("gating");
+    let report = suite_report(&a);
+    assert_eq!(
+        (&report["passed"], &report["total"], &report["failed"]),
+        (&json!(0), &json!(0), &json!(0))
+    );
 }
