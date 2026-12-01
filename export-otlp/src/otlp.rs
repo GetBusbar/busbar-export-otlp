@@ -184,11 +184,20 @@ pub(crate) const fn need_text(error: NeedErr) -> &'static str {
 /// What became of one delivery: the lines it writes and the answer it gives core.
 #[derive(Debug)]
 pub(crate) struct Settled {
-    pub(crate) notes: Vec<Note>,
+    pub(crate) transition_note: Option<Note>,
+    pub(crate) response_note: Option<Note>,
     pub(crate) answer: Result<(), Fail>,
 }
 
+impl Settled {
+    /// Transition diagnostics precede the response diagnostic; neither category is accumulated.
+    pub(crate) fn notes(&self) -> impl Iterator<Item = &Note> {
+        self.transition_note.iter().chain(self.response_note.iter())
+    }
+}
+
 /// One opened instance: its endpoint and the state of its admission.
+
 pub struct Otlp {
     endpoint: Endpoint,
     /// The first completed FETCH ends [`UNSETTLED`]. A refusal moves to [`REFUSED`]. Other
@@ -241,12 +250,13 @@ impl Otlp {
     ) -> Settled {
         let shown = self.endpoint.shown.as_str();
         let secrets = self.endpoint.secrets.as_slice();
-        let mut notes = Vec::new();
+        let mut transition_note = None;
         match &result {
             Err(error @ NeedErr::Denied) if self.settled_as(REFUSED) => {
-                notes.push(crate::cold::disabled_note(shown, *error));
+                transition_note = Some(crate::cold::disabled_note(shown, *error));
                 return Settled {
-                    notes,
+                    transition_note,
+                    response_note: None,
                     answer: Err(Self::disabled()),
                 };
             }
@@ -258,20 +268,19 @@ impl Otlp {
                             matches!(state, UNSETTLED | TRANSIENT).then_some(ADMITTED)
                         });
                 if first_response.is_ok() {
-                    notes.push(crate::cold::enabled_note(shown));
+                    transition_note = Some(crate::cold::enabled_note(shown));
                 }
             }
             Err(_) => {
                 self.settled_as(TRANSIENT);
             }
         }
-        let answer = match result {
+        let (answer, response_note) = match result {
             Ok(reply) if (200..300).contains(&reply.status) => {
-                partial_success(shown, secrets, reply, &mut notes);
-                Ok(())
+                (Ok(()), partial_success(shown, secrets, reply))
             }
             Ok(reply) => {
-                notes.push(crate::cold::non_2xx_note(shown, reply.status));
+                let note = crate::cold::non_2xx_note(shown, reply.status);
                 let mut fail = Fail::failed_because(
                     failed::F_UPSTREAM,
                     "the OTLP collector answered a non-2xx status",
@@ -281,14 +290,21 @@ impl Otlp {
                 if let Some(seconds) = retry_after(&reply, now_s) {
                     fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, seconds);
                 }
-                Err(fail)
+                (Err(fail), Some(note))
             }
             Err(error) => {
-                notes.push(crate::cold::transport_note(shown, error));
-                Err(Fail::from(error).with_error(TRANSPORT_FAILURE))
+                let note = crate::cold::transport_note(shown, error);
+                (
+                    Err(Fail::from(error).with_error(TRANSPORT_FAILURE)),
+                    Some(note),
+                )
             }
         };
-        Settled { notes, answer }
+        Settled {
+            transition_note,
+            response_note,
+            answer,
+        }
     }
 }
 
@@ -336,21 +352,18 @@ fn retry_after(reply: &Fetched, now_s: impl FnOnce() -> u64) -> Option<u64> {
 
 /// The lines a delivered 2xx's reply writes: a `partial_success` the collector reported (a rejection,
 /// a warning, a negative count), or a reply that is not a valid protobuf response.
-fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched, notes: &mut Vec<Note>) {
+fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched) -> Option<Note> {
     let partial = match proto::collector_response(reply.body) {
         Ok(partial) => partial,
         Err(decode) => {
-            notes.push(crate::cold::reply_invalid_note(
+            return Some(crate::cold::reply_invalid_note(
                 shown,
                 reply.status,
                 &decode,
             ));
-            return;
         }
     };
-    let Some((rejected_spans, message)) = partial else {
-        return;
-    };
+    let (rejected_spans, message) = partial?;
     let lossy;
     let message = match std::str::from_utf8(&message) {
         Ok(text) => text,
@@ -361,7 +374,7 @@ fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched, notes: &m
     };
     let message = scrub(message, secrets);
     let message = capped(&message);
-    notes.push(crate::cold::partial_note(shown, rejected_spans, &message));
+    Some(crate::cold::partial_note(shown, rejected_spans, &message))
 }
 
 /// `text` cut to [`MESSAGE_CAP`] characters, then `…`.
@@ -378,10 +391,18 @@ fn capped(text: &str) -> Cow<'_, str> {
 pub(crate) struct Batched {
     pub(crate) body: Option<Vec<u8>>,
     pub(crate) lines: u64,
-    pub(crate) notes: Vec<Note>,
+    pub(crate) not_json_note: Option<Note>,
+    pub(crate) no_identity_note: Option<Note>,
 }
 
 impl Batched {
+    /// Aggregate non-JSON diagnostics precede aggregate missing-identity diagnostics.
+    pub(crate) fn notes(&self) -> impl Iterator<Item = &Note> {
+        self.not_json_note
+            .iter()
+            .chain(self.no_identity_note.iter())
+    }
+
     /// The count on the call must match the number of records, including blank records.
     fn validate_count(self, stated: u32) -> Result<Self, Unreadable> {
         if self.lines != u64::from(stated) {
@@ -444,17 +465,13 @@ pub(crate) fn batch_of<'a>(
             proto::Line::NoIdentity => no_identity += 1,
         }
     }
-    let mut notes = Vec::new();
-    if not_json > 0 {
-        notes.push(crate::cold::not_json_note(not_json));
-    }
-    if no_identity > 0 {
-        notes.push(crate::cold::no_identity_note(no_identity));
-    }
+    let not_json_note = (not_json > 0).then(|| crate::cold::not_json_note(not_json));
+    let no_identity_note = (no_identity > 0).then(|| crate::cold::no_identity_note(no_identity));
     Ok(Batched {
         body: request.finish(),
         lines,
-        notes,
+        not_json_note,
+        no_identity_note,
     })
 }
 
@@ -554,7 +571,7 @@ impl Export for Otlp {
         let batched = batch
             .read(|lines| batch_of(lines)?.validate_count(stated))
             .map_err(Unreadable::fail)?;
-        for note in &batched.notes {
+        for note in batched.notes() {
             note.emit(cx.services());
         }
         let Some(body) = batched.body else {
@@ -573,7 +590,7 @@ impl Export for Otlp {
         };
         let result = cx.need(&request).await;
         let settled = self.settle_with_clock(result, || cx.services().now_s());
-        for note in &settled.notes {
+        for note in settled.notes() {
             note.emit(cx.services());
         }
         settled.answer?;
