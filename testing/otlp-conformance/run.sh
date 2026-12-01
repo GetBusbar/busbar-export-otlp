@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# THE OTLP SUITE (busbar registry id `otlp`): busbar-export-otlp exports into the official
+# THE OTLP CHECK (busbar registry id `otlp`; origin ours, not third-party conformance): busbar-export-otlp exports into the official
 # OpenTelemetry Collector (contrib), pinned by digest; every span it sent must arrive intact.
 #
 #   CONTROL           telemetrygen (the OpenTelemetry project's own generator, pinned by digest)
@@ -47,7 +47,7 @@ COLLECTOR_IMAGE="docker.io/otel/opentelemetry-collector-contrib@sha256:7f22d2a67
 TELEMETRYGEN_VERSION=0.163.0
 TELEMETRYGEN_IMAGE="ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen@sha256:569b79a39f8313db839a727e8eac161c66b8a6c2e633f2da4ad352ce7b383c23"
 PROTO_CRATE="opentelemetry-proto $(sed -n '/name = "opentelemetry-proto"/{n;s/version = "\(.*\)"/\1/p;}' "$ROOT/Cargo.lock" | head -1)"
-SPEC="OpenTelemetry Collector contrib $COLLECTOR_VERSION; OTLP/1.x ($PROTO_CRATE); telemetrygen $TELEMETRYGEN_VERSION"
+SPEC="Busbar own check (origin ours); receiver: OpenTelemetry Collector contrib $COLLECTOR_VERSION; OTLP/1.x ($PROTO_CRATE); telemetrygen $TELEMETRYGEN_VERSION"
 
 say() { printf 'otlp: %s\n' "$*" >&2; }
 REASONS=()
@@ -80,7 +80,7 @@ verdict() { # status armed reason
   {
     printf '{\n  "suite": "otlp",\n  "status": %s,\n  "armed": %s,\n' "$(json_string "$1")" "$armed"
     printf '  "standard": "OpenTelemetry Protocol (OTLP) 1.x",\n'
-    printf '  "plan": "busbar-export-otlp exporting into the official opentelemetry-collector-contrib; every span it sent arrives intact",\n'
+    printf '  "plan": "Busbar own check using the OpenTelemetry Collector as receiver: busbar-export-otlp exports into opentelemetry-collector-contrib and every span it sent must arrive intact (pass and total come from our check.rs)",\n'
     printf '  "spec_version": %s,\n  "reason": %s\n}\n' "$(json_string "$SPEC")" "$(json_string "$3")"
   } > "$OUT/verdict.json"
 }
