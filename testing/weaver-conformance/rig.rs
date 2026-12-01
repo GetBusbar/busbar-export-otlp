@@ -961,6 +961,82 @@ fn official_report_counts_require_the_pinned_statistics_shape() {
 }
 
 #[test]
+fn entity_counts_come_from_weavers_own_highest_advice_levels() {
+    let report = |highest: Value| json!({"statistics": {"total_entities": 34, "highest_advice_level_counts": highest}});
+    assert_eq!(
+        entity_counts(&report(json!({"improvement": 22}))).unwrap(),
+        (34, 0)
+    );
+    assert_eq!(
+        entity_counts(&report(json!({"violation": 3, "improvement": 1}))).unwrap(),
+        (34, 3)
+    );
+    for invalid in [
+        Value::Null,
+        json!({"violation": -1}),
+        json!({"violation": 35}),
+    ] {
+        let error = entity_counts(&report(invalid)).unwrap_err();
+        assert!(error.contains("highest_advice_level_counts"), "{error}");
+    }
+}
+
+#[test]
+fn the_suite_report_counts_graded_entities_and_states_both_controls() {
+    let held = |subject: Value| {
+        let mut a = Map::new();
+        a.insert("control".into(), json!({"exit_code": 0, "violations": 0}));
+        a.insert(
+            "negative".into(),
+            json!({"exit_code": 1, "violations": 1, "advice_type_counts": {"type_mismatch": 1}}),
+        );
+        a.insert("subject".into(), subject);
+        a
+    };
+    let report = suite_report(&held(json!({"entities": 34, "violating_entities": 0})));
+    assert_eq!(report["schema"], json!("busbar.conformance.report/1"));
+    assert_eq!(report["suite"]["version"], json!(VERSION));
+    assert_eq!(
+        (
+            &report["passed"],
+            &report["total"],
+            &report["failed"],
+            &report["skipped"]
+        ),
+        (&json!(34), &json!(34), &json!(0), &json!(0))
+    );
+    assert_eq!(
+        report["controls"],
+        json!({"control": "pass", "negative_control": "graded-red", "baseline": null})
+    );
+
+    let report = suite_report(&held(json!({"entities": 34, "violating_entities": 2})));
+    assert_eq!(
+        (&report["passed"], &report["failed"]),
+        (&json!(32), &json!(2))
+    );
+
+    let mut broken = held(json!({"entities": 34, "violating_entities": 0}));
+    broken.insert("control".into(), json!({"exit_code": 1, "violations": 1}));
+    broken.insert("negative".into(), json!({"exit_code": 0, "violations": 0}));
+    let report = suite_report(&broken);
+    assert_eq!(
+        report["controls"],
+        json!({"control": "fail", "negative_control": "not-red", "baseline": null})
+    );
+
+    let report = suite_report(&Map::new());
+    assert_eq!(
+        (&report["passed"], &report["total"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(
+        report["controls"],
+        json!({"control": "not-run", "negative_control": "not-run", "baseline": null})
+    );
+}
+
+#[test]
 fn a_download_that_does_not_match_its_pin_is_refused() {
     let scratch = Scratch::new("pin");
     let archive = scratch.0.join("weaver.tar.xz");
