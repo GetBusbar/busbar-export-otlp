@@ -4,17 +4,16 @@
 that invocation's passing Collector round-trip verdict and nonempty actual plugin
 span capture. It checks every captured resource, span, event and link attribute
 with official Weaver v0.28.0 and OpenTelemetry semantic conventions v1.45.0,
-plus the separately declared Busbar custom registry in `registry/busbar.yaml`.
+The gating verdict is the unmodified base registry alone; the separately declared Busbar custom registry in `registry/busbar.yaml` is evaluated and reported as a separate result with origin `ours`, never gating.
 Both archives are pinned by SHA-256; the registry also names its exact commit.
 
 The positive control is the registry's `service.name` string. The negative control
 changes only its type to integer and must produce the official `type_mismatch`
 violation. The subject uses unmodified official policies and `--fail-on violation`.
 `--include-unreferenced` includes the official dependency's attribute definitions.
-The combined-registry result validates Busbar's dynamic `busbar.*` metadata under
-its explicit `template[any]` declaration; it does not establish standard OTel
-semantics or a fixed value type for those custom fields. A separate base-only
-official-registry report remains visible, including its custom-attribute findings.
+The combined-registry (`subject`, origin `ours`) result does not gate and does not
+establish standard OTel semantics for `busbar.*` fields. Base-registry violations, including
+those on custom attributes, stay violations. Counts come from Weaver's own JSON statistics.
 No finding filters or severity overrides are used. All improvements/information
 remain in the retained report. Missing captures, failed prior OTLP checks, incomplete
 reports, missing controls and actual violations exit nonzero and fail CI.
