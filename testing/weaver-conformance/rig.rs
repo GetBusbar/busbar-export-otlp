@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Official Weaver checks on this invocation's real Collector-captured plugin spans.
 //!
-//! No custom advice policy, finding filter, or severity override. A declared Busbar registry
-//! extends the upstream schema; the base-only result is retained separately. This evaluates
+//! No custom advice policy, finding filter, or severity override. The gating verdict is the unmodified base
+//! semconv registry result. Our Busbar registry result is reported separately (origin `ours`). This evaluates
 //! traces/resources only: the plugin does not export metrics or logs.
 //!
 //! `testing/weaver-conformance/run.sh` runs [`weaver_conformance`] (ignored by ordinary test runs)
@@ -743,6 +743,12 @@ fn evaluate(
         "advice_level_counts": levels,
         "advice_type_counts": types,
         "report_sha256": digest(&report_path)?,
+        // Weaver's own cumulative statistics, copied verbatim.
+        "entities_run": report["statistics"]["total_entities"],
+        "entities_without_advice": report["statistics"]
+            .get("no_advice_count")
+            .cloned()
+            .unwrap_or(Value::Null),
     }))
 }
 
@@ -761,8 +767,8 @@ fn assess(
         json!({"attribute": {"name": "service.name", "value": "busbar-control", "type": "string"}}),
     ];
     let negative = vec![json!({"attribute": {"name": "service.name", "value": 42, "type": "int"}})];
-    let control = evaluate(&tool, &combined, "control", &control, evidence)?;
-    let negative = evaluate(&tool, &combined, "negative", &negative, evidence)?;
+    let control = evaluate(&tool, &registry, "control", &control, evidence)?;
+    let negative = evaluate(&tool, &registry, "negative", &negative, evidence)?;
     assessment.insert("control".into(), control.clone());
     assessment.insert("negative".into(), negative.clone());
     if !control_held(&control) {
@@ -798,13 +804,22 @@ fn assess(
     assessment.insert("official_base_only".into(), base.clone());
     let subject = evaluate(&tool, &combined, "subject", &sample, evidence)?;
     assessment.insert("subject".into(), subject.clone());
-    let pass = is_number(&subject["exit_code"], 0) && is_number(&subject["violations"], 0);
+    assessment.insert("gating".into(), json!("official_base_only"));
+    assessment.insert("origin_official_base_only".into(), json!("third-party"));
+    assessment.insert("origin_subject".into(), json!("ours"));
+    Ok(gate(count, &base, &subject))
+}
+
+/// The gating verdict and its reason from the two evaluations' own reports.
+fn gate(count: usize, base: &Value, ours: &Value) -> (bool, String) {
+    let pass = is_number(&base["exit_code"], 0) && is_number(&base["violations"], 0);
     let reason = format!(
-        "{count} actual exported spans; combined OTel + Busbar custom registry: {} violations; \
-         base-only OTel registry: {} violations (retained separately); traces only",
-        subject["violations"], base["violations"]
+        "GATING (third-party, official semconv v1.45.0 base registry, unmodified): {} entities run, \
+         {} violations; {count} actual exported spans. Reported separately, origin ours \
+         (Busbar custom registry busbar.yaml, not gating): {} violations; traces only",
+        base["entities_run"], base["violations"], ours["violations"]
     );
-    Ok((pass, reason))
+    (pass, reason)
 }
 
 /// The suite: writes `evidence/assessment.json`, `report.json` and `verdict.json` under
@@ -839,7 +854,7 @@ fn run() -> Res<bool> {
         &out.join("verdict.json"),
         json!({
             "suite": "otel-semconv-weaver", "status": status, "armed": true,
-            "standard": "OpenTelemetry semantic conventions plus Busbar custom metadata (exported traces)",
+            "standard": "OpenTelemetry semantic conventions v1.45.0 base registry (exported traces); verdict is the unmodified base-registry result",
             "plan": format!("{criteria}; positive and invalid-type controls; actual captured exporter spans"),
             "spec_version": format!("Weaver {VERSION}; semantic-conventions v1.45.0 ({REGISTRY_COMMIT})"),
             "reason": reason,
@@ -1293,4 +1308,20 @@ fn a_failed_decompression_removes_its_partial_stream() {
         !scratch.0.join("tool.tar-stream").exists(),
         "a failed decompression removes its partial stream"
     );
+}
+
+#[test]
+fn gating_verdict_uses_the_base_registry_only() {
+    let base = json!({"exit_code": 1, "violations": 22});
+    let ours = json!({"exit_code": 0, "violations": 0});
+    let (pass, reason) = gate(40, &base, &ours);
+    assert!(
+        !pass,
+        "base-registry violations must fail the gate: {reason}"
+    );
+    let clean = json!({"exit_code": 0, "violations": 0});
+    assert!(gate(40, &clean, &clean).0);
+    // A custom-registry failure alone never changes the gating verdict.
+    let ours_bad = json!({"exit_code": 1, "violations": 3});
+    assert!(gate(40, &clean, &ours_bad).0);
 }
