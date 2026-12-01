@@ -95,7 +95,10 @@ fn a_line_with_text_after_its_one_value_is_not_a_span() {
         let batch = records([line.as_bytes()]);
         let batched = crate::otlp::batch_body(&batch).expect("records");
         assert!(batched.body.is_none(), "{line}");
-        assert_eq!(batched.notes.len(), 1, "{line}");
-        assert!(batched.notes[0].text.contains("not JSON"), "{line}");
+        assert_eq!(batched.notes().count(), 1, "{line}");
+        assert!(
+            batched.notes().next().unwrap().text.contains("not JSON"),
+            "{line}"
+        );
     }
 }
