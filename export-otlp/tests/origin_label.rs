@@ -11,7 +11,7 @@ fn the_verdict_names_our_check_with_the_collector_as_receiver() {
     )
     .expect("run.sh");
     assert!(
-        run.contains("Busbar's own check using the OpenTelemetry Collector as receiver"),
+        run.contains("Busbar own check using the OpenTelemetry Collector as receiver"),
         "the plan says whose check this is"
     );
     assert!(

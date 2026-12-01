@@ -51,7 +51,7 @@ verdict() { # status armed reason
   {
     printf '{\n  "suite": "otlp",\n  "status": %s,\n  "armed": %s,\n' "$(json_string "$1")" "$armed"
     printf '  "standard": "OpenTelemetry Protocol (OTLP) 1.x",\n'
-    printf '  "plan": "Busbar's own check using the OpenTelemetry Collector as receiver: busbar-export-otlp exports into opentelemetry-collector-contrib and every span it sent must arrive intact (pass and total come from our check.rs)",\n'
+    printf '  "plan": "Busbar own check using the OpenTelemetry Collector as receiver: busbar-export-otlp exports into opentelemetry-collector-contrib and every span it sent must arrive intact (pass and total come from our check.rs)",\n'
     printf '  "spec_version": %s,\n  "reason": %s\n}\n' "$(json_string "$SPEC")" "$(json_string "$3")"
   } > "$OUT/verdict.json"
 }
