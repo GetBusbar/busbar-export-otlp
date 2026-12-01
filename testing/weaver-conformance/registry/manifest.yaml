@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# busbar-semconv: Busbar's own semantic-convention registry (origin ours, not OpenTelemetry's). Published
+# unchanged, versioned and sha256-pinned as the GitLab generic package busbar-semconv/<version> of
+# busbar-export-otlp (testing/weaver-conformance/publish-registry.sh); the pin is busbar-semconv.pin.
+# It depends on the official semantic conventions v1.45.0 through Weaver's own manifest dependency
+# mechanism, at the absolute, commit-pinned upstream archive (commit
+# fb30ca17193b551473b1f43c315482918ab6987c, its model directory). A changed file is a new version,
+# never a republication.
+file_format: definition_manifest/2.0
+schema_url: https://forge.example/schemas/busbar-semconv/1.6.0
+description: Busbar custom dynamic metadata (origin ours) over the official OpenTelemetry semantic conventions v1.45.0
+stability: development
+dependencies:
+  - schema_url: https://opentelemetry.io/schemas/1.45.0
+    registry_path: https://github.com/open-telemetry/semantic-conventions/archive/fb30ca17193b551473b1f43c315482918ab6987c.tar.gz[model]
