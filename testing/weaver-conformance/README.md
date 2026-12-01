@@ -11,13 +11,14 @@ busbar-semconv (origin ours) which depends on the unmodified official OpenTeleme
 conventions v1.45.0 through Weaver's own registry manifest `dependencies`. report.json's
 passed/total/failed are that run's entity counts and nothing else.
 
-busbar-semconv is `registry/` (`manifest.yaml`, `busbar.yaml`), published unchanged as the
-GitLab generic package `busbar-semconv/<version>` of this project by `publish-registry.sh`
-(this repository's CI on qa/main). `busbar-semconv.pin` names the version and every published
-file's SHA-256; the rig resolves the registry by that version and those digests from the package
-(or, under protected CI, from the controller's staging at
-`/opt/busbar-conformance/weaver/busbar-semconv/<version>/`), never from the working tree, and
-refuses any file off its pin. The published manifest declares the official registry by schema URL
+busbar-semconv is `registry/` (`manifest.yaml`, `busbar.yaml`), published unchanged by
+busbar-release `publish semconv` (busbar-ci `publish-semconv-*`) to
+`https://getbusbar.{dev,qa,com}/semconv/busbar/<version>/`. `busbar-semconv.pin` names the version and
+every published file's SHA-256. This repository PRODUCES the registry, so its gate reads the
+commit under test: the in-tree `registry/` files, copied into the work directory and held file by
+file to that pin (the bytes this commit publishes; an edit without a new pinned version is refused),
+never a fetched published copy, which would be circular before the first publication and stale after
+an edit. The published manifest declares the official registry by schema URL
 `https://opentelemetry.io/schemas/1.45.0` at the absolute, commit-pinned upstream archive
 `https://github.com/open-telemetry/semantic-conventions/archive/fb30ca17193b551473b1f43c315482918ab6987c.tar.gz[model]`
 (no relative paths): Weaver fetches it itself, so the gating run needs HTTPS egress to github.com.
