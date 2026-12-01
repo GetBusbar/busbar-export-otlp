@@ -611,6 +611,71 @@ fn report_counts(report: &Value, expected_samples: usize) -> Res<CountMaps<'_>> 
     ))
 }
 
+/// The report.json case counts, as Weaver itself graded them: `(entities, violating)`, where each
+/// entity (span, event, resource, attribute) it checked is one case, and a case fails when Weaver's
+/// highest advice for it is a violation (`statistics.highest_advice_level_counts.violation`).
+fn entity_counts(report: &Value) -> Res<(u64, u64)> {
+    let statistics = &report["statistics"];
+    let total = statistics
+        .get("total_entities")
+        .and_then(Value::as_u64)
+        .ok_or("Weaver statistics.total_entities must be a nonnegative integer")?;
+    let violating = count_map(statistics, "highest_advice_level_counts")?
+        .get("violation")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    if violating > total {
+        return Err(format!(
+            "Weaver statistics.highest_advice_level_counts.violation {violating} exceeds total_entities {total}"
+        ));
+    }
+    Ok((total, violating))
+}
+
+/// The official control held: no violation on a known-good sample.
+fn control_held(control: &Value) -> bool {
+    is_number(&control["exit_code"], 0) && !truthy(&control["violations"])
+}
+
+/// The official judge graded the planted type_mismatch red, and nothing else.
+fn negative_held(negative: &Value) -> bool {
+    is_number(&negative["exit_code"], 1)
+        && is_number(&negative["advice_type_counts"]["type_mismatch"], 1)
+        && is_number(&negative["violations"], 1)
+}
+
+/// `$CONFORMANCE_OUT/report.json` (busbar.conformance.report/1) from the evaluations recorded in
+/// `assessment`: the subject's entity counts and both controls' states (`not-run` when a leg never
+/// evaluated). `suite.commit` is the pinned semantic-conventions registry commit Weaver judges against.
+fn suite_report(assessment: &Map<String, Value>) -> Value {
+    let control = match assessment.get("control") {
+        None => "not-run",
+        Some(c) if control_held(c) => "pass",
+        Some(_) => "fail",
+    };
+    let negative = match assessment.get("negative") {
+        None => "not-run",
+        Some(n) if negative_held(n) => "graded-red",
+        Some(_) => "not-red",
+    };
+    let (total, failed) = assessment.get("subject").map_or((0, 0), |s| {
+        let total = s["entities"].as_u64().unwrap_or_default();
+        (
+            total,
+            s["violating_entities"].as_u64().unwrap_or(total).min(total),
+        )
+    });
+    json!({
+        "schema": "busbar.conformance.report/1",
+        "suite": {"name": "weaver registry live-check", "version": VERSION, "commit": REGISTRY_COMMIT},
+        "passed": total - failed,
+        "total": total,
+        "failed": failed,
+        "skipped": 0,
+        "controls": {"control": control, "negative_control": negative, "baseline": null},
+    })
+}
+
 /// One official `weaver registry live-check` over `sample`, with its report's required shape.
 fn evaluate(
     tool: &Path,
@@ -669,8 +734,11 @@ fn evaluate(
     let report_path = directory.join("live_check.json");
     let report = read_json(&report_path)?;
     let (levels, types) = report_counts(&report, sample.len()).map_err(ctx(name))?;
+    let (entities, violating) = entity_counts(&report).map_err(ctx(name))?;
     Ok(json!({
         "exit_code": rc,
+        "entities": entities,
+        "violating_entities": violating,
         "violations": levels.get("violation").and_then(Value::as_u64).unwrap_or_default(),
         "advice_level_counts": levels,
         "advice_type_counts": types,
@@ -697,13 +765,10 @@ fn assess(
     let negative = evaluate(&tool, &combined, "negative", &negative, evidence)?;
     assessment.insert("control".into(), control.clone());
     assessment.insert("negative".into(), negative.clone());
-    if !is_number(&control["exit_code"], 0) || truthy(&control["violations"]) {
+    if !control_held(&control) {
         return Err("official service.name control failed".into());
     }
-    if !is_number(&negative["exit_code"], 1)
-        || !is_number(&negative["advice_type_counts"]["type_mismatch"], 1)
-        || !is_number(&negative["violations"], 1)
-    {
+    if !negative_held(&negative) {
         return Err("official judge did not identify the planted type_mismatch".into());
     }
     let prior = out
@@ -742,7 +807,8 @@ fn assess(
     Ok((pass, reason))
 }
 
-/// The suite: writes `evidence/assessment.json` and `verdict.json` under `CONFORMANCE_OUT`.
+/// The suite: writes `evidence/assessment.json`, `report.json` and `verdict.json` under
+/// `CONFORMANCE_OUT`.
 fn run() -> Res<bool> {
     let out = PathBuf::from(std::env::var_os("CONFORMANCE_OUT").ok_or("CONFORMANCE_OUT is unset")?);
     fs::create_dir_all(&out).map_err(ctx("create CONFORMANCE_OUT"))?;
@@ -767,6 +833,7 @@ fn run() -> Res<bool> {
     let status = if pass { "pass" } else { "fail" };
     assessment.insert("status".into(), json!(status));
     assessment.insert("reason".into(), json!(reason));
+    write(&out.join("report.json"), suite_report(&assessment))?;
     write(&evidence.join("assessment.json"), Value::Object(assessment))?;
     write(
         &out.join("verdict.json"),

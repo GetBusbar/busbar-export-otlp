@@ -17,6 +17,16 @@
 #
 # The plugin exports traces only (its `traces` stream); metrics and logs are covered by the control.
 # Verdict: pass only when all three legs hold. Contract: testing/conformance/run.sh.
+#
+# REPORT ($CONFORMANCE_OUT/report.json, busbar.conformance.report/1), counted from the collector's
+# own file output (`otlp-check tally`): one case per fixture span, passed when it arrived exactly
+# once and intact, plus one failed case per span that arrived but was never sent.
+#   control           pass when every telemetrygen signal over both protocols arrived well-formed;
+#                     fail otherwise; not-run when the control collector did not start.
+#   negative_control  graded-red when every corrupt payload was refused, the file holds only the
+#                     one good delivery, and every planted loss was caught; not-red otherwise;
+#                     not-run when the subject leg did not run.
+#   baseline          null: the control is held to "everything arrived well-formed".
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,8 +52,27 @@ SPEC="OpenTelemetry Collector contrib $COLLECTOR_VERSION; OTLP/1.x ($PROTO_CRATE
 say() { printf 'otlp: %s\n' "$*" >&2; }
 REASONS=()
 note() { REASONS+=("$*"); say "FAIL: $*"; }
+# The report's control states and case counts (see REPORT above).
+CONTROL_STATE=not-run
+NEGATIVE_STATE=not-run
+NEGATIVE_MISSES=0
+neg_note() { NEGATIVE_MISSES=$((NEGATIVE_MISSES + 1)); note "$@"; }
+PASSED=0
+TOTAL=0
 
 source "$HERE/json.sh"
+
+report() {
+  {
+    printf '{\n  "schema": "busbar.conformance.report/1",\n'
+    printf '  "suite": {"name": "opentelemetry-collector-contrib", "version": %s, "commit": %s},\n' \
+      "$(json_string "$COLLECTOR_VERSION")" "$(json_string "${COLLECTOR_IMAGE##*@}")"
+    printf '  "passed": %d,\n  "total": %d,\n  "failed": %d,\n  "skipped": 0,\n' \
+      "$PASSED" "$TOTAL" "$((TOTAL - PASSED))"
+    printf '  "controls": {"control": "%s", "negative_control": "%s", "baseline": null}\n}\n' \
+      "$CONTROL_STATE" "$NEGATIVE_STATE"
+  } > "$OUT/report.json"
+}
 
 verdict() { # status armed reason
   local armed=false
@@ -319,6 +348,7 @@ if [ "$NATIVE" = 0 ] && { ! pinned COLLECTOR_IMAGE || ! pinned TELEMETRYGEN_IMAG
   verdict fail true "the pinned collector or telemetrygen image could not be pulled"; exit 1
 fi
 if collector_start control; then
+  control_from=${#REASONS[@]}
   for proto in http grpc; do
     flag=(--otlp-insecure)
     if [ "$proto" = grpc ]; then ep=collector:4317; else ep=collector:4318; flag+=(--otlp-http); fi
@@ -343,6 +373,7 @@ if collector_start control; then
       check control "$OUT/work/control" "ctl-$proto" "$sig" 5 || note "control ($proto $sig): $p"
     done
   done
+  if [ "${#REASONS[@]}" -eq "$control_from" ]; then CONTROL_STATE=pass; else CONTROL_STATE=fail; fi
 else
   note "control: the collector did not start"
 fi
@@ -361,7 +392,7 @@ if [ "$BUILT" = 1 ]; then
     if run_tool env BUSBAR_OTLP_DRIVER_MODE=body BUSBAR_OTLP_DRIVER_ARG1="$HERE/fixture.jsonl" BUSBAR_OTLP_DRIVER_ARG2="$OUT/work/body.bin" "$DRIVER" --ignored --exact conformance_driver::driver --nocapture && [ -s "$OUT/work/body.bin" ]; then
       BODY=1
     else
-      note "subject: no body built"
+      neg_note "subject: no body built"
     fi
 
     # negative controls on the wire: each MUST be refused with a 4xx.
@@ -370,11 +401,11 @@ if [ "$BUILT" = 1 ]; then
       local code
       if ! run_tool curl -sS --connect-timeout "$COMMAND_TIMEOUT_SECONDS" --max-time "$COMMAND_TIMEOUT_SECONDS" \
         -o /dev/null -w '%{http_code}' -X POST -H "content-type: $2" --data-binary "@$3" "$URL" > "$OUT/work/negative-status"; then
-        note "negative control: $1 request failed"
+        neg_note "negative control: $1 request failed"
         return
       fi
       code="$(cat "$OUT/work/negative-status")"
-      case "$code" in 4??) say "negative control: $1 -> $code (refused)";; *) note "negative control: $1 was answered $code, not refused";; esac
+      case "$code" in 4??) say "negative control: $1 -> $code (refused)";; *) neg_note "negative control: $1 was answered $code, not refused";; esac
     }
     neg "corrupt protobuf (garbage)" application/x-protobuf "$OUT/work/garbage.bin"
     if [ "$BODY" = 1 ]; then
@@ -387,20 +418,30 @@ if [ "$BUILT" = 1 ]; then
     collector_finish subject "$OUT/work/subject" traces || note "subject: collector stop or output capture failed"
     check compare "$HERE/fixture.jsonl" "$OUT/work/subject/traces.json" || note "subject: $p"
     echo "$p" >&2
+    # the report counts, from the same collector output the comparison read
+    if check tally "$HERE/fixture.jsonl" "$OUT/work/subject/traces.json" && read -r PASSED TOTAL <<<"$p" \
+      && [[ "$PASSED" =~ ^[0-9]+$ && "$TOTAL" =~ ^[0-9]+$ ]] && [ "$PASSED" -le "$TOTAL" ]; then
+      :
+    else
+      PASSED=0 TOTAL=0
+      note "subject: the spans could not be tallied: $p"
+    fi
     # the refused payloads wrote nothing: the file holds exactly the one delivery's spans
     n=; want=
     if check count "$OUT/work/subject/traces.json" && n="$p" && check want "$HERE/fixture.jsonl" && want="$p"; then
-      [ "$n" = "$want" ] || note "negative control: the collector holds $n spans, the one good delivery had $want"
+      [ "$n" = "$want" ] || neg_note "negative control: the collector holds $n spans, the one good delivery had $want"
     else
-      note "negative control: the spans could not be counted: $p"
+      neg_note "negative control: the spans could not be counted: $p"
     fi
-    check bites "$HERE/fixture.jsonl" "$OUT/work/subject/traces.json" || note "negative control: $p"
+    check bites "$HERE/fixture.jsonl" "$OUT/work/subject/traces.json" || neg_note "negative control: $p"
     echo "$p" >&2
+    if [ "$NEGATIVE_MISSES" -eq 0 ]; then NEGATIVE_STATE=graded-red; else NEGATIVE_STATE=not-red; fi
   else
     note "subject: the collector did not start"
   fi
 fi
 
+report
 if [ "${#REASONS[@]}" -eq 0 ]; then
   verdict pass true "control (telemetrygen http+grpc, traces+metrics+logs) round-tripped; corrupt protobuf and wrong content-type refused; planted losses caught; every plugin span arrived intact"
   exit $?
