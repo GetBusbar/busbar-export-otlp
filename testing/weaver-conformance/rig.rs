@@ -77,7 +77,7 @@ const WEAVER_TIMEOUT: Duration = Duration::from_secs(180);
 const DIAGNOSTIC_NAME: &str =
     "weaver live-check, official semconv v1.45.0 base registry alone, diagnostic only";
 
-type Res<T> = Result<T, String>;
+pub(crate) type Res<T> = Result<T, String>;
 type CountMaps<'a> = (&'a Map<String, Value>, &'a Map<String, Value>);
 
 fn ctx<E: std::fmt::Display>(what: impl std::fmt::Display) -> impl FnOnce(E) -> String {
@@ -410,9 +410,6 @@ fn provision(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<(PathB
 
 /// busbar-semconv, our published registry (origin ours): its version and every published file's sha256.
 const BUSBAR_SEMCONV_PIN: &str = include_str!("busbar-semconv.pin");
-/// The generic package the pinned version is published to (busbar-export-otlp, project 14).
-const BUSBAR_SEMCONV_PACKAGE: &str =
-    "https://github.com/api/v4/projects/14/packages/generic/busbar-semconv";
 /// A parsed [`BUSBAR_SEMCONV_PIN`].
 struct Pin {
     version: String,
@@ -465,14 +462,20 @@ fn parse_pin(text: &str) -> Res<Pin> {
     Ok(Pin { version, files })
 }
 
-/// Our published registry, resolved by its pinned version and sha256s (never from the working tree), in
-/// `work/gating/busbar-semconv-<version>`. Its manifest names the official registry by an absolute,
-/// commit-pinned upstream URL (Weaver's own manifest dependency mechanism; Weaver fetches it itself).
-/// Under protected CI the controller's staging
-/// (`<staged>/busbar-semconv/<version>/`) is read and nothing is downloaded; otherwise each file is
-/// fetched from the generic package. Every file is held to its pin either way. Returns the registry
-/// directory and its provenance record.
-fn busbar_registry(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<(PathBuf, Value)> {
+/// The repository's own busbar-semconv source (`testing/weaver-conformance/registry/`): the files
+/// busbar-release `publish semconv` publishes from this commit.
+fn in_tree_registry() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/weaver-conformance/registry")
+}
+
+/// busbar-semconv for the gating run, copied from `source` into `work/gating/busbar-semconv-<version>`
+/// and held file by file to busbar-semconv.pin (the same pin `publish semconv` enforces). export-otlp
+/// PRODUCES this registry, so its gate reads the commit under test ([`in_tree_registry`]): the exact
+/// bytes that commit publishes, never a fetched copy (circular before the first publication, stale after
+/// an edit). A missing, non-regular or off-pin file is refused. The manifest names the official registry
+/// by an absolute, commit-pinned upstream URL (Weaver's own manifest dependency mechanism; Weaver
+/// fetches it itself). Returns the registry directory and its provenance record.
+pub(crate) fn busbar_registry_from(work: &Path, source: &Path) -> Res<(PathBuf, Value)> {
     let pin = parse_pin(BUSBAR_SEMCONV_PIN)?;
     let gating = work.join("gating");
     fs::create_dir(&gating).map_err(ctx(format!("create {}", gating.display())))?;
@@ -480,34 +483,26 @@ fn busbar_registry(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<
     fs::create_dir(&directory).map_err(ctx(format!("create {}", directory.display())))?;
     let mut digests = Map::new();
     for (name, sha) in &pin.files {
-        let target = directory.join(name);
-        match staged {
-            Some(root) => {
-                let source = root.join("busbar-semconv").join(&pin.version).join(name);
-                let regular = fs::symlink_metadata(&source).is_ok_and(|m| m.file_type().is_file());
-                if !regular {
-                    return Err(format!(
-                        "controller did not stage the pinned busbar-semconv {} file {name}",
-                        pin.version
-                    ));
-                }
-                fs::copy(&source, &target).map_err(ctx(format!("copy {}", source.display())))?;
-                verify_download(&target, sha)?;
-            }
-            None => fetch(
-                &format!("{BUSBAR_SEMCONV_PACKAGE}/{}/{name}", pin.version),
-                sha,
-                &target,
-            )?,
+        let file = source.join(name);
+        let regular = fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file());
+        if !regular {
+            return Err(format!(
+                "busbar-semconv {} file {name} is not a regular file in {}",
+                pin.version,
+                source.display()
+            ));
         }
+        let target = directory.join(name);
+        fs::copy(&file, &target).map_err(ctx(format!("copy {}", file.display())))?;
+        verify_download(&target, sha)?;
         digests.insert(name.clone(), json!(sha));
     }
     let provenance = json!({
         "name": "busbar-semconv",
         "version": pin.version.as_str(),
         "origin": "ours",
-        "package": format!("{BUSBAR_SEMCONV_PACKAGE}/{}", pin.version),
-        "source": if staged.is_some() { "controller staging" } else { "generic package download" },
+        "source": "in-tree (the commit under test; publish semconv publishes these bytes)",
+        "path": "testing/weaver-conformance/registry",
         "sha256": digests,
     });
     Ok((directory, provenance))
@@ -883,7 +878,7 @@ fn assess(
 ) -> Res<(bool, String)> {
     let staged = std::env::var_os("CONFORMANCE_CAPABILITIES").map(|_| Path::new(STAGED));
     let (tool, official) = provision(work, staged, &fetch)?;
-    let (gating, provenance) = busbar_registry(work, staged, &fetch)?;
+    let (gating, provenance) = busbar_registry_from(work, &in_tree_registry())?;
     let cwd = gating.parent().ok_or("the gating registry has no parent")?;
     assessment.insert(
         "registries".into(),
@@ -1449,7 +1444,7 @@ fn a_failed_decompression_removes_its_partial_stream() {
 
 // ---- the published busbar-semconv registry (origin ours) ------------------------------------------
 
-/// The registry source this repository publishes as the generic package `busbar-semconv/<version>`.
+/// The registry source this repository publishes (busbar-release `publish semconv`), read for comparison.
 fn registry_source(name: &str) -> Vec<u8> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../testing/weaver-conformance/registry")
@@ -1499,70 +1494,33 @@ fn the_published_manifest_depends_on_the_pinned_official_registry() {
     assert!(manifest.contains("  - schema_url: https://opentelemetry.io/schemas/1.45.0\n"));
 }
 
+/// The gating registry is the in-tree source held to its pin; a symlink in place of a file is refused.
 #[test]
-fn the_published_registry_is_resolved_by_version_and_sha_never_from_the_working_tree() {
-    use std::cell::RefCell;
-    let pin = parse_pin(BUSBAR_SEMCONV_PIN).unwrap();
-
-    // Downloaded: one fetch per published file, at the package URL for the pinned version, held to its pin.
-    let scratch = Scratch::new("published");
-    let asked = RefCell::new(Vec::new());
-    let fetch = |url: &str, sha: &str, target: &Path| -> Res<()> {
-        asked.borrow_mut().push((url.to_owned(), sha.to_owned()));
-        let name = url.rsplit('/').next().unwrap();
-        fs::write(target, registry_source(name)).unwrap();
-        verify_download(target, sha)
-    };
-    let (dir, provenance) = busbar_registry(&scratch.0, None, &fetch).unwrap();
-    let want: Vec<(String, String)> = pin
-        .files
-        .iter()
-        .map(|(n, s)| {
-            (
-                format!("{BUSBAR_SEMCONV_PACKAGE}/{}/{n}", pin.version),
-                s.clone(),
-            )
-        })
-        .collect();
-    assert_eq!(*asked.borrow(), want);
-    for (name, _) in &pin.files {
+fn the_gating_registry_is_the_pinned_in_tree_source_and_refuses_a_symlink() {
+    let scratch = Scratch::new("in-tree");
+    let (dir, provenance) = busbar_registry_from(&scratch.0, &in_tree_registry()).unwrap();
+    for name in ["manifest.yaml", "busbar.yaml"] {
         assert_eq!(fs::read(dir.join(name)).unwrap(), registry_source(name));
     }
-    assert_eq!(provenance["origin"], json!("ours"));
-    assert_eq!(provenance["version"], json!(pin.version.as_str()));
-
-    // A published file that does not match its pin is refused.
-    let scratch = Scratch::new("tampered");
-    let tampered = |_: &str, sha: &str, target: &Path| -> Res<()> {
-        fs::write(target, b"groups: []\n").unwrap();
-        verify_download(target, sha)
-    };
-    let error = busbar_registry(&scratch.0, None, &tampered).unwrap_err();
-    assert!(error.contains("checksum"), "{error}");
-
-    // Staged (protected CI): the controller's copy, never a download, still held to the pin.
-    let forbidden = |_: &str, _: &str, _: &Path| -> Res<()> { panic!("network forbidden") };
-    let root = Scratch::new("staged-registry");
-    let staged = root.0.join("busbar-semconv").join(&pin.version);
-    fs::create_dir_all(&staged).unwrap();
-    for (name, _) in &pin.files {
-        fs::write(staged.join(name), registry_source(name)).unwrap();
-    }
-    let scratch = Scratch::new("from-staged");
-    let (dir, _) = busbar_registry(&scratch.0, Some(&root.0), &forbidden).unwrap();
     assert_eq!(
-        fs::read(dir.join("busbar.yaml")).unwrap(),
-        registry_source("busbar.yaml")
+        provenance["path"],
+        json!("testing/weaver-conformance/registry")
     );
-    fs::write(staged.join("busbar.yaml"), b"groups: []\n").unwrap();
-    let scratch = Scratch::new("staged-tampered");
-    let error = busbar_registry(&scratch.0, Some(&root.0), &forbidden).unwrap_err();
-    assert!(error.contains("checksum"), "{error}");
-    // Nothing staged: fail closed, no download and no working-tree fallback.
-    let empty = Scratch::new("staged-empty");
-    let scratch = Scratch::new("staged-missing");
-    let error = busbar_registry(&scratch.0, Some(&empty.0), &forbidden).unwrap_err();
-    assert!(error.contains("did not stage"), "{error}");
+
+    let linked = Scratch::new("linked-source");
+    fs::write(
+        linked.0.join("manifest.yaml"),
+        registry_source("manifest.yaml"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        in_tree_registry().join("busbar.yaml"),
+        linked.0.join("busbar.yaml"),
+    )
+    .unwrap();
+    let scratch = Scratch::new("linked");
+    let error = busbar_registry_from(&scratch.0, &linked.0).unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
 }
 
 /// The gate is the gating run alone (official base + published busbar registry); the diagnostic base-only
@@ -1600,11 +1558,7 @@ fn the_published_manifest_references_only_absolute_versioned_urls() {
     }
     // Nothing is provisioned beside the published registry for Weaver to find by a relative path.
     let scratch = Scratch::new("abs-published");
-    let fetch = |url: &str, sha: &str, target: &Path| -> Res<()> {
-        fs::write(target, registry_source(url.rsplit('/').next().unwrap())).unwrap();
-        verify_download(target, sha)
-    };
-    let (dir, _) = busbar_registry(&scratch.0, None, &fetch).unwrap();
+    let (dir, _) = busbar_registry_from(&scratch.0, &in_tree_registry()).unwrap();
     let beside: Vec<_> = fs::read_dir(dir.parent().unwrap())
         .unwrap()
         .map(|e| e.unwrap().file_name())
