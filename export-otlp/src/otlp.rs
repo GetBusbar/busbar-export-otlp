@@ -197,7 +197,6 @@ impl Settled {
 }
 
 /// One opened instance: its endpoint and the state of its admission.
-
 pub struct Otlp {
     endpoint: Endpoint,
     /// The first completed FETCH ends [`UNSETTLED`]. A refusal moves to [`REFUSED`]. Other
