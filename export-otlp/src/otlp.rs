@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::UNIX_EPOCH;
 
-use busbar_plugin_sdk::host::{level, HostExt};
+use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::export::{
     BadLine, Batch, Delivery, Export, ExportDescribe, Receipt, Stream,
@@ -51,12 +51,12 @@ pub const ERRORS: &[u16] = &[
     SKIPPED_RECORD,
     PARTIAL_WARNING,
 ];
-const DISABLED: u16 = 7140;
-const NON_2XX: u16 = 7141;
-const TRANSPORT_FAILURE: u16 = 7142;
-const PARTIAL_REJECTION: u16 = 7143;
-const SKIPPED_RECORD: u16 = 7144;
-const PARTIAL_WARNING: u16 = 7145;
+pub(crate) const DISABLED: u16 = 7140;
+pub(crate) const NON_2XX: u16 = 7141;
+pub(crate) const TRANSPORT_FAILURE: u16 = 7142;
+pub(crate) const PARTIAL_REJECTION: u16 = 7143;
+pub(crate) const SKIPPED_RECORD: u16 = 7144;
+pub(crate) const PARTIAL_WARNING: u16 = 7145;
 
 /// The most of a collector's reply body a FETCH carries back: the `partial_success` it reads is small.
 const REPLY_LIMIT: u64 = 64 * 1024;
@@ -81,10 +81,6 @@ pub(crate) struct Note {
 }
 
 impl Note {
-    fn new(level: u32, error: u16, text: String) -> Self {
-        Self { level, error, text }
-    }
-
     /// Written to the host's log.
     pub(crate) fn emit(&self, h: &impl HostExt) {
         h.log_error(self.level, self.error, &self.text);
@@ -171,7 +167,7 @@ impl<'a> std::ops::Deref for Headers<'a> {
 }
 
 /// The text of a failed Need, fixed (the host never says more), as a line shows it.
-const fn need_text(error: NeedErr) -> &'static str {
+pub(crate) const fn need_text(error: NeedErr) -> &'static str {
     match error {
         NeedErr::Denied => "the host refused the collector",
         NeedErr::Unavailable => "the collector is unreachable",
@@ -188,8 +184,16 @@ const fn need_text(error: NeedErr) -> &'static str {
 /// What became of one delivery: the lines it writes and the answer it gives core.
 #[derive(Debug)]
 pub(crate) struct Settled {
-    pub(crate) notes: Vec<Note>,
+    pub(crate) transition_note: Option<Note>,
+    pub(crate) response_note: Option<Note>,
     pub(crate) answer: Result<(), Fail>,
+}
+
+impl Settled {
+    /// Transition diagnostics precede the response diagnostic; neither category is accumulated.
+    pub(crate) fn notes(&self) -> impl Iterator<Item = &Note> {
+        self.transition_note.iter().chain(self.response_note.iter())
+    }
 }
 
 /// One opened instance: its endpoint and the state of its admission.
@@ -245,19 +249,13 @@ impl Otlp {
     ) -> Settled {
         let shown = self.endpoint.shown.as_str();
         let secrets = self.endpoint.secrets.as_slice();
-        let mut notes = Vec::new();
+        let mut transition_note = None;
         match &result {
             Err(error @ NeedErr::Denied) if self.settled_as(REFUSED) => {
-                notes.push(Note::new(
-                    level::ERROR,
-                    DISABLED,
-                    format!(
-                        "endpoint={shown} {:?}; disabling OTLP trace export",
-                        need_text(*error)
-                    ),
-                ));
+                transition_note = Some(crate::cold::disabled_note(shown, *error));
                 return Settled {
-                    notes,
+                    transition_note,
+                    response_note: None,
                     answer: Err(Self::disabled()),
                 };
             }
@@ -269,31 +267,19 @@ impl Otlp {
                             matches!(state, UNSETTLED | TRANSIENT).then_some(ADMITTED)
                         });
                 if first_response.is_ok() {
-                    notes.push(Note::new(
-                        level::INFO,
-                        0,
-                        format!("endpoint={shown} OTLP tracing enabled"),
-                    ));
+                    transition_note = Some(crate::cold::enabled_note(shown));
                 }
             }
             Err(_) => {
                 self.settled_as(TRANSIENT);
             }
         }
-        let answer = match result {
+        let (answer, response_note) = match result {
             Ok(reply) if (200..300).contains(&reply.status) => {
-                partial_success(shown, secrets, reply, &mut notes);
-                Ok(())
+                (Ok(()), partial_success(shown, secrets, reply))
             }
             Ok(reply) => {
-                notes.push(Note::new(
-                    level::WARN,
-                    NON_2XX,
-                    format!(
-                        "endpoint={shown} status={} OTLP span export returned a non-2xx status",
-                        reply.status
-                    ),
-                ));
+                let note = crate::cold::non_2xx_note(shown, reply.status);
                 let mut fail = Fail::failed_because(
                     failed::F_UPSTREAM,
                     "the OTLP collector answered a non-2xx status",
@@ -303,26 +289,21 @@ impl Otlp {
                 if let Some(seconds) = retry_after(&reply, now_s) {
                     fail = fail.with_fact(fact::FACT_RETRY_AFTER_S, seconds);
                 }
-                Err(fail)
+                (Err(fail), Some(note))
             }
             Err(error) => {
-                notes.push(Note::new(
-                    level::WARN,
-                    TRANSPORT_FAILURE,
-                    format!(
-                        "endpoint={shown} error={:?} OTLP span export {}",
-                        need_text(error),
-                        if matches!(error, NeedErr::Denied) {
-                            "was refused"
-                        } else {
-                            "failed"
-                        }
-                    ),
-                ));
-                Err(Fail::from(error).with_error(TRANSPORT_FAILURE))
+                let note = crate::cold::transport_note(shown, error);
+                (
+                    Err(Fail::from(error).with_error(TRANSPORT_FAILURE)),
+                    Some(note),
+                )
             }
         };
-        Settled { notes, answer }
+        Settled {
+            transition_note,
+            response_note,
+            answer,
+        }
     }
 }
 
@@ -370,25 +351,18 @@ fn retry_after(reply: &Fetched, now_s: impl FnOnce() -> u64) -> Option<u64> {
 
 /// The lines a delivered 2xx's reply writes: a `partial_success` the collector reported (a rejection,
 /// a warning, a negative count), or a reply that is not a valid protobuf response.
-fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched, notes: &mut Vec<Note>) {
+fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched) -> Option<Note> {
     let partial = match proto::collector_response(reply.body) {
         Ok(partial) => partial,
         Err(decode) => {
-            notes.push(Note::new(
-                level::WARN,
-                PARTIAL_WARNING,
-                format!(
-                    "endpoint={shown} status={} error={decode} OTLP collector reply is not a valid \
-                     protobuf response; partial-success details are unavailable",
-                    reply.status
-                ),
+            return Some(crate::cold::reply_invalid_note(
+                shown,
+                reply.status,
+                &decode,
             ));
-            return;
         }
     };
-    let Some((rejected_spans, message)) = partial else {
-        return;
-    };
+    let (rejected_spans, message) = partial?;
     let lossy;
     let message = match std::str::from_utf8(&message) {
         Ok(text) => text,
@@ -399,29 +373,7 @@ fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched, notes: &m
     };
     let message = scrub(message, secrets);
     let message = capped(&message);
-    let text = if rejected_spans < 0 {
-        (
-            PARTIAL_WARNING,
-            format!(
-                "endpoint={shown} rejected_spans={rejected_spans} OTLP collector reply carries a \
-                 negative rejected span count; partial-success details are unavailable: {message:?}"
-            ),
-        )
-    } else if rejected_spans > 0 {
-        (
-            PARTIAL_REJECTION,
-            format!(
-                "endpoint={shown} rejected_spans={rejected_spans} OTLP collector rejected part of \
-                 this batch: {message:?}"
-            ),
-        )
-    } else {
-        (
-            PARTIAL_WARNING,
-            format!("endpoint={shown} OTLP collector warned about this batch: {message:?}"),
-        )
-    };
-    notes.push(Note::new(level::WARN, text.0, text.1));
+    Some(crate::cold::partial_note(shown, rejected_spans, &message))
 }
 
 /// `text` cut to [`MESSAGE_CAP`] characters, then `…`.
@@ -429,7 +381,7 @@ fn capped(text: &str) -> Cow<'_, str> {
     let Some((end, _)) = text.char_indices().nth(MESSAGE_CAP) else {
         return Cow::Borrowed(text);
     };
-    Cow::Owned(format!("{}…", &text[..end]))
+    Cow::Owned(crate::cold::cut(text, end))
 }
 
 /// What a JSON-lines batch makes: the request body (`None` when no line is a span), the number of
@@ -438,10 +390,18 @@ fn capped(text: &str) -> Cow<'_, str> {
 pub(crate) struct Batched {
     pub(crate) body: Option<Vec<u8>>,
     pub(crate) lines: u64,
-    pub(crate) notes: Vec<Note>,
+    pub(crate) not_json_note: Option<Note>,
+    pub(crate) no_identity_note: Option<Note>,
 }
 
 impl Batched {
+    /// Aggregate non-JSON diagnostics precede aggregate missing-identity diagnostics.
+    pub(crate) fn notes(&self) -> impl Iterator<Item = &Note> {
+        self.not_json_note
+            .iter()
+            .chain(self.no_identity_note.iter())
+    }
+
     /// The count on the call must match the number of records, including blank records.
     fn validate_count(self, stated: u32) -> Result<Self, Unreadable> {
         if self.lines != u64::from(stated) {
@@ -473,22 +433,7 @@ pub(crate) enum Unreadable {
 impl Unreadable {
     /// The refusal `deliver` answers: the batch is the host's, and nothing of it was sent.
     pub(crate) fn fail(self) -> Fail {
-        match self {
-            Unreadable::Framing => Fail::refused_because(
-                refused::R_INVALID,
-                "a delivered batch is one TEXT record per line; its records do not frame",
-            ),
-            Unreadable::Tag(found) => Fail::refused_because(
-                refused::R_INVALID,
-                format!(
-                    "a delivered batch is one TEXT record per line; found record tag {found:#06x}"
-                ),
-            ),
-            Unreadable::Count { stated, found } => Fail::refused_because(
-                refused::R_INVALID,
-                format!("core stated {stated} lines for a delivered batch that holds {found}"),
-            ),
-        }
+        crate::cold::unreadable(self)
     }
 }
 
@@ -519,27 +464,13 @@ pub(crate) fn batch_of<'a>(
             proto::Line::NoIdentity => no_identity += 1,
         }
     }
-    let mut notes = Vec::new();
-    if not_json > 0 {
-        notes.push(Note::new(
-            level::WARN,
-            SKIPPED_RECORD,
-            format!("records={not_json} OTLP span export skipped a line that is not JSON"),
-        ));
-    }
-    if no_identity > 0 {
-        notes.push(Note::new(
-            level::WARN,
-            SKIPPED_RECORD,
-            format!(
-                "records={no_identity} OTLP span export skipped a record with no span identity"
-            ),
-        ));
-    }
+    let not_json_note = (not_json > 0).then(|| crate::cold::not_json_note(not_json));
+    let no_identity_note = (no_identity > 0).then(|| crate::cold::no_identity_note(no_identity));
     Ok(Batched {
         body: request.finish(),
         lines,
-        notes,
+        not_json_note,
+        no_identity_note,
     })
 }
 
@@ -552,12 +483,8 @@ const USERINFO_REFUSED: &str =
 /// The settings as [`OtlpSettings`], or the one refusal `check` and `open` both give: serde's words,
 /// a non-object bag, a non-HTTP(S) URL, or an ambiguous credential-bearing URL.
 pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
-    let settings = OtlpSettings::parse(bag).map_err(|error| {
-        Fail::refused_because(
-            refused::R_CONFIG,
-            format!("settings: {}", crate::config::words(&error)),
-        )
-    })?;
+    let settings = OtlpSettings::parse(bag)
+        .map_err(|error| crate::cold::settings_words(&crate::config::words(&error)))?;
     // A Serde struct may also deserialize positionally. Its settings schema requires an object.
     if bag.trim_ascii_start().starts_with(b"[") {
         return Err(Fail::refused_because(
@@ -573,19 +500,12 @@ pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
     }
     match crate::parsed_url(&settings.url) {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Ok(settings),
-        Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => Err(Fail::refused_because(
-            refused::R_CONFIG,
-            format!(
-                "settings: url `{}` must be an http:// or https:// URL",
-                log_target(&settings.url)
-            ),
-        )),
-        Err(error) => Err(Fail::refused_because(
-            refused::R_CONFIG,
-            format!(
-                "settings: url `{}` could not be parsed: {error}",
-                log_target(&settings.url)
-            ),
+        Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => {
+            Err(crate::cold::url_scheme(&log_target(&settings.url)))
+        }
+        Err(error) => Err(crate::cold::url_unparsed(
+            &log_target(&settings.url),
+            &error,
         )),
     }
 }
@@ -650,7 +570,7 @@ impl Export for Otlp {
         let batched = batch
             .read(|lines| batch_of(lines)?.validate_count(stated))
             .map_err(Unreadable::fail)?;
-        for note in &batched.notes {
+        for note in batched.notes() {
             note.emit(cx.services());
         }
         let Some(body) = batched.body else {
@@ -669,7 +589,7 @@ impl Export for Otlp {
         };
         let result = cx.need(&request).await;
         let settled = self.settle_with_clock(result, || cx.services().now_s());
-        for note in &settled.notes {
+        for note in settled.notes() {
             note.emit(cx.services());
         }
         settled.answer?;

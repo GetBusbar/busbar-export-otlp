@@ -3,17 +3,39 @@
 `otel-semconv-weaver` runs after `otlp` in the native conformance job. It requires
 that invocation's passing Collector round-trip verdict and nonempty actual plugin
 span capture. It checks every captured resource, span, event and link attribute
-with official Weaver v0.28.0 and OpenTelemetry semantic conventions v1.45.0,
-The gating verdict is the unmodified base registry alone; the separately declared Busbar custom registry in `registry/busbar.yaml` is evaluated and reported as a separate result with origin `ours`, never gating.
+with official Weaver v0.28.0 (kind conformance, origin third-party).
+
+THE GATING RUN is unmodified Weaver, built-in policies, `--fail-on violation`, an empty
+`--config` (no advice policies, filters or overrides), against our PUBLISHED registry
+busbar-semconv (origin ours) which depends on the unmodified official OpenTelemetry semantic
+conventions v1.45.0 through Weaver's own registry manifest `dependencies`. report.json's
+passed/total/failed are that run's entity counts and nothing else.
+
+busbar-semconv is `registry/` (`manifest.yaml`, `busbar.yaml`), published unchanged by
+busbar-release `publish semconv` (busbar-ci `publish-semconv-*`) to
+`https://getbusbar.{dev,qa,com}/semconv/busbar/<version>/`. `busbar-semconv.pin` names the version and
+every published file's SHA-256. This repository PRODUCES the registry, so its gate reads the
+commit under test: the in-tree `registry/` files, copied into the work directory and held file by
+file to that pin (the bytes this commit publishes; an edit without a new pinned version is refused),
+never a fetched published copy, which would be circular before the first publication and stale after
+an edit. The published manifest declares the official registry by schema URL
+`https://opentelemetry.io/schemas/1.45.0` at the absolute, commit-pinned upstream archive
+`https://github.com/open-telemetry/semantic-conventions/archive/fb30ca17193b551473b1f43c315482918ab6987c.tar.gz[model]`
+(no relative paths): Weaver fetches it itself, so the gating run needs HTTPS egress to github.com.
+A changed registry file is a new version (the pin test refuses a source that differs from its pin),
+never a republication; publishing an existing version with other bytes fails.
+
+The official base registry alone is run once more as a DIAGNOSTIC (kind ours, origin ours,
+never gating): it is reported only in report.json's separate `diagnostic` field and in the
+evidence, never in passed/total.
 Both archives are pinned by SHA-256; the registry also names its exact commit.
 
 The positive control is the registry's `service.name` string. The negative control
 changes only its type to integer and must produce the official `type_mismatch`
-violation. The subject uses unmodified official policies and `--fail-on violation`.
+violation; both run against the gating registry.
 `--include-unreferenced` includes the official dependency's attribute definitions.
-The combined-registry (`subject`, origin `ours`) result does not gate and does not
-establish standard OTel semantics for `busbar.*` fields. Base-registry violations, including
-those on custom attributes, stay violations. Counts come from Weaver's own JSON statistics.
+busbar-semconv does not establish standard OTel semantics for `busbar.*` fields.
+Counts come from Weaver's own JSON statistics.
 No finding filters or severity overrides are used. All improvements/information
 remain in the retained report. Missing captures, failed prior OTLP checks, incomplete
 reports, missing controls and actual violations exit nonzero and fail CI.
@@ -53,10 +75,12 @@ checks independently verify it for projected fields, full spans and events.
 Primary sources:
 - https://github.com/open-telemetry/weaver/tree/v0.28.0
 - https://github.com/open-telemetry/weaver/blob/v0.28.0/src/registry/live_check.rs
+- https://github.com/open-telemetry/weaver/blob/v0.28.0/crates/weaver_semconv/src/v2/manifest.rs (manifest `dependencies`)
 - https://github.com/open-telemetry/semantic-conventions/tree/fb30ca17193b551473b1f43c315482918ab6987c
 
 Protected native CI supplies the pinned Weaver executable and semantic-convention
-model read-only under `/opt/busbar-conformance/weaver/{weaver,registry}`. With the
+model read-only under `/opt/busbar-conformance/weaver/{weaver,registry}`, and the
+published busbar-semconv files under `/opt/busbar-conformance/weaver/busbar-semconv/<version>/`. With the
 controller capability manifest present, provisioning is strictly offline and
 missing staged inputs fail; the official live-check policy and controls are
 unchanged.
