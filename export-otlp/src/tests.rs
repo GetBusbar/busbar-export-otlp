@@ -1110,3 +1110,20 @@ fn guarded_lossy_text_matches_utf8_replacement_boundaries() {
 
 #[path = "tests/generic_attrs.rs"]
 mod generic_attrs;
+
+#[test]
+fn collector_partial_success_keeps_warning_and_rejection_diagnostics_distinct() {
+    let endpoint = "https://collector.example/v1/traces";
+    for (rejected, code, phrase) in [
+        (-1, 7145, "negative rejected span count"),
+        (0, 7145, "collector warned about this batch"),
+        (2, 7143, "collector rejected part of this batch"),
+    ] {
+        let note = crate::cold::partial_note(endpoint, rejected, "fixture-detail");
+        assert_eq!(note.level, busbar_plugin_sdk::host::level::WARN);
+        assert_eq!(note.error, code);
+        assert!(note.text.contains(endpoint));
+        assert!(note.text.contains(phrase));
+        assert!(note.text.contains("fixture-detail"));
+    }
+}
