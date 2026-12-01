@@ -1412,6 +1412,25 @@ mod tests {
     }
 
     #[test]
+    fn the_tally_counts_each_fixture_span_that_arrived_intact_and_every_unexpected_one() {
+        let traces = collected();
+        assert_eq!(tally(FIXTURE, &traces).unwrap(), (3, 3));
+        let shifted = traces.replace("1700000000000100000", "1700000000000100001");
+        assert_eq!(tally(FIXTURE, &shifted).unwrap(), (2, 3));
+        let wrong = traces.replace(r#"{"stringValue":"busbar"}"#, r#"{"stringValue":"other"}"#);
+        assert_eq!(tally(FIXTURE, &wrong).unwrap(), (0, 3));
+        assert_eq!(tally(FIXTURE, "").unwrap(), (0, 3));
+        // a span id the fixture never sent: the sent span is missing and the stranger is counted
+        let changed = traces.replace("00000000000000b5", "ffffffffffffffff");
+        assert_eq!(tally(FIXTURE, &changed).unwrap(), (2, 4));
+        // every span delivered twice: none arrived exactly once
+        assert_eq!(
+            tally(FIXTURE, &format!("{traces}{traces}")).unwrap(),
+            (0, 3)
+        );
+    }
+
+    #[test]
     fn the_counts_and_an_unreadable_file_are_reported_as_the_suite_reads_them() {
         let dir = std::env::temp_dir().join(format!("otlp-check-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1421,6 +1440,10 @@ mod tests {
         let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
         assert_eq!(run("count", &[path(&traces)]), ("3\n".to_string(), true));
         assert_eq!(run("want", &[path(&fixture)]), ("3\n".to_string(), true));
+        assert_eq!(
+            run("tally", &[path(&fixture), path(&traces)]),
+            ("3 3\n".to_string(), true)
+        );
         let (report, clean) = run("compare", &[path(&fixture), path(&dir.join("absent"))]);
         assert!(
             !clean && report.starts_with("FAIL: cannot evaluate OTLP collector output: OSError"),
