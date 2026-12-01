@@ -311,7 +311,7 @@ pinned() {
     return $?
   fi
   local f="$OUT/work/pulled-$1"
-  run_tool bash -c '. "$1/ci/instruments/registry.sh" && pull_pinned "$2" >&2 && printf %s "$img" > "$3"' pinned \
+  run_tool bash -c '. "$1/conformance/instruments/registry.sh" && pull_pinned "$2" >&2 && printf %s "$img" > "$3"' pinned \
     "$P" "${!1}" "$f" || return 1
   printf -v "$1" %s "$(cat "$f")"
 }
