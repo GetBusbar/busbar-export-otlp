@@ -735,13 +735,18 @@ fn assess(
     assessment.insert("official_base_only".into(), base.clone());
     let subject = evaluate(&tool, &combined, "subject", &sample, evidence)?;
     assessment.insert("subject".into(), subject.clone());
-    let pass = is_number(&subject["exit_code"], 0) && is_number(&subject["violations"], 0);
+    Ok(gate(count, &base, &subject))
+}
+
+/// The gating verdict and its reason from the two evaluations' own reports.
+fn gate(count: usize, base: &Value, ours: &Value) -> (bool, String) {
+    let pass = is_number(&ours["exit_code"], 0) && is_number(&ours["violations"], 0);
     let reason = format!(
         "{count} actual exported spans; combined OTel + Busbar custom registry: {} violations; \
          base-only OTel registry: {} violations (retained separately); traces only",
-        subject["violations"], base["violations"]
+        ours["violations"], base["violations"]
     );
-    Ok((pass, reason))
+    (pass, reason)
 }
 
 /// The suite: writes `evidence/assessment.json` and `verdict.json` under `CONFORMANCE_OUT`.
@@ -1152,4 +1157,20 @@ fn a_failed_decompression_removes_its_partial_stream() {
         !scratch.0.join("tool.tar-stream").exists(),
         "a failed decompression removes its partial stream"
     );
+}
+
+#[test]
+fn gating_verdict_uses_the_base_registry_only() {
+    let base = json!({"exit_code": 1, "violations": 22});
+    let ours = json!({"exit_code": 0, "violations": 0});
+    let (pass, reason) = gate(40, &base, &ours);
+    assert!(
+        !pass,
+        "base-registry violations must fail the gate: {reason}"
+    );
+    let clean = json!({"exit_code": 0, "violations": 0});
+    assert!(gate(40, &clean, &clean).0);
+    // A custom-registry failure alone never changes the gating verdict.
+    let ours_bad = json!({"exit_code": 1, "violations": 3});
+    assert!(gate(40, &clean, &ours_bad).0);
 }
