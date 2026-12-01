@@ -5,7 +5,9 @@
 # Collector-captured plugin spans (see README.md). The evaluation itself is the Rust rig
 # testing/weaver-conformance/rig.rs, compiled into busbar-export-otlp's test target with the
 # workspace's lock (like the collector driver) and run here as its one ignored test. It writes
-# $CONFORMANCE_OUT/verdict.json and $CONFORMANCE_OUT/evidence/; this script only builds and runs it.
+# $CONFORMANCE_OUT/verdict.json, $CONFORMANCE_OUT/report.json (busbar.conformance.report/1: the
+# entities Weaver graded and both controls, from Weaver's own live_check.json) and
+# $CONFORMANCE_OUT/evidence/; this script only builds and runs it.
 #
 #   CONFORMANCE_OUT            an empty directory; the sibling ../otlp holds this invocation's
 #                              passing OTLP verdict and its capture
