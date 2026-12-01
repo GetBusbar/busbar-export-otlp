@@ -13,7 +13,7 @@
 //! in tag order with each proto3 default left out, which is the byte layout `prost`'s derive writes
 //! for these messages. Only the collector's reply is decoded with `prost`.
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use prost::{bytes::Bytes, Message as _};
 
 use crate::doc::{Children, Doc, Kind, V};

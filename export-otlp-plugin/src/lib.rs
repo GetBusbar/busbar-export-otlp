@@ -11,7 +11,7 @@ pub use busbar_export_otlp::PLUGIN;
 // The exported entry, behind `dropped-in` (the cdylib build only): a build that links this crate as a row,
 // alone or beside others, must carry no `busbar_plugin` symbol.
 #[cfg(feature = "dropped-in")]
-busbar_plugin_abi::export!(busbar_export_otlp::PLUGIN);
+busbar_plugin_sdk::export!(busbar_export_otlp::PLUGIN);
 
 #[cfg(test)]
 mod tests {
@@ -20,7 +20,7 @@ mod tests {
     #[test]
     fn dropped_in_gates_the_one_export_invocation() {
         let source = include_str!("lib.rs");
-        let needle = concat!("busbar_plugin_abi", "::export!(");
+        let needle = concat!("busbar_plugin_sdk", "::export!(");
         let lines: Vec<&str> = source.lines().collect();
         let at: Vec<usize> = (0..lines.len())
             .filter(|&i| lines[i].starts_with(needle))

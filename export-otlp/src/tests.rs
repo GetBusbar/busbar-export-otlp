@@ -982,14 +982,14 @@ fn a_userinfo_beside_no_host_or_under_file_is_cut_as_unparsed() {
 
 #[test]
 fn credential_results_keep_the_shared_secure_owner() {
-    use busbar_plugin_abi::secure::SecureVec;
+    use busbar_plugin_sdk::secure::SecureVec;
 
     let _: SecureVec = userinfo::percent_decode(b"owned%FFoctets");
     let _: Option<SecureVec> = userinfo::basic_authorization("owned", Some("credential"));
     let _: (String, Option<SecureVec>) = split_credentials("https://owned:credential@host/");
     let _: Vec<SecureVec> = secret_parts("https://owned:credential@host/");
-    let _: fn(SecureVec) -> Result<Option<(i64, prost::bytes::Bytes)>, prost::DecodeError> =
-        proto::collector_response;
+    type Collected = Result<Option<(i64, prost::bytes::Bytes)>, prost::DecodeError>;
+    let _: fn(SecureVec) -> Collected = proto::collector_response;
 }
 
 #[test]

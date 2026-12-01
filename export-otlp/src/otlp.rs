@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE PLUGIN: the OTLP sink on the export kind (`busbar_plugin_abi::Export`, IF §8.5), opened by
-//! [`Open`] and exported as [`PLUGIN`].
+//! THE PLUGIN: the OTLP sink on the export kind (`busbar_plugin_sdk::typed::export::Export`, IF §8.5), opened by
+//! [`Plugin`] and exported as [`PLUGIN`].
 //!
 //! * `check` — the settings parse as [`OtlpSettings`], refusing in serde's words, for a url that is
 //!   not `http://` or `https://`, or for an ambiguous credential-bearing URL; it states the one
@@ -21,15 +21,15 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::UNIX_EPOCH;
 
-use busbar_plugin_abi::export::{self, Ack};
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::need::{fetch, Fetch, Fetched, NeedErr};
-use busbar_plugin_abi::need::{egress, ChainBytes, TrustHandle};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag, Records, Reply, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::Export;
+use busbar_plugin_sdk::host::{level, HostExt};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::export::{
+    BadLine, Batch, Delivery, Export, ExportDescribe, Receipt, Stream,
+};
+use busbar_plugin_sdk::typed::{
+    egress, endpoint_purpose, fact, failed, refused, Ctx, Describe, Endpoints, Fail, Fetch,
+    Fetched, NeedErr, Plugin, TrustHandle,
+};
 
 use crate::{
     log_target, proto, scrub, secret_parts, split_credentials, OtlpSettings, CONTENT_TYPE,
@@ -86,7 +86,7 @@ impl Note {
     }
 
     /// Written to the host's log.
-    pub(crate) fn emit(&self, h: &Host) {
+    pub(crate) fn emit(&self, h: &impl HostExt) {
         h.log_error(self.level, self.error, &self.text);
     }
 }
@@ -499,19 +499,21 @@ impl Unreadable {
 /// `TEXT`, or that does not frame, refuses the whole batch: nothing has been sent.
 ///
 /// The one pipeline from a `traces` batch to its request (a record encodes through [`proto::Batch`]).
-pub(crate) fn batch_body(batch: &[u8]) -> Result<Batched, Unreadable> {
+pub(crate) fn batch_of<'a>(
+    batch: impl Iterator<Item = Result<&'a [u8], BadLine>>,
+) -> Result<Batched, Unreadable> {
     let mut request = proto::Batch::default();
     let (mut not_json, mut no_identity, mut lines) = (0usize, 0usize, 0u64);
-    for read in Records::new(batch) {
-        let record = read.map_err(|_| Unreadable::Framing)?;
-        if record.tag != tag::TEXT {
-            return Err(Unreadable::Tag(record.tag));
-        }
+    for read in batch {
+        let line = read.map_err(|bad| match bad {
+            BadLine::Framing => Unreadable::Framing,
+            BadLine::NotALine(tag) => Unreadable::Tag(tag),
+        })?;
         lines += 1;
-        if record.body.iter().all(u8::is_ascii_whitespace) {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match request.push_line(record.body) {
+        match request.push_line(line) {
             proto::Line::Span => {}
             proto::Line::NotJson => not_json += 1,
             proto::Line::NoIdentity => no_identity += 1,
@@ -588,27 +590,20 @@ pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
     }
 }
 
-/// `ACK{accepted}`: the first `accepted` lines of the batch are the sink's. No `CUSTODY`: an OTLP 2xx is
-/// ACCEPTED, which is what an answer without one means.
-fn ack(accepted: u64) -> Result<Reply, Fail> {
-    let mut reply = Reply::new();
-    reply.put_pod(export::tag::ACK, &Ack { accepted })?;
-    Ok(reply)
-}
+impl Plugin for Otlp {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
 
-impl Open for Otlp {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let settings = config.with(parsed)?;
+    fn open(cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        let settings = parsed(settings)?;
         let (endpoint, notes) = Endpoint::of(&settings);
         for note in &notes {
-            note.emit(h);
+            note.emit(cx.services());
         }
         Ok(Self::new(endpoint))
     }
 
-    fn check(h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        let _ = h;
-        let settings = parsed(config)?;
+    fn check(_cx: Ctx<'static>, settings: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        let settings = parsed(settings)?;
         let (mut collector, _) = split_credentials(&settings.url);
         ends.fetch(&collector, egress::LOOPBACK_ALLOWED);
         crate::owners::wipe(&mut collector);
@@ -616,46 +611,50 @@ impl Open for Otlp {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.methods(export::M_DELIVER)
-            .facts(export::FB_SPAN_RECORDS)
-            .schema(SETTINGS_SCHEMA)
-            .ref_path("/url")
-            .endpoint_path(busbar_plugin_abi::records::endpoint_purpose::FETCH, "/url")
+        d.ref_path("/url")
+            .endpoint_path(endpoint_purpose::FETCH, "/url")
             .errors(ERRORS)
-            .item(export::tag::D_STREAMS, &[export::STREAM_TRACES as u8]);
+            .streams(&[Stream::TRACES]);
     }
 }
 
+/// Only the `traces` stream is carried; any other is REFUSED R_INVALID.
+fn carried(stream: Stream) -> Result<(), Fail> {
+    if stream != Stream::TRACES {
+        return Err(Fail::refused_because(
+            refused::R_INVALID,
+            "this sink carries only the traces stream",
+        ));
+    }
+    Ok(())
+}
+
 impl Export for Otlp {
+    const DELIVERS: bool = true;
+    const SPAN_RECORDS: bool = true;
+
     async fn deliver(
         &self,
-        h: &'static Host,
-        stream: u32,
-        delivery: u64,
-        attempt: u32,
-        lines: u32,
-        batch: ChainBytes,
-    ) -> Result<Reply, Fail> {
+        cx: Ctx<'static>,
+        delivery: Delivery,
+        batch: Batch,
+        out: &mut Receipt,
+    ) -> Result<(), Fail> {
         // The sink keeps no per-line key and does not retry (core owns both): `delivery` and `attempt`
         // name a line set an OTLP collector has no idempotency key for.
-        let _ = (delivery, attempt);
-        if stream != export::STREAM_TRACES {
-            return Err(Fail::refused_because(
-                refused::R_INVALID,
-                "this sink carries only the traces stream",
-            ));
-        }
+        carried(delivery.stream)?;
         if self.refused() {
             return Err(Self::disabled());
         }
+        let stated = batch.lines();
         let batched = batch
-            .with(|bytes| batch_body(bytes)?.validate_count(lines))
+            .read(|lines| batch_of(lines)?.validate_count(stated))
             .map_err(Unreadable::fail)?;
         for note in &batched.notes {
-            note.emit(h);
+            note.emit(cx.services());
         }
         let Some(body) = batched.body else {
-            return ack(batched.lines);
+            return Ok(out.ack(batched.lines)?);
         };
         let headers = self.endpoint.headers();
         let request = Fetch {
@@ -668,17 +667,23 @@ impl Export for Otlp {
             cert: None,
             egress: egress::LOOPBACK_ALLOWED,
         };
-        let result = fetch(&request).await;
-        let settled = self.settle_with_clock(result, || h.now_s());
+        let result = cx.need(&request).await;
+        let settled = self.settle_with_clock(result, || cx.services().now_s());
         for note in &settled.notes {
-            note.emit(h);
+            note.emit(cx.services());
         }
         settled.answer?;
-        ack(batched.lines)
+        Ok(out.ack(batched.lines)?)
     }
 }
 
-busbar_plugin_abi::plugin!(Export, Otlp, former_names: "otlp");
+busbar_plugin_sdk::typed_plugin!(Export, Otlp, former_names: "otlp");
+
+#[cfg(test)]
+#[path = "batch_tests.rs"]
+mod batch_tests;
+#[cfg(test)]
+pub(crate) use batch_tests::batch_body;
 
 #[cfg(test)]
 #[path = "otlp_tests.rs"]

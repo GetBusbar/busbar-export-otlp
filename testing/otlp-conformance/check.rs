@@ -4,6 +4,7 @@
 //!
 //!   compare  <fixture.jsonl> <traces.json>     every fixture span arrived intact
 //!   bites    <fixture.jsonl> <traces.json>     the comparison catches planted damage
+//!   tally    <fixture.jsonl> <traces.json>     print "<passed> <total>": the report.json counts
 //!   control  <dir> <service> <signal> <min>    telemetrygen data arrived well-formed
 //!   count    <traces.json>                     print the number of spans the collector wrote
 //!   want     <fixture.jsonl>                   print the number of spans the fixture must deliver
@@ -607,6 +608,31 @@ fn compare(fixture: &str, traces: &str) -> Result<Vec<String>, Failure> {
     Ok(problems)
 }
 
+/// The suite's case counts, read from the collector's own output: one case per fixture span (it
+/// passes when it arrived exactly once, intact, under resource service.name=busbar and scope
+/// `busbar`, the same tests `compare` applies) and one failed case per span that arrived but was
+/// never sent. `(passed, total)`.
+fn tally(fixture: &str, traces: &str) -> Result<(usize, usize), Failure> {
+    let want = expected(fixture)?;
+    let got = received(traces)?;
+    let service = vec![("service.name".to_string(), Any::Str("busbar".into()))];
+    let mut by: HashMap<(String, String), Vec<(bool, &Span)>> = HashMap::new();
+    for (res, scope, s) in &got {
+        by.entry((s.trace.clone(), s.span.clone()))
+            .or_default()
+            .push((*res == service && scope == "busbar", s));
+    }
+    let mut passed = 0;
+    for w in &want {
+        let arrived = by.remove(&(w.trace.clone(), w.span.clone()));
+        if matches!(arrived.as_deref(), Some([(true, g)]) if *g == w) {
+            passed += 1;
+        }
+    }
+    let unexpected: usize = by.values().map(Vec::len).sum();
+    Ok((passed, want.len() + unexpected))
+}
+
 type Spans<'a> = Vec<&'a mut Value>;
 
 /// Every span of one OTLP/JSON request.
@@ -948,6 +974,8 @@ pub fn run(mode: &str, args: &[String]) -> (String, bool) {
         "compare" => compare(&read(arg(0)?)?, &read(arg(1)?)?).map(Report::Problems),
         "bites" => bites(&read(arg(0)?)?, &read(arg(1)?)?).map(Report::Problems),
         "control" => control(arg(0)?, arg(1)?, arg(2)?, arg(3)?).map(Report::Problems),
+        "tally" => tally(&read(arg(0)?)?, &read(arg(1)?)?)
+            .map(|(passed, total)| Report::Text(format!("{passed} {total}\n"))),
         "count" => Ok(Report::Number(received(&read(arg(0)?)?)?.len())),
         "want" => Ok(Report::Number(expected(&read(arg(0)?)?)?.len())),
         "artifact" => {
@@ -1412,6 +1440,25 @@ mod tests {
     }
 
     #[test]
+    fn the_tally_counts_each_fixture_span_that_arrived_intact_and_every_unexpected_one() {
+        let traces = collected();
+        assert_eq!(tally(FIXTURE, &traces).unwrap(), (3, 3));
+        let shifted = traces.replace("1700000000000100000", "1700000000000100001");
+        assert_eq!(tally(FIXTURE, &shifted).unwrap(), (2, 3));
+        let wrong = traces.replace(r#"{"stringValue":"busbar"}"#, r#"{"stringValue":"other"}"#);
+        assert_eq!(tally(FIXTURE, &wrong).unwrap(), (0, 3));
+        assert_eq!(tally(FIXTURE, "").unwrap(), (0, 3));
+        // a span id the fixture never sent: the sent span is missing and the stranger is counted
+        let changed = traces.replace("00000000000000b5", "ffffffffffffffff");
+        assert_eq!(tally(FIXTURE, &changed).unwrap(), (2, 4));
+        // every span delivered twice: none arrived exactly once
+        assert_eq!(
+            tally(FIXTURE, &format!("{traces}{traces}")).unwrap(),
+            (0, 3)
+        );
+    }
+
+    #[test]
     fn the_counts_and_an_unreadable_file_are_reported_as_the_suite_reads_them() {
         let dir = std::env::temp_dir().join(format!("otlp-check-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1421,6 +1468,10 @@ mod tests {
         let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
         assert_eq!(run("count", &[path(&traces)]), ("3\n".to_string(), true));
         assert_eq!(run("want", &[path(&fixture)]), ("3\n".to_string(), true));
+        assert_eq!(
+            run("tally", &[path(&fixture), path(&traces)]),
+            ("3 3\n".to_string(), true)
+        );
         let (report, clean) = run("compare", &[path(&fixture), path(&dir.join("absent"))]);
         assert!(
             !clean && report.starts_with("FAIL: cannot evaluate OTLP collector output: OSError"),
