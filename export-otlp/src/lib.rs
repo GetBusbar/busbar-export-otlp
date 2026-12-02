@@ -32,8 +32,8 @@
 //!
 //! One plugin, both ways in: [`PLUGIN`] is the header a linked build registers, and the sibling
 //! `busbar-export-otlp-plugin` cdylib exports the same header as its one symbol.
-
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod cold;
 pub(crate) mod config;
