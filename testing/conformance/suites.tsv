@@ -1,0 +1,2 @@
+otlp	bash testing/otlp-conformance/run.sh
+otel-semconv-weaver	bash testing/weaver-conformance/run.sh
