@@ -1,8 +1,8 @@
 # OTLP collector conformance
 
 Run as the `otlp` row of `testing/conformance/suites.tsv`, or invoke this suite's `run.sh` with
-`CONFORMANCE_OUT` set to an output directory. Docker, Bash and the workspace's
-Rust toolchain must be available. The command helper keeps a supervisor alive as
+`CONFORMANCE_OUT` set to an output directory. Standalone runs require Docker,
+Bash and the workspace's Rust toolchain. The command helper keeps a supervisor alive as
 its process-group leader until cleanup on the suite's Linux/macOS hosts.
 
 The subject driver is the private `conformance_driver::driver` test inside `busbar-export-otlp`; the suite builds and invokes it explicitly.
@@ -35,9 +35,10 @@ contains the independent span oracle and its ordinary regression tests. The
 These tests are separate from the real-collector suite and introduce no alternate
 conformance verdict.
 
-In protected native CI, the controller stages the exact image-pinned Collector
-and telemetrygen binaries read-only at `/opt/busbar-conformance/otlp/`. The suite
-runs them on the candidate's private loopback (4317/4318) and writes fresh signal
-files beneath its output directory. It never opens a Docker socket or downloads
-images in that mode. The same control, negative controls and subject comparison
-apply; missing staged tools fail the required suite.
+The Linux release gate supplies the staged Collector and telemetrygen binaries
+in the `otlp` subdirectory of `BUSBAR_CONFORMANCE_ACTIVE_TOOLS`. The protected
+controller supplies them at `/opt/busbar-conformance/otlp/`. The suite runs them
+over loopback (4317/4318) and writes fresh signal files beneath its output
+directory. Native runs use the same control, negative controls and subject
+comparison. Missing staged tools fail the required suite before it starts either
+binary.
