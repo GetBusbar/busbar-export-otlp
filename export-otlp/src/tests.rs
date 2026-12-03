@@ -1128,6 +1128,48 @@ fn collector_partial_success_keeps_warning_and_rejection_diagnostics_distinct() 
     }
 }
 
+#[test]
+fn otlp_gate_uses_its_staged_tool_directory_without_controller_capabilities() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+    let scratch = std::env::temp_dir().join(format!("otlp-staged-tools-{}", std::process::id()));
+    fs::create_dir(&scratch).unwrap();
+    let tools = scratch.join("active tools");
+    fs::create_dir_all(tools.join("otlp")).unwrap();
+    let collector = tools.join("otlp/otelcol-contrib");
+    let docker = scratch.join("docker");
+    for stub in [collector, docker] {
+        fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/otlp-conformance/run.sh");
+    let out = scratch.join("out");
+    let output = Command::new("/bin/bash")
+        .arg(suite)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::join_paths([scratch.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap(),
+        )
+        .env("TMPDIR", &scratch)
+        .env("CONFORMANCE_OUT", &out)
+        .env("BUSBAR_CONFORMANCE_ACTIVE_TOOLS", tools)
+        .output()
+        .unwrap();
+    let verdict = fs::read(out.join("verdict.json"));
+    fs::remove_dir_all(scratch).unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let verdict: serde_json::Value = serde_json::from_slice(&verdict.unwrap()).unwrap();
+    assert_eq!(verdict["status"], "fail");
+    assert_eq!(
+        verdict["reason"],
+        "the controller did not stage the pinned telemetrygen executable"
+    );
+}
+
 /// export-otlp PRODUCES busbar-semconv: its gate judges its spans against the registry in the commit under
 /// test (the exact bytes `publish semconv` publishes from it, held to busbar-semconv.pin), never a published
 /// copy. An off-pin or missing file is refused.
