@@ -100,11 +100,16 @@ RUN="otlpconf-$$-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 NET="$RUN"
 CONTAINERS=()
 COLLECTOR_PIDS=()
-# The controller validates and mounts these exact public tools read-only. In an
-# isolated candidate their peers use only its private loopback namespace.
+# The release gate passes the staged tools directory. The protected controller
+# uses the fixed mount instead. Native tools communicate over loopback.
 NATIVE_TOOLS=/opt/busbar-conformance/otlp
 NATIVE=0
-if [ -n "${CONFORMANCE_CAPABILITIES+x}" ]; then NATIVE=1; fi
+if [ -n "${BUSBAR_CONFORMANCE_ACTIVE_TOOLS:-}" ]; then
+  NATIVE_TOOLS="$BUSBAR_CONFORMANCE_ACTIVE_TOOLS/otlp"
+  NATIVE=1
+elif [ -n "${CONFORMANCE_CAPABILITIES+x}" ]; then
+  NATIVE=1
+fi
 NETWORK_REGISTERED=0
 RUNNING_TOOL=
 run_tool() {
