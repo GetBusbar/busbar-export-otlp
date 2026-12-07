@@ -1,5 +1,5 @@
 # Conformance cases for busbar-export-otlp (format busbar.conformance.cases/1), run in CI by
-# busbar-plugin-conformance against the built image. `suites.tsv` beside it is the separate third-party-suite list.
+# busbar-release's busbar-plugin-conformance (crates/busbar-release-plugin-conformance) against the built image. `suites.tsv` beside it is the separate third-party-suite list.
 format = "busbar.conformance.cases/1"
 kind = "export"
 

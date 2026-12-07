@@ -17,8 +17,8 @@
 #                     NOT YET THE GATE'S SUBJECT (K-AUDIT-otlp O-3): the request builder runs from the
 #                     plugin's lib test target, not the built library in BUSBAR_CONFORMANCE_SUBJECT_PLUGIN.
 #                     No host path exists yet that delivers a known batch through the built library with a
-#                     real FETCH (the shipped busbar only exports live tracing; busbar-plugin-conformance
-#                     [[deliver]] answers FETCH from fakes). The verdict states what was exercised.
+#                     real FETCH (the shipped busbar only exports live tracing; busbar-release's
+#                     busbar-plugin-conformance [[deliver]] answers FETCH from fakes). The verdict states what was exercised.
 #
 # The plugin exports traces only (its `traces` stream); metrics and logs are covered by the control.
 # Verdict: pass only when all three legs hold. Contract: testing/conformance/run.sh.
