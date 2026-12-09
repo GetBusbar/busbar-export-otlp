@@ -51,19 +51,18 @@ Configured from an `export.<name>.module: otlp` block. Its `settings:` are:
 - `url` (required): the OTLP/HTTP traces endpoint, e.g. `https://collector.example:4318/v1/traces`. It must be `https://`; plaintext `http://` is allowed only to a loopback collector. Userinfo in the url (`https://user:pass@collector/…`) is not sent in the url: it becomes an `Authorization: Basic` header, and every log line masks it. A url whose credential holds an unescaped `/`, `?` or `#` is refused as ambiguous; percent-encode it (`%2F`, `%3F`, `%23`).
   Write any `@` in the path, query or fragment as `%40` to avoid an ambiguous URL.
 
-Private destinations are governed by busbar's one destination guard, not by this plugin: the plugin never dials on its own, and one setting, `advanced.block_private_addresses` with `advanced.allow_destinations`, governs every outbound connection busbar and its plugins make. A collector on a private address (an in-cluster collector, say) is refused until `allow_destinations` names it:
+Private destinations are governed by busbar's one destination guard, not by this plugin: the plugin never dials on its own. A collector on a private, loopback or cluster address (an in-cluster collector, say) is refused with BUSBAR-5051 until the export instance's `private_reach` lists its exact origin. `private_reach` sits beside `module`, is core's (never part of the plugin's settings), and takes `https://host[:port]`, or `http://host[:port]` on loopback only:
 
 ```yaml
-advanced:
-  allow_destinations: [otel-collector.observability.svc.cluster.local]
 export:
   traces:
     module: otlp
+    private_reach: ["https://otel-collector.observability.svc.cluster.local:4318"]
     settings:
       url: https://otel-collector.observability.svc.cluster.local:4318/v1/traces
 ```
 
-The scheme rule is the same guard's: `https://`, or plaintext `http://` to loopback only. A cloud-metadata address is refused whatever is listed. See busbar's [configuration reference](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#advanced).
+A collector on loopback needs it too (`private_reach: ["http://localhost:4318"]`, with the instance's `insecure_transport: { accept: plaintext, reason: "..." }` for plaintext). `advanced.allow_destinations` is removed: busbar ignores it and grants nothing through it. The scheme rule is the same guard's: `https://`, or plaintext `http://` to loopback only. A cloud-metadata address is refused whatever is listed. See busbar's [configuration reference](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#advanced).
 
 Multiple named `module: otlp` exports can send traces to independent collectors. The host owns
 one shared trace producer; each export instance has its own endpoint and delivery state.
