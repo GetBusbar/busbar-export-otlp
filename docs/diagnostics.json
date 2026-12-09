@@ -6,7 +6,7 @@
     "slug": "otlp-exporter-disabled",
     "title": "OTLP trace exporter disabled (target refused)",
     "summary": "The host refused the OTLP exporter's first completed FETCH to the configured collector (its egress class does not allow the target, or no connector is armed), so trace export to it is disabled and no spans are delivered.",
-    "action": "Check the exporter's `url` and confirm that the host has a FETCH connector configured. If the host blocks private addresses, list the intended private collector in `advanced.allow_destinations`. Restart or reload to re-enable export.",
+    "action": "Check the exporter's `url` and confirm that the host has a FETCH connector configured. A collector on a private, loopback or cluster address is refused (BUSBAR-5051) until the export instance lists its exact origin in `private_reach` (`https://host:port`, or `http://` on loopback only). Restart or reload to re-enable export.",
     "since": "1.6.0",
     "retired": false
   },
