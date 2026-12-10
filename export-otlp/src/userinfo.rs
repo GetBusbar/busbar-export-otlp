@@ -14,6 +14,8 @@ use busbar_plugin_sdk::secure::SecureVec;
 
 /// What a cut part reads as.
 const CUT: &str = "***";
+/// The `Authorization` header prefix for HTTP Basic credentials (RFC 7617).
+pub(crate) const BASIC_PREFIX: &[u8] = b"Basic ";
 
 /// `%XX` (two hex digits, either case) decoded to its octet; any other byte, a `%` not followed by two
 /// hex digits included, stays as it is. A `+` is not a space. Only the tests ask for the infallible form.
@@ -57,37 +59,57 @@ fn decode(s: &[u8], form: bool) -> Option<SecureVec> {
     Some(out)
 }
 
+/// Percent-decode and validate userinfo for RFC 7617 Basic authentication: no `:` in username, no
+/// ASCII control characters in either field, and not empty in both.
+fn decoded_userinfo(
+    username: &str,
+    password: Option<&str>,
+) -> Option<(SecureVec, Option<SecureVec>)> {
+    let username = decode(username.as_bytes(), false)?;
+    if username.contains(&b':') || username.iter().any(u8::is_ascii_control) {
+        return None;
+    }
+    let password = match password {
+        Some(p) => {
+            let p = decode(p.as_bytes(), false)?;
+            if p.iter().any(u8::is_ascii_control) {
+                return None;
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    if username.is_empty() && password.is_none() {
+        return None;
+    }
+    Some((username, password))
+}
+
+/// Encode pre-validated userinfo octets as `Basic <base64(user:pass)>`.
+fn encode_basic(username: &[u8], password: Option<&[u8]>) -> Option<SecureVec> {
+    let pass = password.unwrap_or_default();
+    let capacity = username.len().checked_add(1)?.checked_add(pass.len())?;
+    let mut user_pass = SecureVec::with_capacity(capacity).ok()?;
+    user_pass.extend_from_slice(username);
+    user_pass.extend_from_slice(b":");
+    user_pass.extend_from_slice(pass);
+    let encoded_length = base64::encoded_len(user_pass.len(), true)?;
+    let mut value = SecureVec::zeroed(encoded_length.checked_add(BASIC_PREFIX.len())?);
+    value[..BASIC_PREFIX.len()].copy_from_slice(BASIC_PREFIX);
+    STANDARD
+        .encode_slice(&user_pass, &mut value[BASIC_PREFIX.len()..])
+        .ok()?;
+    Some(value)
+}
+
 /// The userinfo as a Basic credential: `Basic ` and the padded standard base64 of `user:pass`
 /// (RFC 7617; each half percent-decoded, read as octets whatever they spell). `None` when a username
 /// holds a `:`, either field contains an ASCII control character, or the userinfo is empty. A
 /// missing password is an empty one.
 #[must_use]
 pub(crate) fn basic_authorization(username: &str, password: Option<&str>) -> Option<SecureVec> {
-    let username = decode(username.as_bytes(), false)?;
-    if username.contains(&b':') || username.iter().any(u8::is_ascii_control) {
-        return None;
-    }
-    let password = match password {
-        Some(p) => Some(decode(p.as_bytes(), false)?),
-        None => None,
-    };
-    if username.is_empty() && password.is_none() {
-        return None;
-    }
-    let pass: &[u8] = password.as_ref().map_or(&[][..], |p| &p[..]);
-    if pass.iter().any(u8::is_ascii_control) {
-        return None;
-    }
-    let capacity = username.len().checked_add(1)?.checked_add(pass.len())?;
-    let mut user_pass = SecureVec::with_capacity(capacity).ok()?;
-    user_pass.extend_from_slice(&username);
-    user_pass.extend_from_slice(b":");
-    user_pass.extend_from_slice(pass);
-    let encoded_length = base64::encoded_len(user_pass.len(), true)?;
-    let mut value = SecureVec::zeroed(encoded_length.checked_add(6)?);
-    value[..6].copy_from_slice(b"Basic ");
-    STANDARD.encode_slice(&user_pass, &mut value[6..]).ok()?;
-    Some(value)
+    let (username, password) = decoded_userinfo(username, password)?;
+    encode_basic(&username, password.as_deref())
 }
 
 /// Whether the userinfo can be sent as an `Authorization: Basic` credential exactly as written: both halves
@@ -96,10 +118,14 @@ pub(crate) fn basic_authorization(username: &str, password: Option<&str>) -> Opt
 /// credential is dropped.
 #[must_use]
 pub(crate) fn sendable_as_basic(username: &str, password: Option<&str>) -> bool {
-    let utf8 = |text: &str| {
-        decode(text.as_bytes(), false).is_some_and(|d| std::str::from_utf8(&d).is_ok())
+    let Some((username, password)) = decoded_userinfo(username, password) else {
+        return false;
     };
-    utf8(username) && password.is_none_or(utf8) && basic_authorization(username, password).is_some()
+    std::str::from_utf8(&username).is_ok()
+        && password
+            .as_deref()
+            .is_none_or(|p| std::str::from_utf8(p).is_ok())
+        && encode_basic(&username, password.as_deref()).is_some()
 }
 
 /// `url` with the text between its scheme's `://` and its last `@` replaced by `with`: a userinfo cut

@@ -36,7 +36,7 @@ fn fetched(status: u16, body: Vec<u8>) -> Result<Fetched, NeedErr> {
 }
 
 fn endpoint(url: &str) -> Endpoint {
-    Endpoint::of(&OtlpSettings { url: url.into() }).0
+    Endpoint::of(&OtlpSettings { url: url.into() })
 }
 
 /// An instance at `url` whose host has already carried one export, for the answers a 2xx carries.
@@ -396,11 +396,7 @@ fn a_userinfo_no_basic_credential_can_carry_is_refused() {
     ] {
         let bag = format!(r#"{{"url":"{url}"}}"#);
         assert!(parsed(bag.as_bytes()).is_ok(), "{url}");
-        let (_, notes) = Endpoint::of(&OtlpSettings { url: url.into() });
-        assert!(
-            notes.is_empty(),
-            "a usable or absent userinfo says nothing: {notes:?}"
-        );
+        let _ = Endpoint::of(&OtlpSettings { url: url.into() });
     }
 }
 
@@ -651,10 +647,9 @@ fn an_empty_userinfo_label_is_removed_without_a_basic_warning() {
     let settings = OtlpSettings {
         url: "https://@collector.invalid/v1/traces".into(),
     };
-    let (endpoint, notes) = Endpoint::of(&settings);
+    let endpoint = Endpoint::of(&settings);
     assert_eq!(endpoint.collector, "https://collector.invalid/v1/traces");
     assert!(endpoint.authorization.is_none());
-    assert!(notes.is_empty());
 }
 
 #[test]
@@ -972,7 +967,7 @@ fn batch_of_spans(spans: &[String]) -> Batched {
 
 /// The request the sink makes for a batch: this URL, these headers, this body, this reply bound.
 fn pinned(spans: &[String]) {
-    let (endpoint, _) = Endpoint::of(&OtlpSettings {
+    let endpoint = Endpoint::of(&OtlpSettings {
         url: OPERATOR_URL.into(),
     });
     assert_eq!(METHOD, "POST");

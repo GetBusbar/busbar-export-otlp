@@ -75,7 +75,7 @@ fn parseable_url_fragments_stay_out_of_diagnostics_even_when_echoed_separately()
     let url = "https://collector.example/v1/traces#fragment%2Dcredential";
     assert!(ambiguous_url(url).is_none());
     assert_eq!(log_target(url), "https://collector.example/v1/traces");
-    let endpoint = otlp::Endpoint::of(&OtlpSettings { url: url.into() }).0;
+    let endpoint = otlp::Endpoint::of(&OtlpSettings { url: url.into() });
     assert!(!format!("{endpoint:?}").contains("fragment"));
     let parts = secret_parts(url);
     assert_eq!(
@@ -590,7 +590,7 @@ fn an_unparsable_url_keeps_its_userinfo_out_of_lines_debug_and_the_target() {
     assert!(!collector.contains("hunter2"), "{collector}");
     assert!(auth.is_none());
     let settings = OtlpSettings { url: url.into() };
-    let (endpoint, _) = otlp::Endpoint::of(&settings);
+    let endpoint = otlp::Endpoint::of(&settings);
     for text in [format!("{endpoint:?}"), format!("{settings:?}")] {
         assert!(!text.contains("hunter2"), "{text}");
     }
@@ -791,7 +791,7 @@ fn log_target_masks_a_parsed_urls_path_and_query() {
         let shown = log_target(&text);
         assert!(!shown.contains(KEY), "{text}: {shown}");
         assert_eq!(shown, want, "{text}");
-        let endpoint = otlp::Endpoint::of(&OtlpSettings { url: text.clone() }).0;
+        let endpoint = otlp::Endpoint::of(&OtlpSettings { url: text.clone() });
         assert!(!format!("{endpoint:?}").contains(KEY), "{endpoint:?}");
     }
 }
@@ -805,7 +805,7 @@ fn a_hostless_urls_scheme_word_stays_out_of_lines() {
         let shown = log_target(text);
         assert!(!shown.contains("admin"), "{text}: {shown}");
         assert_eq!(shown, "***", "{text}");
-        let endpoint = otlp::Endpoint::of(&OtlpSettings { url: text.into() }).0;
+        let endpoint = otlp::Endpoint::of(&OtlpSettings { url: text.into() });
         assert!(!format!("{endpoint:?}").contains("admin"), "{endpoint:?}");
     }
 }

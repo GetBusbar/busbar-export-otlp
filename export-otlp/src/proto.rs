@@ -16,7 +16,7 @@
 use busbar_plugin_sdk::secure::SecureVec;
 use prost::{bytes::Bytes, Message as _};
 
-use crate::doc::{Children, Doc, Kind, V};
+use crate::doc::{Doc, Kind, V};
 
 /// `ResourceSpans.resource`, encoded: the resource whose one attribute is `service.name = busbar`.
 const RESOURCE: &[u8] = b"\x0a\x1a\x0a\x18\x0a\x0cservice.name\x12\x08\x0a\x06busbar";
@@ -292,10 +292,14 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
         head(span, &ids, name);
         fixed64_field(span, fld::START, start);
         fixed64_field(span, fld::END, end);
+        let mut last_idx = std::collections::BTreeMap::new();
+        for member in record.children() {
+            last_idx.insert(member.key(), member.index());
+        }
         for member in record.children() {
             let key = member.key();
             // A key the line repeats is its last member, once.
-            let last = record.get(key).is_some_and(|v| v.index() == member.index());
+            let last = last_idx.get(key) == Some(&member.index());
             if last && !member.is_null() && !SPAN_OWN.contains(&key) {
                 attribute(
                     span,
@@ -331,18 +335,12 @@ fn full_span(out: &mut Vec<u8>, full: V<'_>) -> bool {
                 });
             }
         }
-        let status = full.get(span_record::STATUS);
-        let error = status
-            .and_then(|status| status.get(span_record::CODE))
-            .and_then(V::as_str)
-            == Some(span_record::ERROR);
+        let error_status = full.get(span_record::STATUS).filter(|status| {
+            status.get(span_record::CODE).and_then(V::as_str) == Some(span_record::ERROR)
+        });
         nested(span, fld::STATUS, |body| {
-            if error {
-                string_field(
-                    body,
-                    fld::SECOND,
-                    status.map_or("", |status| text(status, span_record::MESSAGE)),
-                );
+            if let Some(status) = error_status {
+                string_field(body, fld::SECOND, text(status, span_record::MESSAGE));
                 tag(body, fld::THIRD, WIRE_VARINT);
                 varint(body, STATUS_CODE_ERROR);
             }
@@ -417,39 +415,6 @@ impl Name<'_> {
             }
         }
     }
-
-    /// Whether `taken` is this name written out.
-    fn is(&self, taken: &str) -> bool {
-        match *self {
-            Name::As(key) => taken == key,
-            Name::Busbar(key) => taken.strip_prefix(BUSBAR_NAMESPACE) == Some(key),
-            Name::Original(key, times) => {
-                let Some(rest) = taken.strip_prefix(ORIGINAL_NAMESPACE) else {
-                    return false;
-                };
-                let rest = rest.as_bytes();
-                let digits = 2 * key.len();
-                if rest.len() != digits + ORIGINAL_SUFFIX.len() * times {
-                    return false;
-                }
-                for (byte, pair) in key.bytes().zip(rest.chunks(2)) {
-                    if pair[0] != HEX_DIGITS[usize::from(byte >> 4)]
-                        || pair[1] != HEX_DIGITS[usize::from(byte & 0x0f)]
-                    {
-                        return false;
-                    }
-                }
-                let mut tail = &rest[digits..];
-                for _ in 0..times {
-                    match tail.strip_prefix(ORIGINAL_SUFFIX.as_bytes()) {
-                        Some(after) => tail = after,
-                        None => return false,
-                    }
-                }
-                tail.is_empty()
-            }
-        }
-    }
 }
 
 /// A `KeyValue` entry of an attribute list, as the host states it: a member `key` that is a string
@@ -468,17 +433,71 @@ fn entry(item: V<'_>) -> Option<(&str, V<'_>)> {
     (!value.is_null()).then_some((key, value))
 }
 
-/// Whether some entry of `items` has `name` for its key.
-fn names_taken(items: Children<'_>, name: &Name<'_>) -> bool {
-    for item in items {
-        if let Some((key, _)) = entry(item) {
-            if name.is(key) {
-                return true;
+/// A bare attribute name's hex-encoded form, either already hex (`Hex`) or raw UTF-8 (`Raw`)
+/// expanded on the fly to its lowercase hex bytes for zero-allocation comparison.
+#[derive(Copy, Clone)]
+enum OriginalKey<'a> {
+    Hex(&'a str),
+    Raw(&'a str),
+}
+
+impl<'a> OriginalKey<'a> {
+    fn hex_bytes(self) -> impl Iterator<Item = u8> + 'a {
+        enum Iter<'a> {
+            Hex(std::str::Bytes<'a>),
+            Raw {
+                bytes: std::str::Bytes<'a>,
+                low: Option<u8>,
+            },
+        }
+
+        impl Iterator for Iter<'_> {
+            type Item = u8;
+
+            fn next(&mut self) -> Option<u8> {
+                match self {
+                    Self::Hex(bytes) => bytes.next(),
+                    Self::Raw { bytes, low } => {
+                        if let Some(nibble) = low.take() {
+                            return Some(nibble);
+                        }
+                        let byte = bytes.next()?;
+                        *low = Some(HEX_DIGITS[usize::from(byte & 0x0f)]);
+                        Some(HEX_DIGITS[usize::from(byte >> 4)])
+                    }
+                }
             }
         }
+
+        match self {
+            Self::Hex(hex) => Iter::Hex(hex.bytes()),
+            Self::Raw(raw) => Iter::Raw {
+                bytes: raw.bytes(),
+                low: None,
+            },
+        }
     }
-    false
 }
+
+impl Ord for OriginalKey<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.hex_bytes().cmp(other.hex_bytes())
+    }
+}
+
+impl PartialOrd for OriginalKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for OriginalKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for OriginalKey<'_> {}
 
 /// `[{key, value}, …]` as `KeyValue` messages of `field`, in order. A caller can supply both `pool`
 /// and `busbar.pool`: never merge or overwrite them, the later bare one goes to its reversibly hex
@@ -487,14 +506,39 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
     let Some(items) = list.and_then(V::array) else {
         return;
     };
-    // A bare name's `busbar.` and `busbar.original.` names can be taken only by a key of the list
-    // that is in Busbar's namespace already; a list with none (the usual one) is not searched.
-    let mut all = items;
-    let namespaced =
-        all.any(|item| entry(item).is_some_and(|(key, _)| key.starts_with(BUSBAR_NAMESPACE)));
-    // The bare keys met so far, each as one bit by a one-byte hash: a key whose bit is clear has no
-    // earlier namesake, so only a key whose bit is set is looked for among the entries before it.
-    let mut met = [0u64; 4];
+
+    let mut taken_busbar = std::collections::BTreeSet::new();
+    let mut taken_original: std::collections::BTreeMap<
+        OriginalKey<'_>,
+        std::collections::BTreeSet<usize>,
+    > = std::collections::BTreeMap::new();
+    for item in items {
+        let Some((key, _)) = entry(item) else {
+            continue;
+        };
+        if let Some(rest) = key.strip_prefix(BUSBAR_NAMESPACE) {
+            taken_busbar.insert(rest);
+        }
+        if let Some(rest) = key.strip_prefix(ORIGINAL_NAMESPACE) {
+            let (hex_part, mut tail) = match rest.find('.') {
+                Some(dot) => (&rest[..dot], &rest[dot..]),
+                None => (rest, ""),
+            };
+            let mut count = 0usize;
+            while let Some(next) = tail.strip_prefix(ORIGINAL_SUFFIX) {
+                count += 1;
+                tail = next;
+            }
+            if tail.is_empty() {
+                taken_original
+                    .entry(OriginalKey::Hex(hex_part))
+                    .or_default()
+                    .insert(count);
+            }
+        }
+    }
+
+    let mut next_times = std::collections::BTreeMap::new();
     for item in items {
         let Some((key, value)) = entry(item) else {
             continue;
@@ -503,42 +547,22 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
             attribute(out, field, &Name::As(key), value);
             continue;
         }
-        // The names already given out are every qualified key of the list, and what each earlier
-        // entry took: its bare name when nothing held it, else its `original` name.
-        let hash = key
-            .bytes()
-            .fold(0u8, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte));
-        let (word, bit) = (usize::from(hash >> 6), 1u64 << (hash & 63));
-        let mut earlier = 0usize;
-        if met[word] & bit != 0 {
-            for before in items {
-                if before.index() == item.index() {
-                    break;
-                }
-                if entry(before).is_some_and(|(taken, _)| taken == key) {
-                    earlier += 1;
-                }
-            }
-        }
-        met[word] |= bit;
-        let bare = Name::Busbar(key);
-        let qualified = namespaced && names_taken(items, &bare);
-        if !qualified && earlier == 0 {
-            attribute(out, field, &bare, value);
+        let qualified = taken_busbar.contains(key);
+        let prev_next = next_times.get(key).copied();
+        if !qualified && prev_next.is_none() {
+            next_times.insert(key, 0);
+            attribute(out, field, &Name::Busbar(key), value);
             continue;
         }
-        // The entries before this one that went to an `original` name took its first free names.
-        let mut skip = if qualified { earlier } else { earlier - 1 };
-        let mut times = 0usize;
-        loop {
-            if !(namespaced && names_taken(items, &Name::Original(key, times))) {
-                if skip == 0 {
-                    break;
+        let mut times = prev_next.unwrap_or(0);
+        if !taken_original.is_empty() {
+            if let Some(taken_counts) = taken_original.get(&OriginalKey::Raw(key)) {
+                while taken_counts.contains(&times) {
+                    times += 1;
                 }
-                skip -= 1;
             }
-            times += 1;
         }
+        next_times.insert(key, times + 1);
         attribute(out, field, &Name::Original(key, times), value);
     }
 }

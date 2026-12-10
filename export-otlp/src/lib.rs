@@ -92,6 +92,8 @@ mod owners;
 pub(crate) mod proto;
 mod userinfo;
 
+use std::fmt::Write as _;
+
 use busbar_plugin_sdk::secure::SecureVec;
 pub(crate) use config::OtlpSettings;
 use mask::mask_url;
@@ -134,7 +136,7 @@ pub(crate) fn log_target(url: &str) -> String {
     }
     out.push_str(host);
     if let Some(p) = u.port() {
-        out.push_str(&format!(":{p}"));
+        let _ = write!(out, ":{p}");
     }
     match u.path() {
         "" | "/" => {}
@@ -189,7 +191,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
     let mut parts = userinfo::and_decoded(parts);
     parts.extend(form_values);
     if let Some(value) = authorization {
-        if let Some(token) = value.strip_prefix(b"Basic ") {
+        if let Some(token) = value.strip_prefix(userinfo::BASIC_PREFIX) {
             parts.push(SecureVec::from(token));
         }
         parts.push(SecureVec::from(value));
@@ -276,11 +278,13 @@ pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
     }
 }
 
-/// Split any userinfo OUT of `endpoint`: `(the endpoint without it, Some(Authorization: Basic
-/// base64(user:pass)))` — RFC 7617, the userinfo percent-decoded — or `(endpoint, None)` when it
-/// carries none or is not a URL. Empty userinfo, userinfo with a colon in the username and
-/// userinfo with an ASCII control character in either field are also cut, with no `Authorization`.
-/// What the request carries never holds the secret in its URL.
+/// Split any userinfo OUT of `endpoint`: `(the clean endpoint, Some(Authorization: Basic
+/// base64(user:pass)))` — RFC 7617, each half percent-decoded — or `(clean, None)` when it carries
+/// no usable credential. Unparseable URLs still have any `@`-delimited userinfo cut via
+/// [`cut_userinfo`], and URLs without userinfo are canonicalized when they carry whitespace,
+/// control characters, backslashes, or non-standard scheme introducers. Empty userinfo, userinfo
+/// with a colon in the username, and userinfo with an ASCII control character in either field are
+/// cut with no `Authorization`. What the request carries never holds the secret in its URL.
 pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     let Ok(parsed) = parsed_url(endpoint) else {
         return (cut_userinfo(endpoint, ""), None);
@@ -288,7 +292,12 @@ pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     let raw_userinfo = source_userinfo(endpoint, &parsed);
     let parsed_has_userinfo = has_userinfo(&parsed);
     if !parsed_has_userinfo && raw_userinfo.is_none() {
-        return (endpoint.to_string(), None);
+        let clean = if needs_canonicalization(endpoint) {
+            parsed.as_str().to_owned()
+        } else {
+            endpoint.to_string()
+        };
+        return (clean, None);
     }
 
     let authorization =
@@ -305,6 +314,32 @@ pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     clean.push_str(prefix);
     clean.push_str(suffix);
     (clean, authorization)
+}
+
+/// Whether a parsed URL without userinfo needs canonicalization from `parsed.as_str()` rather than
+/// preserving `endpoint` verbatim.
+fn needs_canonicalization(endpoint: &str) -> bool {
+    if endpoint
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return true;
+    }
+    let bytes = endpoint.as_bytes();
+    let after_scheme = if bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        &bytes[7..]
+    } else if bytes
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        &bytes[8..]
+    } else {
+        return true;
+    };
+    after_scheme.starts_with(b"/")
 }
 
 /// Whether `parsed` carries a userinfo: a username or a password.

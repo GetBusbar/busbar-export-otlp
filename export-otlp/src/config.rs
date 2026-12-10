@@ -17,13 +17,13 @@ use sonic_rs::error::Category;
 /// the url can carry a credential. The url is wiped when the settings drop.
 #[derive(Deserialize)]
 #[serde(from = "WireSettings")]
-pub struct OtlpSettings {
+pub(crate) struct OtlpSettings {
     /// OTLP/HTTP traces endpoint URL (e.g. `http://localhost:4318/v1/traces`) — REQUIRED. When an
     /// `otlp` export instance is present busbar exports its spans there. A loopback, private or
     /// cluster collector is reached only through the instance's `private_reach` listing its exact
     /// origin (`http://localhost:4318` here, with `insecure_transport` for plaintext); otherwise the
     /// host refuses the dial (BUSBAR-5051).
-    pub url: String,
+    pub(crate) url: String,
 }
 
 #[derive(Deserialize)]
