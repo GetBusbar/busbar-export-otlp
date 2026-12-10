@@ -1112,3 +1112,38 @@ fn the_diagnostics_file_matches_the_declared_error_numbers() {
         assert!(code.starts_with("\"BUSBAR-busbar-export-otlp-"), "{code}");
     }
 }
+
+#[test]
+fn parsed_refuses_collector_url_exceeding_2048_bytes() {
+    let prefix = "https://collector.example/";
+    let exact_len = 2048 - prefix.len();
+    let exact_bag = format!(r#"{{"url":"{prefix}{}"}}"#, "a".repeat(exact_len));
+    assert!(parsed(exact_bag.as_bytes()).is_ok());
+
+    let over_bag = format!(r#"{{"url":"{prefix}{}"}}"#, "a".repeat(2048));
+    let fail = parsed(over_bag.as_bytes()).expect_err("over-limit url must be refused");
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert!(fail.text().contains("2,048"), "{}", fail.text());
+    assert!(
+        !fail.text().contains("collector.example"),
+        "{}",
+        fail.text()
+    );
+}
+
+#[test]
+fn a_second_denied_need_after_refused_returns_disabled_with_no_notes() {
+    let otlp = Otlp::new(endpoint("https://c.example/v1/traces"));
+    let first = otlp.settle(Err(NeedErr::Denied));
+    let first_fail = first.answer.as_ref().expect_err("first refusal disables");
+    assert_eq!(
+        (first_fail.code(), first_fail.error()),
+        (refused::R_DENIED, 7140)
+    );
+    assert!(otlp.refused());
+
+    let second = otlp.settle(Err(NeedErr::Denied));
+    assert!(second.notes().next().is_none(), "{second:?}");
+    let fail = second.answer.as_ref().expect_err("already disabled");
+    assert_eq!((fail.code(), fail.error()), (refused::R_DENIED, 7140));
+}
