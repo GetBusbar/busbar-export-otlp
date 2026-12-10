@@ -12,6 +12,11 @@ const MASK: &[u8] = b"***";
 /// Additional pair separators recognized when masking a query.
 pub(crate) const SECONDARY_PAIR_SEPARATORS: [char; 2] = ['?', ';'];
 
+/// Whether `b` is one of [`SECONDARY_PAIR_SEPARATORS`].
+fn is_secondary_pair_separator(b: u8) -> bool {
+    SECONDARY_PAIR_SEPARATORS.contains(&char::from(b))
+}
+
 /// A query or fragment key holding any of these (in any case) names a secret.
 const SECRET_WORDS: &[&str] = &[
     "token",
@@ -68,14 +73,12 @@ fn mask_pairs(out: &mut SecureVec, s: &str, open: bool) {
     let mut after = None;
     let mut pair_at = start;
     for (i, separator) in s.as_bytes()[start..].iter().copied().enumerate() {
-        if matches!(separator, b'#' | b'&')
-            || SECONDARY_PAIR_SEPARATORS.contains(&char::from(separator))
-        {
+        if matches!(separator, b'#' | b'&') || is_secondary_pair_separator(separator) {
             let at = start + i;
             masked = push_pair(
                 out,
                 &s[pair_at..at],
-                masked && matches!(after, Some(b'?' | b';')),
+                masked && after.is_some_and(is_secondary_pair_separator),
             );
             out.extend_from_slice(&[separator]);
             after = Some(separator);
@@ -85,7 +88,7 @@ fn mask_pairs(out: &mut SecureVec, s: &str, open: bool) {
     push_pair(
         out,
         &s[pair_at..],
-        masked && matches!(after, Some(b'?' | b';')),
+        masked && after.is_some_and(is_secondary_pair_separator),
     );
 }
 

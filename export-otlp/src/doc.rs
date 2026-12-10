@@ -246,23 +246,12 @@ impl Serialize for Canon<'_> {
             }
             Kind::Object => {
                 let mut map = serializer.serialize_map(None)?;
-                let mut after: Option<&str> = None;
-                loop {
-                    // The next key in order: the least key past `after`, its last occurrence.
-                    let mut next: Option<V<'_>> = None;
-                    for member in node.children() {
-                        let key = member.key();
-                        if after.is_some_and(|done| key <= done) {
-                            continue;
-                        }
-                        match next {
-                            Some(best) if key > best.key() => {}
-                            _ => next = Some(member),
-                        }
-                    }
-                    let Some(member) = next else { break };
-                    map.serialize_entry(member.key(), &Canon(member))?;
-                    after = Some(member.key());
+                let mut ordered = std::collections::BTreeMap::new();
+                for member in node.children() {
+                    ordered.insert(member.key(), member);
+                }
+                for (key, member) in ordered {
+                    map.serialize_entry(key, &Canon(member))?;
                 }
                 map.end()
             }
