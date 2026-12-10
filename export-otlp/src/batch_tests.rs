@@ -20,8 +20,8 @@ fn frames(batch: &[u8]) -> impl Iterator<Item = Result<&[u8], BadLine>> {
         }
         let framed = (|| {
             let head = rest.get(..8)?;
-            let (tag, reserved) = (u16::from_le_bytes([head[0], head[1]]), [head[2], head[3]]);
-            let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+            let (tag, reserved) = (u16::from_ne_bytes([head[0], head[1]]), [head[2], head[3]]);
+            let len = u32::from_ne_bytes([head[4], head[5], head[6], head[7]]) as usize;
             let end = 8usize.checked_add(len)?;
             let padded = end.next_multiple_of(8);
             (reserved == [0, 0] && padded <= rest.len()).then_some((tag, end, padded))
