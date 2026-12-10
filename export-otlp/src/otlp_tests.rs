@@ -484,8 +484,8 @@ fn a_record_that_is_not_text_or_does_not_frame_is_refused() {
     assert_eq!(batch_body(&cut).err(), Some(Unreadable::Framing));
 }
 
-/// PIN, written before the batch is read as records: the request body three span lines make, as hex (the same
-/// constant is `PINNED_REQUEST_HEX` in `tests/records.rs`, through a whole delivery).
+/// PIN, written before the batch is read as records: the request body three span lines make, as hex (also
+/// exercised through a whole delivery in `testing/conformance/cases.toml`).
 const PINNED_REQUEST_HEX: &str = "0acb010a1a0a180a0c736572766963652e6e616d6512080a0662757362617212ac010a080a0662757362617212340a1000000000000000000000000000000001120800000000000000012a027331300139e80300000000000041d00700000000000012340a1000000000000000000000000000000002120800000000000000022a027332300139e80300000000000041d00700000000000012340a1000000000000000000000000000000003120800000000000000032a027333300139e80300000000000041d007000000000000";
 
 fn hex(bytes: &[u8]) -> String {
@@ -1141,4 +1141,95 @@ fn a_second_denied_need_after_refused_returns_disabled_with_no_notes() {
     assert!(second.notes().next().is_none(), "{second:?}");
     let fail = second.answer.as_ref().expect_err("already disabled");
     assert_eq!((fail.code(), fail.error()), (refused::R_DENIED, 7140));
+}
+
+#[test]
+fn unknown_field_redaction_fallback_and_words_control_escaping() {
+    let key_64 = "a".repeat(64);
+    let key_65 = "a".repeat(65);
+    for (bag, want_redacted) in [
+        (
+            r#"{"url":"https://collector.example/","https://u:SECRET@h":1}"#.to_string(),
+            true,
+        ),
+        (
+            r#"{"url":"https://collector.example/","1bad":1}"#.to_string(),
+            true,
+        ),
+        (
+            format!(r#"{{"url":"https://collector.example/","{key_65}":1}}"#),
+            true,
+        ),
+        (
+            format!(r#"{{"url":"https://collector.example/","{key_64}":1}}"#),
+            false,
+        ),
+    ] {
+        let fail = parsed(bag.as_bytes()).expect_err("unknown field refused");
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        if want_redacted {
+            assert_eq!(fail.text(), "settings: unknown field, expected `url`");
+            assert!(!fail.text().contains("SECRET"), "{}", fail.text());
+            assert!(!fail.text().contains("1bad"), "{}", fail.text());
+            assert!(!fail.text().contains(&key_65), "{}", fail.text());
+        } else {
+            assert_eq!(
+                fail.text(),
+                format!("settings: unknown field `{key_64}`, expected `url`")
+            );
+        }
+    }
+
+    for raw in [
+        b"{\"url\":\"a\x01b\"}".as_slice(),
+        b"{\"url\":\x01}".as_slice(),
+        b"{\"url\":\xe2\x80\xa8}".as_slice(),
+        b"{\"url\":\xe2\x80\xa9}".as_slice(),
+    ] {
+        let err = OtlpSettings::parse(raw).expect_err("malformed json");
+        let words = crate::config::words(&err);
+        assert!(
+            !words
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "{words:?}"
+        );
+        let fail = parsed(raw).expect_err("refused");
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        assert!(fail.text().starts_with("settings: "), "{}", fail.text());
+    }
+}
+
+#[test]
+fn retry_after_enforces_33_byte_http_date_boundary() {
+    const DATE_S: u64 = 784_370_977;
+    let otlp = admitted("https://c.example/v1/traces");
+
+    let valid_33 = b"Wednesday, 09-Nov-94 08:49:37 GMT";
+    assert_eq!(valid_33.len(), 33);
+    let ok = otlp
+        .settle_with_clock(
+            response_with_headers(503, &[("retry-after", valid_33)]),
+            || DATE_S - 10,
+        )
+        .answer
+        .expect_err("non-2xx");
+    assert!(ok.facts().eq([
+        (fact::FACT_RETRY_AFTER_S, 10),
+        (fact::FACT_BACKEND_STATUS, 503),
+    ]));
+
+    for over in [
+        &b"Wednesday, 09-Nov-94  08:49:37 GMT"[..],
+        &b"Wednesday, 09 Nov 1994 08:49:37 GMT"[..],
+    ] {
+        assert!(over.len() > 33);
+        let fail = otlp
+            .settle_with_clock(response_with_headers(503, &[("retry-after", over)]), || {
+                DATE_S - 10
+            })
+            .answer
+            .expect_err("non-2xx");
+        assert!(fail.facts().eq([(fact::FACT_BACKEND_STATUS, 503)]));
+    }
 }

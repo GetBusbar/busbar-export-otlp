@@ -3,8 +3,8 @@
 
 //! The sink's own suite: the OTLP encoding (checked against the OpenTelemetry project's generated
 //! types) and the URL credential helpers. What each delivery answers and logs, and what the settings
-//! refuse, is `otlp_tests.rs`; the SDK's export suite drives the plugin itself
-//! (`busbar-export-otlp-plugin`'s `tests/suite.rs`).
+//! refuse, is `otlp_tests.rs`; the conformance runner drives the built plugin with
+//! `testing/conformance/cases.toml` (and `busbar-export-otlp-plugin`'s `tests/wire_golden.rs`).
 
 use super::*;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -44,12 +44,12 @@ fn secret_parts(url: &str) -> Vec<SecureVec> {
 pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut batch = Vec::new();
     for line in lines {
-        batch.extend_from_slice(&1u16.to_le_bytes());
+        batch.extend_from_slice(&1u16.to_ne_bytes());
         batch.extend_from_slice(&[0, 0]);
         batch.extend_from_slice(
             &u32::try_from(line.len())
                 .expect("a short line")
-                .to_le_bytes(),
+                .to_ne_bytes(),
         );
         batch.extend_from_slice(line);
         batch.resize(batch.len().next_multiple_of(8), 0);
@@ -1242,4 +1242,205 @@ fn split_credentials_canonicalizes_non_canonical_urls_without_userinfo() {
     let (clean, auth) = split_credentials("http://localhost:4318");
     assert_eq!(clean, "http://localhost:4318");
     assert!(auth.is_none());
+}
+
+#[test]
+fn literal_tab_cr_lf_in_userinfo_is_masked_cut_and_refused() {
+    for url in [
+        "https://u\t:p@collector.example/v1/traces",
+        "https://u:p\r@collector.example/v1/traces",
+        "https://\n:p@collector.example/v1/traces",
+        "https://\t@collector.example/v1/traces",
+    ] {
+        assert_eq!(
+            log_target(url),
+            "https://***@collector.example/v1/traces",
+            "{url:?}"
+        );
+        let (clean, auth) = split_credentials(url);
+        assert_eq!(clean, "https://collector.example/v1/traces", "{url:?}");
+        assert!(auth.is_none(), "{url:?}");
+        let bag = serde_json::json!({ "url": url }).to_string();
+        let fail = otlp::parsed(bag.as_bytes()).expect_err("control in userinfo refused");
+        assert_eq!(fail.code(), busbar_plugin_sdk::typed::refused::R_CONFIG);
+        assert!(fail.text().contains("url"), "{}", fail.text());
+        assert!(
+            !fail.text().contains("collector.example"),
+            "{}",
+            fail.text()
+        );
+    }
+}
+
+#[test]
+fn mask_url_handles_post_at_open_queries_continuations_fragments_and_mixed_case() {
+    assert_eq!(
+        mask_url("https://host/?a=1@2&token=SECRET").as_slice(),
+        b"https://***@2&token=***"
+    );
+    assert_eq!(
+        mask_url("https://collector.example/v1?token=abc;tail?more&k=1").as_slice(),
+        b"https://collector.example/v1?token=***;?&k=1"
+    );
+    assert_eq!(
+        mask_url("https://collector.example/v1#token=SECRET").as_slice(),
+        b"https://collector.example/v1#token=***"
+    );
+    assert_eq!(
+        mask_url(
+            "https://collector.example/v1?ToKeN=s1&Api_Key=s2&SeCrEt=s3&MyPaSs=s4&PWD=s5&xAuth=s6&Sig=s7&Credential=s8&SessionId=s9&authCode=s10&safe=ok"
+        )
+        .as_slice(),
+        b"https://collector.example/v1?ToKeN=***&Api_Key=***&SeCrEt=***&MyPaSs=***&PWD=***&xAuth=***&Sig=***&Credential=***&SessionId=***&authCode=***&safe=ok"
+    );
+}
+
+#[test]
+fn canon_and_raw_json_handle_unsorted_duplicates_big_float_array_escapes_and_edge_numbers() {
+    let mut d = doc::Doc::default();
+    assert!(d.parse(br#"{"z":1,"a":2,"m":3,"a":4}"#));
+    let mut out = Vec::new();
+    assert!(d.root().unwrap().canonical(&mut out));
+    assert_eq!(out, br#"{"a":4,"m":3,"z":1}"#);
+
+    assert!(d.parse(
+        br#"{"arr":[1,18446744073709551615,1.5,null,true],"obj":{"b":18446744073709551615,"a":2.5}}"#
+    ));
+    out.clear();
+    assert!(d.root().unwrap().canonical(&mut out));
+    assert_eq!(
+        out,
+        br#"{"arr":[1,18446744073709551615,1.5,null,true],"obj":{"a":2.5,"b":18446744073709551615}}"#
+    );
+
+    assert!(d.parse(br#"{"f":1,"\u0065":2,"a":3,"\u0065":4}"#));
+    out.clear();
+    assert!(d.root().unwrap().canonical(&mut out));
+    assert_eq!(out, br#"{"a":3,"e":4,"f":1}"#);
+
+    assert!(d.parse(br#"{"n":-0}"#));
+    out.clear();
+    assert!(d.root().unwrap().canonical(&mut out));
+    assert_eq!(out, br#"{"n":0.0}"#);
+
+    let line = br#"{"trace_id":"0000000000000007","span_id":"0000000000000008","n":-0}"#;
+    let bytes = otlp::batch_body(&records([line.as_slice()]))
+        .expect("records")
+        .body
+        .expect("span");
+    let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(
+        span.attributes[0].value.as_ref().unwrap().value,
+        Some(any_value::Value::DoubleValue(0.0))
+    );
+
+    let repeated_marker = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","attributes":[{"key":"x","value":{"$busbar_f64":"NaN","$busbar_f64":"inf"}}]}}"#;
+    let bytes = otlp::batch_body(&records([repeated_marker.as_slice()]))
+        .expect("records")
+        .body
+        .expect("span");
+    let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
+    let Some(any_value::Value::DoubleValue(actual)) =
+        span.attributes[0].value.as_ref().unwrap().value
+    else {
+        panic!("expected infinity double");
+    };
+    assert_eq!(actual.to_bits(), f64::INFINITY.to_bits());
+
+    let mixed_marker = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","attributes":[{"key":"x","value":{"$busbar_f64":"NaN","z":1,"$busbar_f64":"inf"}}]}}"#;
+    let bytes = otlp::batch_body(&records([mixed_marker.as_slice()]))
+        .expect("records")
+        .body
+        .expect("span");
+    let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(
+        span.attributes,
+        [kv("busbar.x", r#"{"$busbar_f64":"inf","z":1}"#)]
+    );
+
+    assert!(!d.parse(br#"{"n":1e400}"#));
+    let overflow_line =
+        br#"{"trace_id":"0000000000000007","span_id":"0000000000000008","n":1e400}"#;
+    let batched = otlp::batch_body(&records([overflow_line.as_slice()])).expect("records");
+    assert!(batched.body.is_none());
+    assert_eq!(batched.notes().count(), 1);
+    assert!(batched.notes().next().unwrap().text.contains("not JSON"));
+}
+
+#[test]
+fn cut_userinfo_and_split_credentials_strip_non_scheme_prefixes() {
+    for url in [
+        "bad_scheme://secret@collector.example/v1",
+        "1bad://secret@collector.example/v1",
+    ] {
+        assert!(url::Url::parse(url).is_err(), "{url}");
+        assert_eq!(
+            userinfo::cut_userinfo(url, "***"),
+            "***collector.example/v1"
+        );
+        assert_eq!(
+            authorization(split_credentials(url)),
+            ("collector.example/v1".to_string(), None),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn malformed_key_value_entries_and_null_qualified_collision_are_handled() {
+    let line = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","attributes":["not-an-object",123,null,{"value":"missing-key"},{"key":123,"value":"non-string-key"},{"key":"missing-value"},{"key":"null-value","value":null},{"key":"old","key":"repeated","value":"first","value":"last"},{"key":"busbar.pool","value":null},{"key":"pool","value":"bare"}]}}"#;
+    let bytes = otlp::batch_body(&records([line.as_slice()]))
+        .expect("records")
+        .body
+        .expect("span");
+    let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(
+        span.attributes,
+        [kv("busbar.repeated", "last"), kv("busbar.pool", "bare")]
+    );
+}
+
+#[test]
+fn many_duplicate_bare_keys_and_repeated_projected_keys_encode_deterministically() {
+    let mut attrs = Vec::with_capacity(202);
+    attrs.extend([
+        json!({"key": "busbar.pool", "value": "qualified"}),
+        json!({"key": "busbar.original.706f6f6c", "value": "reserved"}),
+    ]);
+    for i in 0..200 {
+        attrs.push(json!({"key": "pool", "value": i}));
+    }
+    let span = span_of(&full(json!({ "attributes": attrs }))).expect("span");
+    assert_eq!(span.attributes.len(), 202);
+    assert_eq!(span.attributes[0].key, "busbar.pool");
+    assert_eq!(span.attributes[1].key, "busbar.original.706f6f6c");
+    for i in 0..200 {
+        let want_key = format!("busbar.original.706f6f6c{}", ".original".repeat(i + 1));
+        assert_eq!(span.attributes[i + 2].key, want_key);
+        assert_eq!(
+            span.attributes[i + 2].value.as_ref().unwrap().value,
+            Some(any_value::Value::IntValue(i as i64))
+        );
+    }
+
+    let mut line = String::from(
+        r#"{"trace_id":"0000000000000007","span_id":"0000000000000008","name":"p","a":1,"gone":"yes""#,
+    );
+    for i in 0..100 {
+        use std::fmt::Write as _;
+        let _ = write!(line, r#","k{i:03}":{i}"#);
+    }
+    line.push_str(r#","a":99,"gone":null}"#);
+    let bytes = otlp::batch_body(&records([line.as_bytes()]))
+        .expect("records")
+        .body
+        .expect("span");
+    let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.attributes.len(), 101);
+    assert!(span.attributes.iter().all(|kv| kv.key != "busbar.gone"));
+    assert_eq!(span.attributes[100].key, "busbar.a");
+    assert_eq!(
+        span.attributes[100].value.as_ref().unwrap().value,
+        Some(any_value::Value::IntValue(99))
+    );
 }
