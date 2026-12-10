@@ -179,6 +179,28 @@ pub(crate) enum Line {
     NoIdentity,
 }
 
+/// An encoded `ExportTraceServiceRequest` inside its buffer, starting at `start` so batch
+/// finalization never shifts the payload across the reserved headroom.
+#[derive(Debug)]
+pub(crate) struct EncodedBatch {
+    buf: Vec<u8>,
+    start: usize,
+}
+
+impl std::ops::Deref for EncodedBatch {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+}
+
+impl AsRef<[u8]> for EncodedBatch {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 /// One batch becoming one request: the parsed line, and the request's spans written after
 /// [`HEAD_ROOM`] bytes, where the head goes once their length is known.
 #[derive(Default)]
@@ -208,7 +230,7 @@ impl Batch {
 
     /// The encoded `ExportTraceServiceRequest` carrying the spans taken, in order, or `None` when
     /// there are none: one resource (`service.name = busbar`), one scope (`busbar`), the spans.
-    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+    pub(crate) fn finish(self) -> Option<EncodedBatch> {
         let mut out = self.out;
         if out.len() <= HEAD_ROOM {
             return None;
@@ -220,8 +242,10 @@ impl Batch {
         from = frame_before(&mut out, from, fld::SECOND);
         out[from - RESOURCE.len()..from].copy_from_slice(RESOURCE);
         from = frame_before(&mut out, from - RESOURCE.len(), fld::FIRST);
-        out.drain(..from);
-        Some(out)
+        Some(EncodedBatch {
+            buf: out,
+            start: from,
+        })
     }
 }
 
@@ -292,21 +316,29 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
         head(span, &ids, name);
         fixed64_field(span, fld::START, start);
         fixed64_field(span, fld::END, end);
-        let mut last_idx = std::collections::BTreeMap::new();
+        let mut last_raw = std::collections::BTreeMap::new();
         for member in record.children() {
-            last_idx.insert(member.key(), member.index());
+            last_raw.insert(member.key(), member.index());
+        }
+        // Keep the last occurrence of each raw member name, then resolve collisions on the
+        // final wire name after stripping `attr.` so the span never emits duplicate `busbar.*`
+        // keys: the later non-null winning member takes precedence.
+        let mut last_wire = std::collections::BTreeMap::new();
+        for member in record.children() {
+            let key = member.key();
+            if last_raw.get(key) == Some(&member.index())
+                && !member.is_null()
+                && !SPAN_OWN.contains(&key)
+            {
+                let wire = key.strip_prefix(ATTR_PREFIX).unwrap_or(key);
+                last_wire.insert(wire, member.index());
+            }
         }
         for member in record.children() {
             let key = member.key();
-            // A key the line repeats is its last member, once.
-            let last = last_idx.get(key) == Some(&member.index());
-            if last && !member.is_null() && !SPAN_OWN.contains(&key) {
-                attribute(
-                    span,
-                    fld::ATTRIBUTES,
-                    &Name::Busbar(key.strip_prefix(ATTR_PREFIX).unwrap_or(key)),
-                    member,
-                );
+            let wire = key.strip_prefix(ATTR_PREFIX).unwrap_or(key);
+            if last_wire.get(wire) == Some(&member.index()) {
+                attribute(span, fld::ATTRIBUTES, &Name::Busbar(wire), member);
             }
         }
     });

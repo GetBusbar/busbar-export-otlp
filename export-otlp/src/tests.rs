@@ -62,7 +62,10 @@ pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> 
 fn export_request<'a>(records: impl IntoIterator<Item = &'a serde_json::Value>) -> Option<Vec<u8>> {
     let lines: Vec<String> = records.into_iter().map(ToString::to_string).collect();
     let batch = self::records(lines.iter().map(String::as_bytes));
-    otlp::batch_body(&batch).expect("records").body
+    otlp::batch_body(&batch)
+        .expect("records")
+        .body
+        .map(|body| body.to_vec())
 }
 
 /// Whether the sink takes `record` as a span (it has a usable span identity).

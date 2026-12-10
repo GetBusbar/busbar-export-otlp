@@ -31,6 +31,7 @@ fn body(batch: &[u8]) -> Vec<u8> {
         .expect("records")
         .body
         .expect("the batch holds no span")
+        .to_vec()
 }
 
 #[test]
