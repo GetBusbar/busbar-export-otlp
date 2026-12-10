@@ -1233,3 +1233,20 @@ fn retry_after_enforces_33_byte_http_date_boundary() {
         assert!(fail.facts().eq([(fact::FACT_BACKEND_STATUS, 503)]));
     }
 }
+
+#[test]
+fn settings_parse_decodes_escaped_url_and_refuses_duplicate_or_number_bag() {
+    let ok = parsed(br#"{"url":"https://u:p\u0061ss@collector.example/v1/traces"}"#)
+        .expect("escaped url parses");
+    assert_eq!(ok.url, "https://u:pass@collector.example/v1/traces");
+
+    let dup = parsed(br#"{"url":"https://a.example/","url":"https://b.example/"}"#)
+        .expect_err("duplicate url");
+    assert_eq!(dup.text(), "settings: duplicate field `url`");
+
+    let num = parsed(b"42").expect_err("number bag");
+    assert_eq!(
+        num.text(),
+        "settings: invalid type, expected struct OtlpSettings"
+    );
+}

@@ -395,7 +395,7 @@ fn capped(text: &str) -> Cow<'_, str> {
 /// lines the batch held, and the lines skipping a record writes (one per kind of skip and batch,
 /// `records` the lines it skipped, so a bad batch cannot flood the log).
 pub(crate) struct Batched {
-    pub(crate) body: Option<Vec<u8>>,
+    pub(crate) body: Option<proto::EncodedBatch>,
     pub(crate) lines: u64,
     pub(crate) not_json_note: Option<Note>,
     pub(crate) no_identity_note: Option<Note>,
