@@ -1225,3 +1225,21 @@ fn weaver_gating_registry_is_the_in_tree_published_source() {
     let _ = std::fs::remove_dir_all(&work);
     let _ = std::fs::remove_dir_all(&edited);
 }
+
+#[test]
+fn split_credentials_canonicalizes_non_canonical_urls_without_userinfo() {
+    for endpoint in [
+        " https://collector.example/v1/traces",
+        "ht\ttps://collector.example/v1/traces",
+        "https://collector.example\\v1\\traces",
+        "https:collector.example/v1/traces",
+        "https:///collector.example/v1/traces",
+    ] {
+        let (clean, auth) = split_credentials(endpoint);
+        assert_eq!(clean, "https://collector.example/v1/traces", "{endpoint:?}");
+        assert!(auth.is_none(), "{endpoint:?}");
+    }
+    let (clean, auth) = split_credentials("http://localhost:4318");
+    assert_eq!(clean, "http://localhost:4318");
+    assert!(auth.is_none());
+}
