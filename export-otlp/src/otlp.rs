@@ -70,6 +70,8 @@ const RETRY_AFTER_FIELD: &str = "retry-after";
 
 /// The longest HTTP-date has a full weekday name (e.g. Wednesday) in the obsolete RFC 850 form.
 const MAX_HTTP_DATE_LEN: usize = 33;
+/// Maximum byte length of the collector endpoint URL (matching SDK `ENDPOINT_DEST_MAX`).
+const MAX_COLLECTOR_URL_BYTES: usize = 2048;
 
 /// One line this sink writes to the instance's own log (`Host::log_error`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,22 +125,18 @@ impl std::fmt::Debug for Endpoint {
 }
 
 impl Endpoint {
-    /// The endpoint `settings` name, and the lines opening it writes. A userinfo no Basic credential can carry never
-    /// reaches here: [`parsed`] refuses those settings.
-    pub(crate) fn of(settings: &OtlpSettings) -> (Self, Vec<Note>) {
+    /// The endpoint `settings` name. A userinfo no Basic credential can carry never reaches here:
+    /// [`parsed`] refuses those settings.
+    pub(crate) fn of(settings: &OtlpSettings) -> Self {
         let (collector, authorization) = split_credentials(&settings.url);
         let secrets = secret_parts(&settings.url, &collector, authorization.as_deref());
         let shown = log_target(&settings.url);
-        let notes = Vec::new();
-        (
-            Self {
-                shown,
-                collector,
-                authorization,
-                secrets,
-            },
-            notes,
-        )
+        Self {
+            shown,
+            collector,
+            authorization,
+            secrets,
+        }
     }
 
     /// The request's header fields: the plain `content-type`, then the `Authorization` the
@@ -251,13 +249,22 @@ impl Otlp {
         let secrets = self.endpoint.secrets.as_slice();
         let mut transition_note = None;
         match &result {
-            Err(error @ NeedErr::Denied) if self.settled_as(REFUSED) => {
-                transition_note = Some(crate::cold::disabled_note(shown, *error));
-                return Settled {
-                    transition_note,
-                    response_note: None,
-                    answer: Err(Self::disabled()),
-                };
+            Err(error @ NeedErr::Denied) => {
+                if self.settled_as(REFUSED) {
+                    transition_note = Some(crate::cold::disabled_note(shown, *error));
+                    return Settled {
+                        transition_note,
+                        response_note: None,
+                        answer: Err(Self::disabled()),
+                    };
+                }
+                if self.refused() {
+                    return Settled {
+                        transition_note: None,
+                        response_note: None,
+                        answer: Err(Self::disabled()),
+                    };
+                }
             }
             Ok(_) => {
                 // Either the first response or the first response after an error enables tracing.
@@ -499,7 +506,18 @@ pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
         return Err(Fail::refused_because(refused::R_CONFIG, USERINFO_REFUSED));
     }
     match crate::parsed_url(&settings.url) {
-        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Ok(settings),
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            let (mut collector, _) = split_credentials(&settings.url);
+            let len = collector.len();
+            crate::owners::wipe(&mut collector);
+            if len > MAX_COLLECTOR_URL_BYTES {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    "settings: url exceeds the 2,048-byte collector endpoint limit",
+                ));
+            }
+            Ok(settings)
+        }
         Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => {
             Err(crate::cold::url_scheme(&log_target(&settings.url)))
         }
@@ -513,13 +531,9 @@ pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
 impl Plugin for Otlp {
     const SCHEMA: &'static str = SETTINGS_SCHEMA;
 
-    fn open(cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+    fn open(_cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
         let settings = parsed(settings)?;
-        let (endpoint, notes) = Endpoint::of(&settings);
-        for note in &notes {
-            note.emit(cx.services());
-        }
-        Ok(Self::new(endpoint))
+        Ok(Self::new(Endpoint::of(&settings)))
     }
 
     fn check(_cx: Ctx<'static>, settings: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
@@ -587,6 +601,9 @@ impl Export for Otlp {
             cert: None,
             egress: egress::LOOPBACK_ALLOWED,
         };
+        if self.refused() {
+            return Err(Self::disabled());
+        }
         let result = cx.need(&request).await;
         let settled = self.settle_with_clock(result, || cx.services().now_s());
         for note in settled.notes() {
