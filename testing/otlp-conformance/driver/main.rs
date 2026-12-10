@@ -36,43 +36,37 @@ fn body(batch: &[u8]) -> Vec<u8> {
 #[test]
 #[ignore = "invoked explicitly by the native collector conformance suite"]
 fn driver() {
-    let args = [
-        "driver".to_string(),
-        std::env::var("BUSBAR_OTLP_DRIVER_MODE").expect("driver mode"),
-        std::env::var("BUSBAR_OTLP_DRIVER_ARG1").expect("first driver argument"),
-        std::env::var("BUSBAR_OTLP_DRIVER_ARG2").expect("second driver argument"),
-    ];
-    match args.get(1).map(String::as_str) {
-        Some("body") if args.len() == 4 => {
-            let b = body(&std::fs::read(&args[2]).expect("read batch"));
-            std::fs::write(&args[3], b).expect("write body");
+    let mode = std::env::var("BUSBAR_OTLP_DRIVER_MODE").expect("driver mode");
+    let arg1 = std::env::var("BUSBAR_OTLP_DRIVER_ARG1").expect("first driver argument");
+    let arg2 = std::env::var("BUSBAR_OTLP_DRIVER_ARG2").expect("second driver argument");
+    match mode.as_str() {
+        "body" => {
+            let b = body(&std::fs::read(&arg1).expect("read batch"));
+            std::fs::write(&arg2, b).expect("write body");
         }
-        Some("send") if args.len() == 4 => {
+        "send" => {
             let settings = OtlpSettings::parse(
-                serde_json::json!({ "url": args[2].as_str() })
+                serde_json::json!({ "url": arg1.as_str() })
                     .to_string()
                     .as_bytes(),
             )
             .expect("settings");
-            let (endpoint, _) = Endpoint::of(&settings);
-            let payload = body(&std::fs::read(&args[3]).expect("read batch"));
+            let endpoint = Endpoint::of(&settings);
+            let payload = body(&std::fs::read(&arg2).expect("read batch"));
             let headers = endpoint.headers();
             assert!(
                 headers.iter().all(|(name, _)| *name != "authorization"),
                 "the suite's collector url carries no credential"
             );
-            let collector = &endpoint.collector;
-            let authority = collector
-                .split("://")
-                .nth(1)
-                .and_then(|r| r.split('/').next())
-                .expect("authority")
-                .to_string();
-            let target = url::Url::parse(collector)
-                .map(|u| u[url::Position::BeforePath..url::Position::AfterQuery].to_string())
-                .ok()
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| "/".to_string());
+            let parsed = url::Url::parse(&endpoint.collector).expect("parsed collector URL");
+            let authority =
+                parsed[url::Position::BeforeHost..url::Position::BeforePath].to_string();
+            let path_and_query = &parsed[url::Position::BeforePath..url::Position::AfterQuery];
+            let target = if path_and_query.is_empty() {
+                "/"
+            } else {
+                path_and_query
+            };
             let mut head = format!(
                 "POST {target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n",
                 payload.len()
