@@ -102,3 +102,35 @@ fn a_line_with_text_after_its_one_value_is_not_a_span() {
         );
     }
 }
+
+/// A bare member and its `attr.`-prefixed counterpart project to the same `busbar.*` wire key;
+/// OTLP requires unique attribute keys, so the later non-null winning member takes precedence.
+#[test]
+fn projected_bare_and_attr_prefixed_keys_do_not_emit_duplicate_otlp_attributes() {
+    let bare_then_attr = br#"{"trace_id":"0000000000000061","span_id":"0000000000000062","name":"unit.work","start":9,"duration_us":3,"zone":"bare","attr.zone":"prefixed"}"#;
+    let batch = records([bare_then_attr.as_slice()]);
+    let bytes = crate::otlp::batch_body(&batch)
+        .expect("records")
+        .body
+        .expect("a span");
+    let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.attributes, vec![kv("busbar.zone", "prefixed")]);
+
+    let attr_then_bare = br#"{"trace_id":"0000000000000063","span_id":"0000000000000064","name":"unit.work","start":9,"duration_us":3,"attr.zone":"prefixed","zone":"bare"}"#;
+    let batch = records([attr_then_bare.as_slice()]);
+    let bytes = crate::otlp::batch_body(&batch)
+        .expect("records")
+        .body
+        .expect("a span");
+    let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.attributes, vec![kv("busbar.zone", "bare")]);
+
+    let bare_overridden_by_null = br#"{"trace_id":"0000000000000065","span_id":"0000000000000066","name":"unit.work","start":9,"duration_us":3,"zone":"bare","attr.zone":"prefixed","zone":null}"#;
+    let batch = records([bare_overridden_by_null.as_slice()]);
+    let bytes = crate::otlp::batch_body(&batch)
+        .expect("records")
+        .body
+        .expect("a span");
+    let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.attributes, vec![kv("busbar.zone", "prefixed")]);
+}
