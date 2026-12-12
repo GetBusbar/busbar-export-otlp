@@ -79,7 +79,7 @@ fn decoded_userinfo(
         }
         None => None,
     };
-    if username.is_empty() && password.is_none() {
+    if username.is_empty() && password.as_deref().is_none_or(|p| p.is_empty()) {
         return None;
     }
     Some((username, password))
