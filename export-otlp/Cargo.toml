@@ -39,8 +39,7 @@ serde_json = { workspace = true }
 opentelemetry-proto = { workspace = true }
 prost = { workspace = true, features = ["default"] }
 # The Weaver conformance rig (testing/weaver-conformance/rig.rs, compiled into this test target like
-# the collector driver): SHA-256 pin of each instrument archive, gzip layer, tar validation. Test-only.
-sha2 = { workspace = true }
+# the collector driver): gzip layer, tar validation. Test-only.
 flate2 = { workspace = true }
 tar = { workspace = true }
 
