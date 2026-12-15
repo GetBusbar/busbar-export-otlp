@@ -112,9 +112,24 @@ elif [ -n "${CONFORMANCE_CAPABILITIES+x}" ]; then
 fi
 NETWORK_REGISTERED=0
 RUNNING_TOOL=
+DEFER_INTERRUPT=0
+PENDING_SIGNAL=''
+PENDING_EXIT=0
+# Cleanup can take ownership of the child as soon as its PID is registered.
+resume_interrupts() {
+  DEFER_INTERRUPT=0
+  if [ -n "$PENDING_SIGNAL" ]; then
+    local signal="$PENDING_SIGNAL" status="$PENDING_EXIT"
+    PENDING_SIGNAL=''
+    PENDING_EXIT=0
+    interrupted "$signal" "$status"
+  fi
+}
 run_tool() {
+  DEFER_INTERRUPT=1
   bash "$HERE/command.sh" "$COMMAND_TIMEOUT_SECONDS" "$@" &
   RUNNING_TOOL=$!
+  resume_interrupts
   local status=0
   wait "$RUNNING_TOOL" || status=$?
   RUNNING_TOOL=
@@ -124,6 +139,8 @@ cleanup() {
   local status=$? c failed=0 log names
   trap - EXIT
   trap '' INT TERM
+  PENDING_SIGNAL=''
+  PENDING_EXIT=0
   if [ -n "$RUNNING_TOOL" ]; then
     kill -TERM "$RUNNING_TOOL" 2>/dev/null || :
     wait "$RUNNING_TOOL" 2>/dev/null || :
@@ -172,6 +189,15 @@ cleanup() {
 }
 trap cleanup EXIT
 interrupted() {
+  if [ "$DEFER_INTERRUPT" = 1 ]; then
+    if [ -z "$PENDING_SIGNAL" ]; then
+      PENDING_SIGNAL="$1"
+      PENDING_EXIT="$2"
+    fi
+    return
+  fi
+  PENDING_SIGNAL=''
+  PENDING_EXIT=0
   verdict fail true "the OTLP suite was interrupted by $1"
   exit "$2"
 }
@@ -222,9 +248,11 @@ collector_start() {
     local dir="$OUT/work/$1"
     mkdir -p "$dir" || return 1
     collector_config "$HERE/collector.yaml" "$(cd "$dir" && pwd -P)" > "$dir/collector.yaml" || return 1
+    DEFER_INTERRUPT=1
     "$NATIVE_TOOLS/otelcol-contrib" --config "$dir/collector.yaml" > "$dir/collector.log" 2>&1 &
     COLLECTOR_PID=$!
     COLLECTOR_PIDS+=("$COLLECTOR_PID")
+    resume_interrupts
     PORT=4318
     local deadline=$((SECONDS + READINESS_TIMEOUT_SECONDS))
     while [ "$SECONDS" -lt "$deadline" ]; do
