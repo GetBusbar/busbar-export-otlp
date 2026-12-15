@@ -19,7 +19,7 @@
 //! collector output fails the check.
 
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 /// A canonical OTLP AnyValue.
@@ -334,17 +334,22 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
         } else {
             let start = fixture_u64(r.get("start")).saturating_mul(1_000);
             let duration = fixture_u64(r.get("duration_us")).saturating_mul(1_000);
-            // Inspect the last occurrence of each raw member before filtering nulls.
-            let mut seen = HashSet::new();
+            // Walk backwards so the first eligible member for each wire key wins. A null still
+            // shadows earlier occurrences of its raw name, but it never claims a wire key.
+            let mut seen_raw = BTreeSet::new();
+            let mut seen_wire = BTreeSet::new();
             let mut attrs: Attrs = fields
                 .iter()
                 .rev()
-                .filter(|(k, v)| {
-                    seen.insert(k.as_str()) && !OWN.contains(&k.as_str()) && !v.is_null()
-                })
-                .map(|(k, v)| {
-                    let key = k.strip_prefix("attr.").unwrap_or(k);
-                    (format!("busbar.{key}"), val(v))
+                .filter_map(|(k, v)| {
+                    let raw = k.as_str();
+                    if !seen_raw.insert(raw) || OWN.contains(&raw) || v.is_null() {
+                        return None;
+                    }
+                    let key = raw.strip_prefix("attr.").unwrap_or(raw);
+                    seen_wire
+                        .insert(key)
+                        .then(|| (format!("busbar.{key}"), val(v)))
                 })
                 .collect();
             attrs.reverse();
@@ -1124,6 +1129,48 @@ mod tests {
                 ("busbar.zone".to_string(), Any::Str("new".into())),
             ]
         );
+    }
+
+    #[test]
+    fn the_later_projected_alias_wins_at_its_original_position() {
+        for members in [
+            r#""x":1,"middle":2,"attr.x":3"#,
+            r#""attr.x":1,"middle":2,"x":3"#,
+        ] {
+            let fixture = format!(
+                r#"{{"trace_id":"00000000000000a1","span_id":"00000000000000b1","before":0,{members},"after":4}}"#
+            );
+            let want = expected(&fixture).unwrap();
+            assert_eq!(
+                want[0].attrs,
+                [
+                    ("busbar.before".to_string(), Any::Int(0)),
+                    ("busbar.middle".to_string(), Any::Int(2)),
+                    ("busbar.x".to_string(), Any::Int(3)),
+                    ("busbar.after".to_string(), Any::Int(4)),
+                ],
+                "{members}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_last_raw_null_shadows_its_own_name_but_leaves_the_other_alias() {
+        for members in [
+            r#""x":1,"attr.x":null"#,
+            r#""x":1,"attr.x":2,"attr.x":null"#,
+            r#""x":2,"x":null,"attr.x":1"#,
+        ] {
+            let fixture = format!(
+                r#"{{"trace_id":"00000000000000a1","span_id":"00000000000000b1",{members}}}"#
+            );
+            let want = expected(&fixture).unwrap();
+            assert_eq!(
+                want[0].attrs,
+                [("busbar.x".to_string(), Any::Int(1))],
+                "{members}"
+            );
+        }
     }
 
     #[test]
