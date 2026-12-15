@@ -217,7 +217,11 @@ fn query_values(query: &str) -> impl Iterator<Item = &str> {
             let first = subfields.next().filter(|part| part.len() < field.len());
             std::iter::once(field).chain(first).chain(subfields)
         })
-        .filter_map(|field| field.split_once('=').map(|(_, value)| value))
+        .filter_map(|field| match field.split_once('=') {
+            Some((_, value)) => Some(value),
+            None if field.len() >= 8 => Some(field),
+            None => None,
+        })
         .filter(|value| !value.is_empty())
 }
 
