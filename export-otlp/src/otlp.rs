@@ -487,6 +487,20 @@ const USERINFO_REFUSED: &str =
      as written (RFC 7617: no colon in the username, no ASCII control characters, UTF-8 text); \
      percent-encode it correctly or remove it";
 
+/// Refuse when endpoint construction drops configured userinfo, even after validation succeeded.
+fn check_endpoint_authorization(url: &str, endpoint: &Endpoint) -> Result<(), Fail> {
+    if endpoint.authorization.is_none()
+        && crate::parsed_url(url).is_ok_and(|parsed| {
+            crate::has_userinfo(&parsed)
+                || crate::source_userinfo(url, &parsed)
+                    .is_some_and(crate::has_ignored_userinfo_controls)
+        })
+    {
+        return Err(Fail::refused_because(refused::R_CONFIG, USERINFO_REFUSED));
+    }
+    Ok(())
+}
+
 /// The settings as [`OtlpSettings`], or the one refusal `check` and `open` both give: serde's words,
 /// a non-object bag, a non-HTTP(S) URL, or an ambiguous credential-bearing URL.
 pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
@@ -533,7 +547,9 @@ impl Plugin for Otlp {
 
     fn open(_cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
         let settings = parsed(settings)?;
-        Ok(Self::new(Endpoint::of(&settings)))
+        let endpoint = Endpoint::of(&settings);
+        check_endpoint_authorization(&settings.url, &endpoint)?;
+        Ok(Self::new(endpoint))
     }
 
     fn check(_cx: Ctx<'static>, settings: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
