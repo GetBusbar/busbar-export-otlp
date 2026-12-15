@@ -675,6 +675,21 @@ fn missing_endpoint_authorization_refuses_configured_userinfo_without_echoing_th
 }
 
 #[test]
+fn absent_and_empty_userinfo_need_no_endpoint_authorization() {
+    for url in [
+        "http://collector.invalid/v1/traces",
+        "http://@collector.invalid/v1/traces",
+        "http://:@collector.invalid/v1/traces",
+    ] {
+        assert!(!crate::carries_userinfo(url), "{url}");
+        let endpoint = endpoint(url);
+        assert!(endpoint.authorization.is_none(), "{url}");
+        assert_eq!(endpoint.collector, "http://collector.invalid/v1/traces");
+        check_endpoint_authorization(url, &endpoint).expect("no credential was configured");
+    }
+}
+
+#[test]
 fn an_ambiguous_url_is_refused_without_its_credential() {
     for (url, secret) in [
         ("https://tok/en@collector.example/v1/traces", "tok/en"),
