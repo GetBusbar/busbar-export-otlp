@@ -653,6 +653,43 @@ fn an_empty_userinfo_label_is_removed_without_a_basic_warning() {
 }
 
 #[test]
+fn missing_endpoint_authorization_refuses_configured_userinfo_without_echoing_the_url() {
+    let settings = parsed(
+        br#"{"url":"https://sample-user:p%40ss@collector.invalid/v1/traces?token=sample-token"}"#,
+    )
+    .expect("valid settings");
+    assert!(crate::carries_userinfo(&settings.url));
+    let mut endpoint = Endpoint::of(&settings);
+    assert!(endpoint.authorization.is_some());
+    check_endpoint_authorization(&settings.url, &endpoint).expect("configured header is present");
+
+    // Simulate a failed credential allocation in Endpoint::of after settings validation.
+    endpoint.authorization = None;
+    let fail = check_endpoint_authorization(&settings.url, &endpoint)
+        .expect_err("configured header is missing");
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert_eq!(fail.text(), USERINFO_REFUSED);
+    for secret in ["sample-user", "p%40ss", "p@ss", "sample-token"] {
+        assert!(!fail.text().contains(secret));
+    }
+}
+
+#[test]
+fn absent_and_empty_userinfo_need_no_endpoint_authorization() {
+    for url in [
+        "http://collector.invalid/v1/traces",
+        "http://@collector.invalid/v1/traces",
+        "http://:@collector.invalid/v1/traces",
+    ] {
+        assert!(!crate::carries_userinfo(url), "{url}");
+        let endpoint = endpoint(url);
+        assert!(endpoint.authorization.is_none(), "{url}");
+        assert_eq!(endpoint.collector, "http://collector.invalid/v1/traces");
+        check_endpoint_authorization(url, &endpoint).expect("no credential was configured");
+    }
+}
+
+#[test]
 fn an_ambiguous_url_is_refused_without_its_credential() {
     for (url, secret) in [
         ("https://tok/en@collector.example/v1/traces", "tok/en"),
