@@ -1,107 +1,220 @@
-<!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-export-otlp
 
-First-party signed kind:export plugin cdylib: the OTLP trace export sink (module: otlp), packaged as a droppable busbar plugin. Drop the signed tarball into plugins/ and name it from an export.<name>.module: otlp block.
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Busbar](https://img.shields.io/badge/busbar-1.6.0-0A66C2)](https://getbusbar.com)
+[![Plugin kind](https://img.shields.io/badge/kind-export-2ea043)](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)
 
-| kind | alias | crate | busbar | license |
+OTLP/HTTP trace exporter for Busbar: a `kind: export` plugin (canonical name `busbar-export-otlp`,
+config alias `otlp`) that encodes Busbar's `traces` stream as protobuf `ExportTraceServiceRequest`s
+and POSTs them to an OpenTelemetry collector. It is not linked into the default Busbar 1.6.0
+binary; install it as a signed plugin tarball.
+
+| kind | alias | crates | busbar | license |
 |---|---|---|---|---|
-| `export` | `otlp` | `busbar-export-otlp-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+| `export` | `otlp` | `busbar-export-otlp` (logic), `busbar-export-otlp-plugin` (cdylib) | 1.6.0 (SDK `1.6.0-rc.2` from the `.busbar-ref` tag; commit resolved in `Cargo.lock`) | Apache-2.0 |
 
-<!-- fleet:header:end -->
+## Installation (Busbar 1.6.0)
 
-## What it is for
+Place the signed `busbar-export-otlp` tarball in the plugin directory and enable plugin loading:
 
-`busbar-export-otlp` sends the `traces` stream to an OTLP/HTTP protobuf collector. Each batch
-becomes one request with resource `service.name = busbar` and scope `busbar`. Full span records
-preserve typed attributes, events, nanosecond timestamps and error status.
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
+```
 
-The host's exact one-member JSON markers `{"$busbar_f64":"NaN"}`,
-`{"$busbar_f64":"inf"}` and `{"$busbar_f64":"-inf"}` become OTLP double values,
-preserving non-finite attributes. Ordinary strings and other objects keep their existing encoding.
+First-party tarballs are verified automatically, with no extra trust configuration: the plugin
+root keys (ECDSA P-256) embedded in the Busbar binary verify the keys document carried in the
+tarball, which authorizes the signer of the release manifest that lists the artefact. A bare
+signature, even by a trusted root, is refused. `busbar --list-plugins` inventories the tarballs
+from their manifests without loading plugin code; check a configuration with `busbar --validate`. See Busbar's
+[plugin documentation](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md) and
+[signature verification guide](https://github.com/GetBusbar/busbar/blob/main/docs/verify.md).
 
-Core owns retries, backoff and the drop policy. A transport failure or non-2xx response fails
-the delivery. A connector refusal on the first completed FETCH disables the exporter until
-restart or reload. The first HTTP response for an active instance logs `OTLP tracing enabled`,
-including when the collector returns an error status.
+## Configuration
 
-An HTTP 429 or 503 can supply a single `Retry-After` header as a delay in seconds or an HTTP-date.
-The pinned date parser accepts four-digit years from 1970 through 9999 and maps obsolete two-digit
-years to 1970–2069. The exporter converts parsed dates to seconds using the host clock. A parsed
-past date supplies a zero-second hint. Duplicate or malformed headers, unsupported dates, and dates
-received without a host timestamp supply no hint. Core applies its retry policy and delay limits.
-
-Collector partial rejections report the rejected count, and collector warnings report their
-message. A message with invalid UTF-8 displays replacement characters while preserving a valid
-rejection count. If protobuf decoding fails on a 2xx reply, the exporter acknowledges the batch
-and warns that partial-success details are unavailable. FETCH caps the reply body at 64 KiB.
-When a size limit is exceeded, the host returns a FETCH failure without an HTTP status, and the
-exporter reports a delivery failure.
-
-Diagnostics are `BUSBAR-busbar-export-otlp-7140` (disabled),
-`BUSBAR-busbar-export-otlp-7141` (non-2xx), `BUSBAR-busbar-export-otlp-7142` (delivery failure),
-`BUSBAR-busbar-export-otlp-7143` (partial rejection), `BUSBAR-busbar-export-otlp-7144` (skipped record),
-and `BUSBAR-busbar-export-otlp-7145` (collector warning). Foreign error text is scrubbed and quoted.
-Scrubbing covers standalone nondefault path segments and query values, including decoded forms.
-Collector messages are capped after scrubbing.
-
-## Config
-
-Configured from an `export.<name>.module: otlp` block. Its `settings:` are:
-
-- `url` (required): the OTLP/HTTP traces endpoint, e.g. `https://collector.example:4318/v1/traces`. It must be `https://`; plaintext `http://` is allowed only to a loopback collector. Userinfo in the url (`https://user:pass@collector/…`) is not sent in the url: it becomes an `Authorization: Basic` header, and every log line masks it. A url whose credential holds an unescaped `/`, `?` or `#` is refused as ambiguous; percent-encode it (`%2F`, `%3F`, `%23`).
-  Write any `@` in the path, query or fragment as `%40` to avoid an ambiguous URL.
-
-Private destinations are governed by busbar's one destination guard, not by this plugin: the plugin never dials on its own. A collector on a private, loopback or cluster address (an in-cluster collector, say) is refused with BUSBAR-5051 until the export instance's `private_reach` lists its exact origin. `private_reach` sits beside `module`, is core's (never part of the plugin's settings), and takes `https://host[:port]`, or `http://host[:port]` on loopback only:
+Name the plugin from an entry in the `export:` map:
 
 ```yaml
 export:
   traces:
     module: otlp
-    private_reach: ["https://otel-collector.observability.svc.cluster.local:4318"]
+    settings:
+      url: https://collector.example:4318/v1/traces
+```
+
+| Setting | Type | Required | Description |
+|---|---|---|---|
+| `url` | string | yes | OTLP/HTTP traces endpoint. Supply the full path; `/v1/traces` is never appended. The port is the one the URL states, otherwise the scheme default (443 or 80). May be a literal or a module reference that the host resolves before the plugin sees it. |
+
+No other keys are accepted: an unknown field, a duplicate `url`, a non-string `url`, a missing
+`url`, or settings that are not a JSON object are refused at `check` and `open` (`R_CONFIG`).
+
+`url` validation, enforced by both `check` and `open`:
+
+- The scheme must be `https://` or `http://`. The host's `loopback-allowed` egress class then
+  permits plaintext `http://` only to a loopback collector.
+- The URL, after userinfo is removed, must not exceed 2,048 bytes.
+- Userinfo (`https://user:pass@collector/…`) is never sent in the URL. Each half is
+  percent-decoded and sent as an `Authorization: Basic` header (RFC 7617). Settings are refused,
+  without naming the credential, when the userinfo cannot be sent as written: a `:` in the
+  username (`%3A`), an ASCII control character in either half, or a half that is not UTF-8. The
+  exporter never sends without the credential the operator configured.
+- A URL with an `@` after its host is refused as ambiguous. Percent-encode a `/`, `?` or `#`
+  inside the credential (`%2F`, `%3F`, `%23`), and write an `@` meant for the path, query or
+  fragment as `%40`.
+
+### Private, cluster and loopback collectors
+
+The plugin never dials on its own; the host performs every request and applies its destination
+guard. Because `settings.url` is the plugin's declared operator-configured fetch endpoint, Busbar
+core authorizes private or cluster reach for the configured `settings.url` origin automatically
+(cloud-metadata addresses are always refused regardless of configuration).
+
+```yaml
+export:
+  traces:
+    module: otlp
     settings:
       url: https://otel-collector.observability.svc.cluster.local:4318/v1/traces
 ```
 
-A collector on loopback needs it too (`private_reach: ["http://localhost:4318"]`, with the instance's `insecure_transport: { accept: plaintext, reason: "..." }` for plaintext). `advanced.allow_destinations` is removed: busbar ignores it and grants nothing through it. The scheme rule is the same guard's: `https://`, or plaintext `http://` to loopback only. A cloud-metadata address is refused whatever is listed. See busbar's [configuration reference](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#advanced).
+Plaintext `http://` (including to a loopback collector) requires an explicit
+`insecure_transport: { accept: plaintext, reason: "..." }` beside `module`. See Busbar's
+[configuration reference](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#advanced).
 
-Multiple named `module: otlp` exports can send traces to independent collectors. The host owns
-one shared trace producer; each export instance has its own endpoint and delivery state.
+### Multiple collectors
 
-## Differences from 1.5.5
+Several named `module: otlp` exports can send traces to independent collectors. The host owns one
+shared trace producer; each export instance has its own endpoint and delivery state.
 
-- Multiple OTLP collector instances are supported. The old single-instance restriction belonged
-  to the previous tracer setup and no longer applies to independent export sinks.
+## Behavior
 
-- A url whose username holds a `:` (written `%3A`, e.g. `https://us%3Aer:pass@collector/…`)
-  cannot be an `Authorization: Basic` credential under RFC 7617. Busbar 1.5.5 sent
-  `Basic base64(us:er:pass)`, which a collector reads as user `us`. RFC 7617 also forbids ASCII
-  control characters in either field, and its `charset=UTF-8` needs both fields to decode to
-  UTF-8. In each case `check` and `open` refuse the settings (`R_CONFIG`) without naming the
-  credential, so the exporter never sends without the credential the operator configured.
+**Wire format.** Each batch of the `traces` stream that holds at least one encodable span becomes
+one `POST` with `content-type: application/x-protobuf`, carrying one resource
+(`service.name = busbar`), one scope (`busbar`) and one span per record with a usable trace and
+span id, in batch order. Full span records take precedence and keep
+typed attributes, events, nanosecond timestamps and error status. For a projected record, the
+span's identity, name and timing fields are used and the remaining non-null fields become
+`busbar.<name>` attributes: the encoder keeps the last occurrence of each raw key first, drops
+nulls, and if several surviving fields normalize to the same attribute name (such as `pool` and
+`attr.pool`, which both become `busbar.pool`), only the last surviving value is sent. Only the `traces` stream is accepted; any other stream is refused.
 
-## Build
+**Attribute naming.** A projected field's key, after stripping an optional `attr.` prefix, always
+gets the `busbar.` prefix, so projected `pool` and `busbar.pool` become `busbar.pool` and
+`busbar.busbar.pool`. In a full span's attribute and event attribute lists, bare keys are placed
+under `busbar.*` and qualified (dotted) keys keep their names; when a list carries both `pool` and
+`busbar.pool`, the bare key becomes `busbar.original.706f6f6c` (UTF-8 hex of `pool`) rather than
+overwriting the other attribute, and further `.original` suffixes resolve an already occupied name.
+Strings, booleans, signed integers, other numbers and arrays keep their types; an unsigned integer
+above `i64::MAX` is sent as its decimal string, and an object other than a non-finite marker as its
+JSON text.
+
+**Non-finite numbers.** The host's exact one-member JSON markers `{"$busbar_f64":"NaN"}`,
+`{"$busbar_f64":"inf"}` and `{"$busbar_f64":"-inf"}` become OTLP double values. Ordinary strings
+and other objects keep their existing encoding.
+
+**Delivery.** Core owns batching, retries, backoff and the drop policy. A 2xx acknowledges every
+line of the batch. A non-2xx status or a failed request fails the delivery. A batch with no
+encodable span is acknowledged without a POST. Blank lines are skipped silently. Lines that are not
+JSON, and records without a usable trace and span id, are skipped and not sent; each kind gets
+one counted warning per delivery attempt, so an attempt with both logs two. Skipped lines are
+acknowledged only with the rest of the batch: if the delivery fails, core may offer the same lines
+again, and the exporter re-parses them and repeats the warnings on that attempt. A batch
+that does not frame, holds a non-text record, or whose line count differs from the host's count is
+refused before anything is sent.
+
+**Admission.** If the host refuses the first completed request (its egress class does not allow
+the target), the exporter logs `…; disabling OTLP trace export` and refuses every later batch
+without sending, until restart or reload. The first HTTP response for an active instance logs
+`OTLP tracing enabled`, including when the collector returns an error status.
+
+**Retry-After.** On HTTP 429 or 503, a single `Retry-After` header supplies a delay hint in seconds
+or as an HTTP-date. The pinned date parser accepts four-digit years from 1970 through 9999 and maps
+obsolete two-digit years to 1970–2069. Dates are converted to seconds with the host clock, and a
+past date gives a zero-second hint. Duplicate or malformed headers, unsupported dates, and dates
+received without a host timestamp give no hint. Core applies its retry policy and delay limits.
+
+**Collector replies.** Partial rejections report the rejected count; collector warnings report
+their message. A message with invalid UTF-8 displays replacement characters while keeping a valid
+rejection count. If protobuf decoding fails on a 2xx reply, the batch is acknowledged with a
+warning that partial-success details are unavailable. The reply body is capped at 64 KiB; when a
+size limit is exceeded the host returns a failure without an HTTP status and the exporter reports a
+delivery failure.
+
+### Diagnostics
+
+| Code | Meaning |
+|---|---|
+| `BUSBAR-busbar-export-otlp-7140` | Exporter disabled: the host refused the collector target |
+| `BUSBAR-busbar-export-otlp-7141` | Collector answered non-2xx |
+| `BUSBAR-busbar-export-otlp-7142` | Delivery failed (transport error, refusal after the first request, or size limit) |
+| `BUSBAR-busbar-export-otlp-7143` | Collector partially rejected a batch |
+| `BUSBAR-busbar-export-otlp-7144` | Trace record skipped (not JSON, or no span identity) |
+| `BUSBAR-busbar-export-otlp-7145` | Collector warning, or an unreadable 2xx reply |
+
+Full entries are in [`docs/diagnostics.json`](docs/diagnostics.json).
+
+## Security
+
+- **Credential custody.** URL userinfo moves into the `Authorization` header and is never sent in
+  the URL. The configured URL, the endpoint and the header value are wiped from memory when
+  dropped, and settings parsing decodes into a wiping buffer.
+- **Log masking.** Lines that name the collector show it with userinfo masked (`***@`), any path
+  other than `/` or `/v1/traces` shown as `/***`, any query as `?***`, and the fragment dropped.
+  Skipped-record warnings carry only a count and do not name the endpoint.
+- **Scrubbing.** Host failures are reported with fixed messages derived from the host's error
+  kind, never host-supplied text. Collector partial-success and warning messages are scrubbed of
+  the URL's secret-bearing parts (userinfo, nondefault path segments, query values, fragment, the
+  `Authorization` value), including their decoded forms, then quoted. After scrubbing, a message
+  longer than 256 characters is cut to 256 characters followed by `…`.
+- **Fail closed.** Settings whose credential cannot be sent exactly as written are refused rather
+  than sent without it; ambiguous credential-bearing URLs are refused; egress is the host's
+  `loopback-allowed` class, admitted by the host's destination guard.
+- **Signed distribution.** The cdylib exports exactly one symbol, `busbar_plugin`, and only in the
+  `dropped-in` build; Busbar verifies the tarball signature before loading it.
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+## Build and test
 
 ```bash
 cargo build --release -p busbar-export-otlp-plugin --features dropped-in
-```
-
-## Tests
-
-```bash
 cargo test --workspace --locked
 ```
 
 ### Conformance
 
-`testing/conformance/suites.tsv` lists the conformance suites (here `otlp` and `otel-semconv-weaver`); the plugin CI test job (busbar-release `ci/conformance.yml`) runs each row against busbar at the commit in `.busbar-ref` with `CONFORMANCE_SUITE` and `CONFORMANCE_OUT` set, and each suite writes its verdict under `CONFORMANCE_OUT`.
+[`testing/conformance/suites.tsv`](testing/conformance/suites.tsv) lists two suites, `otlp` and
+`otel-semconv-weaver`. Each builds this plugin workspace with its lock (the SDK from the
+`.busbar-ref` tag, at the commit recorded in `Cargo.lock`), runs with `CONFORMANCE_OUT` set and
+writes its verdict there; `otel-semconv-weaver` evaluates the spans the `otlp` suite captured from
+the collector.
 
-`testing/otlp-conformance/run.sh` is the `otlp` suite: the plugin's request builder against the official OpenTelemetry Collector (contrib 0.163.2, pinned by image digest). Three legs, all of which must hold:
+[`otlp`](testing/otlp-conformance/README.md) tests the plugin's request builder against the
+official OpenTelemetry Collector (contrib 0.163.2, pinned by image digest). All three legs must
+pass:
 
-- control: `telemetrygen` (0.163.0, pinned by digest) sends traces, metrics and logs over OTLP/HTTP and OTLP/gRPC to the collector, and all of it must arrive well formed.
-- negative control: a corrupt protobuf body (garbage and truncated) and a wrong or unusable content-type must be answered with a 4xx and write nothing, and the span comparison must catch each of a set of planted losses (a dropped attribute, a shifted timestamp, a changed id).
-- subject: a driver built from this repo's `export-otlp` crate against busbar at the pin builds the request for `testing/otlp-conformance/fixture.jsonl` and POSTs it to the collector; the collector's file output is compared with what the fixture says must arrive (ids, names, timestamps, typed attributes, events, status, resource and scope).
+- **Control:** `telemetrygen` (0.163.0, pinned by digest) sends traces, metrics and logs over
+  OTLP/HTTP and OTLP/gRPC, and all of it must arrive well formed.
+- **Negative control:** a corrupt protobuf body (garbage and truncated) and a wrong or unusable
+  content-type must get a 4xx and write nothing, and the span comparison must catch each planted
+  loss (a dropped attribute, a shifted timestamp, a changed id).
+- **Subject:** a driver built from this repository's `busbar-export-otlp` crate (`export-otlp/`) builds the request for
+  [`testing/otlp-conformance/fixture.jsonl`](testing/otlp-conformance/fixture.jsonl) and POSTs it
+  to the collector. The collector's file output is compared with what the fixture requires (ids,
+  names, timestamps, typed attributes, events, status, resource and scope).
 
 The plugin exports traces only, so metrics and logs are covered by the control alone.
+
+[`otel-semconv-weaver`](testing/weaver-conformance/README.md) checks every captured resource,
+span, event and link attribute with official OpenTelemetry Weaver v0.28.0 (`--fail-on violation`,
+built-in policies) against the busbar-semconv registry, which depends on the official
+OpenTelemetry semantic conventions v1.45.0. It is a sample-based evaluation, not certification.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
