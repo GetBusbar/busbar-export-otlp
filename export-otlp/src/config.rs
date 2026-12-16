@@ -24,6 +24,26 @@ pub(crate) struct OtlpSettings {
     pub(crate) url: String,
 }
 
+/// Emits a visitor's `visit_bool`, integer, `visit_f64` and `visit_unit` methods, each returning
+/// `Ok($value)`: the wrong-type marker the parser turns into a one-line refusal.
+macro_rules! visit_scalars_as {
+    ($value:expr) => {
+        visit_scalars_as!(@each $value; visit_bool: bool, visit_i64: i64, visit_i128: i128,
+            visit_u64: u64, visit_u128: u128, visit_f64: f64);
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok($value)
+        }
+    };
+    (@each $value:expr; $($name:ident: $ty:ty),*) => {
+        $(
+            fn $name<E: serde::de::Error>(self, _: $ty) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+        )*
+    };
+}
+
 /// Serde can drop the URL before the enclosing settings are fully deserialized.
 struct WipingString(String);
 
@@ -67,33 +87,7 @@ impl<'de> Deserialize<'de> for UrlValue {
                 Ok(UrlValue::Str(WipingString(v.to_owned())))
             }
 
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(UrlValue::WrongType)
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(UrlValue::WrongType)
-            }
-
-            fn visit_i128<E: serde::de::Error>(self, _: i128) -> Result<Self::Value, E> {
-                Ok(UrlValue::WrongType)
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(UrlValue::WrongType)
-            }
-
-            fn visit_u128<E: serde::de::Error>(self, _: u128) -> Result<Self::Value, E> {
-                Ok(UrlValue::WrongType)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(UrlValue::WrongType)
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UrlValue::WrongType)
-            }
+            visit_scalars_as!(UrlValue::WrongType);
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
@@ -123,35 +117,9 @@ impl<'de> Deserialize<'de> for ParsedBag {
                 f.write_str("struct OtlpSettings")
             }
 
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
-            }
-
-            fn visit_i128<E: serde::de::Error>(self, _: i128) -> Result<Self::Value, E> {
-                Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
-            }
-
-            fn visit_u128<E: serde::de::Error>(self, _: u128) -> Result<Self::Value, E> {
-                Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
-            }
+            visit_scalars_as!(ParsedBag(Err(SettingsError::InvalidTypeSettings)));
 
             fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
                 Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
             }
 
