@@ -205,6 +205,10 @@ fn custom_attribute_namespaces_preserve_standard_keys_and_colliding_values() {
     );
 }
 
+/// The most `.original` suffixes the documented rule gives one escaped name; a later copy is not
+/// sent.
+const MAX_ORIGINAL_SUFFIXES: usize = 16;
+
 /// The names the documented rule gives `keys`, written out with no shortcut: every key is compared
 /// with every other.
 fn named_by_the_rule(keys: &[String]) -> Vec<String> {
@@ -233,7 +237,9 @@ fn named_by_the_rule(keys: &[String]) -> Vec<String> {
             }
             times += 1;
         };
-        names.push(name);
+        if times <= MAX_ORIGINAL_SUFFIXES {
+            names.push(name);
+        }
     }
     names
 }
@@ -268,6 +274,12 @@ fn every_attribute_is_named_as_the_rule_names_it() {
         words("busbar.original.706f6f6c busbar.original.706f6f6c.original pool pool pool"),
         words("lane pool lane busbar.lane pool lane model"),
         words("a.b a.b pool busbar.x x x"),
+        vec!["pool".to_string(); MAX_ORIGINAL_SUFFIXES + 5],
+        [
+            words("busbar.pool busbar.original.706f6f6c.original"),
+            vec!["pool".to_string(); MAX_ORIGINAL_SUFFIXES + 2],
+        ]
+        .concat(),
     ];
     for keys in lists {
         let attributes: Vec<serde_json::Value> = keys
@@ -1403,6 +1415,28 @@ fn malformed_key_value_entries_and_null_qualified_collision_are_handled() {
     );
 }
 
+/// A bare key repeated thousands of times in one list sends its first copies only: the escaped
+/// names stop at the suffix cap, so the request grows linearly with the record, not with the
+/// square of the repeat count.
+#[test]
+fn a_bare_key_repeated_many_times_does_not_grow_the_request_quadratically() {
+    let attrs: Vec<serde_json::Value> = (0..2_000)
+        .map(|i| json!({"key": "pool", "value": i}))
+        .collect();
+    let bytes = export_request([&full(json!({ "attributes": attrs }))]).expect("a span");
+    let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
+    // `busbar.pool`, then the escaped name with no suffix up to the capped number of suffixes.
+    assert_eq!(span.attributes.len(), 2 + MAX_ORIGINAL_SUFFIXES);
+    assert_eq!(span.attributes[0].key, "busbar.pool");
+    assert_eq!(span.attributes[1].key, "busbar.original.706f6f6c");
+    let last = format!(
+        "busbar.original.706f6f6c{}",
+        ".original".repeat(MAX_ORIGINAL_SUFFIXES)
+    );
+    assert_eq!(span.attributes[MAX_ORIGINAL_SUFFIXES + 1].key, last);
+    assert!(bytes.len() < 4096, "request of {} bytes", bytes.len());
+}
+
 #[test]
 fn many_duplicate_bare_keys_and_repeated_projected_keys_encode_deterministically() {
     let mut attrs = Vec::with_capacity(202);
@@ -1414,10 +1448,10 @@ fn many_duplicate_bare_keys_and_repeated_projected_keys_encode_deterministically
         attrs.push(json!({"key": "pool", "value": i}));
     }
     let span = span_of(&full(json!({ "attributes": attrs }))).expect("span");
-    assert_eq!(span.attributes.len(), 202);
+    assert_eq!(span.attributes.len(), 2 + MAX_ORIGINAL_SUFFIXES);
     assert_eq!(span.attributes[0].key, "busbar.pool");
     assert_eq!(span.attributes[1].key, "busbar.original.706f6f6c");
-    for i in 0..200 {
+    for i in 0..MAX_ORIGINAL_SUFFIXES {
         let want_key = format!("busbar.original.706f6f6c{}", ".original".repeat(i + 1));
         assert_eq!(span.attributes[i + 2].key, want_key);
         assert_eq!(

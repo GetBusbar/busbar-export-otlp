@@ -106,6 +106,8 @@ gets the `busbar.` prefix, so projected `pool` and `busbar.pool` become `busbar.
 under `busbar.*` and qualified (dotted) keys keep their names; when a list carries both `pool` and
 `busbar.pool`, the bare key becomes `busbar.original.706f6f6c` (UTF-8 hex of `pool`) rather than
 overwriting the other attribute, and further `.original` suffixes resolve an already occupied name.
+An escaped name takes at most 16 `.original` suffixes; a further copy of the same bare key in one
+list is not sent.
 Strings, booleans, signed integers, other numbers and arrays keep their types; an unsigned integer
 above `i64::MAX` is sent as its decimal string, and an object other than a non-finite marker as its
 JSON text.
