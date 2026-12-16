@@ -100,6 +100,10 @@ const BUSBAR_NAMESPACE: &str = "busbar.";
 const ORIGINAL_NAMESPACE: &str = "busbar.original.";
 /// What each further collision of one name appends.
 const ORIGINAL_SUFFIX: &str = ".original";
+/// The most `.original` suffixes one escaped name takes. Every later copy of a bare key takes one
+/// more suffix than the copy before, so without a cap a list repeating one key `n` times writes
+/// names whose total length grows with `n²`; a copy past the cap is not sent.
+const MAX_ORIGINAL_SUFFIXES: usize = 16;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// The request's field numbers, from `trace_service.proto`, `trace.proto`, `common.proto` and
@@ -533,7 +537,8 @@ impl Eq for OriginalKey<'_> {}
 
 /// `[{key, value}, …]` as `KeyValue` messages of `field`, in order. A caller can supply both `pool`
 /// and `busbar.pool`: never merge or overwrite them, the later bare one goes to its reversibly hex
-/// encoded name, taking `.original` until the name is free.
+/// encoded name, taking `.original` until the name is free. A bare key whose free name would take
+/// more than [`MAX_ORIGINAL_SUFFIXES`] suffixes is not sent, so the names stay linear in the list.
 fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
     let Some(items) = list.and_then(V::array) else {
         return;
@@ -595,6 +600,9 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
             }
         }
         next_times.insert(key, times + 1);
+        if times > MAX_ORIGINAL_SUFFIXES {
+            continue;
+        }
         attribute(out, field, &Name::Original(key, times), value);
     }
 }

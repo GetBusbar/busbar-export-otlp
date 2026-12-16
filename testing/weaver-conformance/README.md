@@ -68,7 +68,8 @@ The exporter places bare projected/tracing attribute keys in `busbar.*`; qualifi
 standard/custom keys keep their names. All values retain their original types.
 When a caller supplies both `pool` and `busbar.pool`, the bare key becomes
 `busbar.original.706f6f6c` (UTF-8 hex of `pool`) instead of overwriting the other
-attribute. Additional `.original` suffixes resolve an already occupied escape
+attribute. Additional `.original` suffixes (at most 16; a further copy of the
+same bare key in one list is not sent) resolve an already occupied escape
 name. This naming is part of the 1.6.0 exporter wire contract; OTLP round-trip
 checks independently verify it for projected fields, full spans and events.
 
