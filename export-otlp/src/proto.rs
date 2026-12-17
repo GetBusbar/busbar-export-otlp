@@ -350,7 +350,8 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
 }
 
 /// The full span record as its span: its ids and name, its start and end in nanoseconds, its
-/// attributes in the order and types the host states them (an array an `array_value`), its events
+/// attributes in the order and types the host states them (an array an `array_value`; a repeated
+/// qualified key once, see [`key_values`]), its events
 /// (each its time, name and attributes), and its status (an error with its message; unset the
 /// empty status), whatever `fields:` selected.
 fn full_span(out: &mut Vec<u8>, full: V<'_>) -> bool {
@@ -539,6 +540,8 @@ impl Eq for OriginalKey<'_> {}
 /// and `busbar.pool`: never merge or overwrite them, the later bare one goes to its reversibly hex
 /// encoded name, taking `.original` until the name is free. A bare key whose free name would take
 /// more than [`MAX_ORIGINAL_SUFFIXES`] suffixes is not sent, so the names stay linear in the list.
+/// A qualified (dotted) key keeps its name, so a repeated one is sent once, its last copy in that
+/// copy's place: OTLP attribute keys are unique.
 fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
     let Some(items) = list.and_then(V::array) else {
         return;
@@ -549,10 +552,14 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
         OriginalKey<'_>,
         std::collections::BTreeSet<usize>,
     > = std::collections::BTreeMap::new();
+    let mut last_qualified = std::collections::BTreeMap::new();
     for item in items {
         let Some((key, _)) = entry(item) else {
             continue;
         };
+        if key.contains('.') {
+            last_qualified.insert(key, item.index());
+        }
         if let Some(rest) = key.strip_prefix(BUSBAR_NAMESPACE) {
             taken_busbar.insert(rest);
         }
@@ -581,7 +588,9 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
             continue;
         };
         if key.contains('.') {
-            attribute(out, field, &Name::As(key), value);
+            if last_qualified.get(key) == Some(&item.index()) {
+                attribute(out, field, &Name::As(key), value);
+            }
             continue;
         }
         let qualified = taken_busbar.contains(key);

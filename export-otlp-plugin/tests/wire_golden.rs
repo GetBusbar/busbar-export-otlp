@@ -8,7 +8,10 @@
 
 mod golden;
 
+use busbar_plugin_sdk::fail::refused;
 use busbar_plugin_sdk::need::op;
+use busbar_plugin_sdk::records::tag;
+use busbar_plugin_sdk::types::Status;
 use golden::{need_res, Deliver};
 
 /// Settings: current and invalid.
@@ -70,6 +73,7 @@ fn the_wire_is_the_recorded_golden() {
             stream: 2,
             delivery: n as u64 + 1,
             attempt: 1,
+            stated: None,
             lines,
         });
     }
@@ -78,6 +82,7 @@ fn the_wire_is_the_recorded_golden() {
             stream,
             delivery: 20,
             attempt: 1,
+            stated: None,
             lines: &[b"x"],
         });
     }
@@ -108,6 +113,7 @@ fn the_wire_is_the_recorded_golden() {
         stream: 2,
         delivery: 1,
         attempt: 1,
+        stated: None,
         lines: &[a, b],
     }];
     let mut answers: Vec<Vec<u8>> = Vec::new();
@@ -158,12 +164,14 @@ fn the_wire_is_the_recorded_golden() {
                 stream: 2,
                 delivery: 1,
                 attempt: 1,
+                stated: None,
                 lines: &[a, b],
             },
             Deliver {
                 stream: 2,
                 delivery: 2,
                 attempt: 1,
+                stated: None,
                 lines: &[a, b],
             },
         ];
@@ -180,5 +188,58 @@ fn the_wire_is_the_recorded_golden() {
     assert!(
         wire == std::hint::black_box(include_str!("wire_golden.txt")),
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
+    );
+}
+
+/// export 4.0, through the image's real `deliver` entry: a batch that holds another number of lines than the call
+/// states is refused whole (REFUSED R_INVALID, naming both counts) before any FETCH Need; the same lines stated
+/// truly are fetched.
+#[test]
+fn a_misstated_line_count_is_refused_before_any_fetch() {
+    let plugin = &busbar_export_otlp_plugin::PLUGIN;
+    let settings = br#"{"url":"https://collector.example:4318/v1/traces"}"#;
+    let (a, b) = (span(1), span(2));
+    let lines: &[&[u8]] = &[a.as_slice(), b.as_slice()];
+    let transcript = |stated| {
+        let deliver = [Deliver {
+            stream: 2,
+            delivery: 1,
+            attempt: 1,
+            stated,
+            lines,
+        }];
+        golden::export(plugin, settings, &deliver, &[], &[], |_| {
+            need_res(op::FETCH, 0, 200, b"", &[])
+        })
+    };
+    for stated in [1, 3] {
+        let log = transcript(Some(stated));
+        assert!(
+            !log.contains("deliver.0."),
+            "a FETCH Need was issued:\n{log}"
+        );
+        let (status, hex) = log
+            .lines()
+            .find_map(|line| line.strip_prefix("deliver.0 "))
+            .and_then(|answer| answer.split_once(' '))
+            .expect("the deliver crossing");
+        assert_eq!(status, Status::REFUSED.0.to_string(), "{log}");
+        let answer: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex"))
+            .collect();
+        let word = |at: usize| u32::from_ne_bytes(answer[at..at + 4].try_into().expect("a word"));
+        // FAIL record: tag u16, reserved u16, body length u32; then status u32, code u32, text.
+        assert_eq!(u16::from_ne_bytes([answer[0], answer[1]]), tag::FAIL);
+        assert_eq!(word(12), refused::R_INVALID);
+        let end = 8 + usize::try_from(word(4)).expect("a length");
+        assert_eq!(
+            std::str::from_utf8(&answer[16..end]).expect("text"),
+            format!("core stated {stated} lines for a delivered batch that holds 2")
+        );
+    }
+    assert!(
+        transcript(None).contains("\ndeliver.0.1 "),
+        "the truly stated batch is fetched"
     );
 }
