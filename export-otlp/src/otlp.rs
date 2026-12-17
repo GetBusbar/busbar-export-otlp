@@ -506,13 +506,6 @@ fn check_endpoint_authorization(url: &str, endpoint: &Endpoint) -> Result<(), Fa
 pub(crate) fn parsed(bag: &[u8]) -> Result<OtlpSettings, Fail> {
     let settings = OtlpSettings::parse(bag)
         .map_err(|error| crate::cold::settings_words(&crate::config::words(&error)))?;
-    // A Serde struct may also deserialize positionally. Its settings schema requires an object.
-    if bag.trim_ascii_start().starts_with(b"[") {
-        return Err(Fail::refused_because(
-            refused::R_CONFIG,
-            "settings: expected a JSON object",
-        ));
-    }
     if let Some(refusal) = crate::ambiguous_url(&settings.url) {
         return Err(Fail::refused_because(refused::R_CONFIG, refusal));
     }
