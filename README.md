@@ -103,7 +103,8 @@ nulls, and if several surviving fields normalize to the same attribute name (suc
 **Attribute naming.** A projected field's key, after stripping an optional `attr.` prefix, always
 gets the `busbar.` prefix, so projected `pool` and `busbar.pool` become `busbar.pool` and
 `busbar.busbar.pool`. In a full span's attribute and event attribute lists, bare keys are placed
-under `busbar.*` and qualified (dotted) keys keep their names; when a list carries both `pool` and
+under `busbar.*` and qualified (dotted) keys keep their names (a qualified key repeated in one list
+is sent once, with its last value, so attribute keys stay unique); when a list carries both `pool` and
 `busbar.pool`, the bare key becomes `busbar.original.706f6f6c` (UTF-8 hex of `pool`) rather than
 overwriting the other attribute, and further `.original` suffixes resolve an already occupied name.
 An escaped name takes at most 16 `.original` suffixes; a further copy of the same bare key in one

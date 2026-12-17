@@ -190,7 +190,7 @@ fn sid(x: Option<&Value>) -> Option<String> {
 }
 
 /// The documented naming rule: qualified keys stay unchanged; bare Busbar fields receive the
-/// busbar namespace. A collision preserves both.
+/// busbar namespace. A collision preserves both. A repeated qualified key is its last copy.
 fn kvs(list: Option<&Value>) -> Attrs {
     let mut eligible = Vec::new();
     for kv in list.and_then(Value::as_array).into_iter().flatten() {
@@ -206,7 +206,10 @@ fn kvs(list: Option<&Value>) -> Attrs {
         .map(|(name, _)| name.clone())
         .collect();
     let mut out = Vec::new();
-    for (key, value) in eligible {
+    for (at, (key, value)) in eligible.iter().cloned().enumerate() {
+        if key.contains('.') && eligible[at + 1..].iter().any(|(later, _)| *later == key) {
+            continue;
+        }
         let mut name = if key.contains('.') {
             key.clone()
         } else {
