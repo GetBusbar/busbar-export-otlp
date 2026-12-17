@@ -59,10 +59,9 @@ pub(crate) enum SettingsError {
     MissingUrl,
     DuplicateUrl,
     UnknownField(Option<String>),
-    EmptySeq,
+    NotObject,
     InvalidTypeSettings,
     InvalidTypeUrl,
-    InvalidSettings,
     TrailingCharacters,
     Syntax(BorrowedError),
 }
@@ -123,23 +122,11 @@ impl<'de> Deserialize<'de> for ParsedBag {
                 Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
             }
 
+            /// The settings schema requires an object: every array, whatever it holds, is refused
+            /// with the one refusal, never as a positional struct.
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let Some(first) = seq.next_element::<UrlValue>()? else {
-                    return Ok(ParsedBag(Err(SettingsError::EmptySeq)));
-                };
-                let mut extra = false;
-                while seq.next_element::<IgnoredAny>()?.is_some() {
-                    extra = true;
-                }
-                if extra {
-                    return Ok(ParsedBag(Err(SettingsError::InvalidSettings)));
-                }
-                match first {
-                    UrlValue::Str(mut url) => Ok(ParsedBag(Ok(OtlpSettings {
-                        url: std::mem::take(&mut url.0),
-                    }))),
-                    UrlValue::WrongType => Ok(ParsedBag(Err(SettingsError::InvalidTypeUrl))),
-                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ParsedBag(Err(SettingsError::NotObject)))
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -252,14 +239,11 @@ pub(crate) fn words(error: &SettingsError) -> String {
             format!("unknown field `{field}`, expected `url`")
         }
         SettingsError::UnknownField(None) => "unknown field, expected `url`".to_owned(),
-        SettingsError::EmptySeq => {
-            "invalid length 0, expected struct OtlpSettings with 1 element".to_owned()
-        }
+        SettingsError::NotObject => "expected a JSON object".to_owned(),
         SettingsError::InvalidTypeSettings => {
             "invalid type, expected struct OtlpSettings".to_owned()
         }
         SettingsError::InvalidTypeUrl => "invalid type, expected a string".to_owned(),
-        SettingsError::InvalidSettings => "invalid settings".to_owned(),
         SettingsError::TrailingCharacters => {
             "JSON has non-whitespace trailing characters after the value".to_owned()
         }

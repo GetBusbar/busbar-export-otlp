@@ -593,14 +593,22 @@ fn the_settings_refuse_in_the_grammars_words_and_say_why() {
         "{empty}"
     );
     assert!(refused_text(b"{}").contains("missing field `url`"));
-    assert_eq!(
-        refused_text(b"[]"),
-        "settings: invalid length 0, expected struct OtlpSettings with 1 element"
-    );
-    assert_eq!(
-        refused_text(b" \n [\"https://collector.invalid/v1/traces\"]"),
-        "settings: expected a JSON object"
-    );
+    // Every array is refused with the one refusal: the schema requires an object.
+    let arrays: [&[u8]; 5] = [
+        b"[]",
+        b" \n [\"https://collector.invalid/v1/traces\"]",
+        b"[7]",
+        b"[\"https://a.invalid/\",\"https://b.invalid/\"]",
+        b"[{\"url\":\"https://collector.invalid/v1/traces\"}]",
+    ];
+    for array in arrays {
+        assert_eq!(
+            refused_text(array),
+            "settings: expected a JSON object",
+            "{}",
+            String::from_utf8_lossy(array)
+        );
+    }
     assert_eq!(
         refused_text(b"null"),
         "settings: invalid type, expected struct OtlpSettings"

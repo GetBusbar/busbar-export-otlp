@@ -205,6 +205,25 @@ fn custom_attribute_namespaces_preserve_standard_keys_and_colliding_values() {
     );
 }
 
+/// A qualified key repeated in a span's or an event's attribute list is sent once, its last value
+/// in its last place: OTLP attribute keys MUST be unique.
+#[test]
+fn a_repeated_qualified_key_is_one_attribute_with_its_last_value() {
+    let list = json!([
+        {"key": "http.request.method", "value": "GET"},
+        {"key": "pool", "value": "p1"},
+        {"key": "http.request.method", "value": "POST"},
+    ]);
+    let span = span_of(&full(json!({
+        "attributes": list,
+        "events": [{"time_ns": 3, "name": "e", "attributes": list}],
+    })))
+    .unwrap();
+    let want = [kv("busbar.pool", "p1"), kv("http.request.method", "POST")];
+    assert_eq!(span.attributes, want);
+    assert_eq!(span.events[0].attributes, want);
+}
+
 /// The most `.original` suffixes the documented rule gives one escaped name; a later copy is not
 /// sent.
 const MAX_ORIGINAL_SUFFIXES: usize = 16;
@@ -216,7 +235,9 @@ fn named_by_the_rule(keys: &[String]) -> Vec<String> {
     let mut names = Vec::new();
     for (at, key) in keys.iter().enumerate() {
         if key.contains('.') {
-            names.push(key.clone());
+            if !keys[at + 1..].contains(key) {
+                names.push(key.clone());
+            }
             continue;
         }
         let earlier = keys[..at].iter().filter(|before| *before == key).count();

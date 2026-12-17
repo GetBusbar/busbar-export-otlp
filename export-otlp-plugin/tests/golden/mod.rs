@@ -205,11 +205,12 @@ fn chain<K: Kind>(
 }
 
 /// One deliver core makes: stream, delivery id, attempt, and the batch's lines (sent as one TEXT record each, the
-/// line count stated as core states it).
+/// line count stated as core states it: `stated`, or the number of `lines` when `None`).
 pub struct Deliver<'a> {
     pub stream: u32,
     pub delivery: u64,
     pub attempt: u32,
+    pub stated: Option<u32>,
     pub lines: &'a [&'a [u8]],
 }
 
@@ -236,7 +237,9 @@ pub fn export(
         }
         let mut bufs = ChainBufs::new();
         let at = bufs.push(batch.as_bytes().to_vec());
-        let lines = u32::try_from(d.lines.len()).expect("a line count");
+        let lines = d
+            .stated
+            .unwrap_or_else(|| u32::try_from(d.lines.len()).expect("a line count"));
         let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| {
             kind::pack::deliver(0, d.stream, d.delivery, d.attempt, lines, b.get(at), |c| {
                 f(c)
