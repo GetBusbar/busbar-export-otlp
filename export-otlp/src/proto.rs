@@ -28,17 +28,6 @@ const HEAD_ROOM: usize = RESOURCE.len() + SCOPE.len() + 2 * (1 + 10);
 /// A producer-contributed attribute is the member `attr.<key>` of the export kind's record; the
 /// span attribute is named `<key>`. A count of a declared unit (`usage.<class>`) is kept whole.
 const ATTR_PREFIX: &str = "attr.";
-/// The members of a `traces` line that are the span itself (identity, name, timing, the full span
-/// record). Every other member is a span attribute, whichever producer wrote it.
-const SPAN_OWN: [&str; 7] = [
-    field::TRACE_ID,
-    field::SPAN_ID,
-    field::PARENT_SPAN_ID,
-    field::NAME,
-    field::START,
-    field::DURATION_US,
-    SPAN_MEMBER,
-];
 
 /// SI conversion from the host's projected epoch microseconds to OTLP nanoseconds.
 const NANOS_PER_MICROSECOND: u64 = 1_000;
@@ -128,7 +117,10 @@ mod fld {
     pub(super) const START: u32 = 7;
     pub(super) const END: u32 = 8;
     pub(super) const ATTRIBUTES: u32 = 9;
+    pub(super) const DROPPED_ATTRIBUTES: u32 = 10;
     pub(super) const EVENTS: u32 = 11;
+    pub(super) const DROPPED_EVENTS: u32 = 12;
+    pub(super) const EVENT_DROPPED_ATTRIBUTES: u32 = 4;
     pub(super) const STATUS: u32 = 15;
 }
 
@@ -181,6 +173,8 @@ pub(crate) enum Line {
     NotJson,
     /// A JSON value with no usable trace or span identity.
     NoIdentity,
+    /// A full span without an ordered pair of unsigned nanosecond timestamps.
+    InvalidInterval,
 }
 
 /// An encoded `ExportTraceServiceRequest` inside its buffer, starting at `start` so batch
@@ -210,6 +204,7 @@ impl AsRef<[u8]> for EncodedBatch {
 #[derive(Default)]
 pub(crate) struct Batch {
     doc: Doc,
+    attributes: Vec<usize>,
     out: Vec<u8>,
 }
 
@@ -225,11 +220,7 @@ impl Batch {
         if self.out.is_empty() {
             self.out.resize(HEAD_ROOM, 0);
         }
-        if span(&mut self.out, record) {
-            Line::Span
-        } else {
-            Line::NoIdentity
-        }
+        span(&mut self.out, record, &mut self.attributes)
     }
 
     /// The encoded `ExportTraceServiceRequest` carrying the spans taken, in order, or `None` when
@@ -263,16 +254,6 @@ fn frame_before(out: &mut [u8], at: usize, field: u32) -> usize {
     at - width - 1
 }
 
-/// The span a record (or its full span record) makes, written to `out` as a `ScopeSpans.spans`
-/// entry: from the record's `span` member where the host handed one ([`full_span`]), else from its
-/// projected fields. `false`, with nothing written, when it has no usable trace or span id.
-fn span(out: &mut Vec<u8>, record: V<'_>) -> bool {
-    match record.get(SPAN_MEMBER).filter(|member| member.is_object()) {
-        Some(full) => full_span(out, full),
-        None => projected_span(out, record),
-    }
-}
-
 /// A span's ids: the trace id after 8 zero bytes, the span id, the parent when present.
 struct Ids {
     trace: [u8; TRACE_ID_BYTES],
@@ -280,11 +261,11 @@ struct Ids {
     parent: Option<[u8; RECORD_ID_BYTES]>,
 }
 
-/// The ids `source` states; `None` when it has no usable trace or span id.
-fn ids(source: V<'_>) -> Option<Ids> {
-    let trace_id = id(source.get(field::TRACE_ID)?)?;
-    let span = id(source.get(field::SPAN_ID)?)?;
-    let parent = source.get(field::PARENT_SPAN_ID).and_then(id);
+/// Decode only the last occurrence of each identity field.
+fn ids(trace: Option<V<'_>>, span: Option<V<'_>>, parent: Option<V<'_>>) -> Option<Ids> {
+    let trace_id = id(trace?)?;
+    let span = id(span?)?;
+    let parent = parent.and_then(id);
     let mut trace = [0u8; TRACE_ID_BYTES];
     trace[TRACE_ID_BYTES - RECORD_ID_BYTES..].copy_from_slice(&trace_id);
     Some(Ids {
@@ -306,47 +287,72 @@ fn head(out: &mut Vec<u8>, ids: &Ids, name: &str) {
     varint(out, SPAN_KIND_INTERNAL);
 }
 
-/// The span of a record's projected fields: its name, start and duration, and whichever of
-/// attribute (every member that is not [`SPAN_OWN`]) it carries.
-fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
-    let Some(ids) = ids(record) else {
-        return false;
+/// Read the top-level members once. Assignments keep the last value, including a null or
+/// mistyped replacement. A final full span takes precedence over every projected field.
+fn span(out: &mut Vec<u8>, record: V<'_>, attributes: &mut Vec<usize>) -> Line {
+    if !record.is_object() {
+        return Line::NoIdentity;
+    }
+    attributes.clear();
+    let (mut trace, mut span_id, mut parent, mut full) = (None, None, None, None);
+    let (mut name, mut start, mut duration) = ("", 0, 0);
+    for member in record.children() {
+        match member.key() {
+            SPAN_MEMBER => full = Some(member),
+            field::TRACE_ID => trace = Some(member),
+            field::SPAN_ID => span_id = Some(member),
+            field::PARENT_SPAN_ID => parent = Some(member),
+            field::NAME => name = member.as_str().unwrap_or_default(),
+            field::START => start = member.as_u64().unwrap_or_default(),
+            field::DURATION_US => duration = member.as_u64().unwrap_or_default(),
+            _ => attributes.push(member.index()),
+        }
+    }
+    if let Some(full) = full.filter(|v| v.is_object()) {
+        return full_span(out, full);
+    }
+    let Some(ids) = ids(trace, span_id, parent) else {
+        return Line::NoIdentity;
     };
-    let start = nanos(record, field::START).saturating_mul(NANOS_PER_MICROSECOND);
-    let end = start
-        .saturating_add(nanos(record, field::DURATION_US).saturating_mul(NANOS_PER_MICROSECOND));
-    let name = text(record, field::NAME);
+    let start = start.saturating_mul(NANOS_PER_MICROSECOND);
+    let end = start.saturating_add(duration.saturating_mul(NANOS_PER_MICROSECOND));
     nested(out, fld::SECOND, |span| {
         head(span, &ids, name);
         fixed64_field(span, fld::START, start);
         fixed64_field(span, fld::END, end);
-        let mut last_raw = std::collections::BTreeMap::new();
-        for member in record.children() {
-            last_raw.insert(member.key(), member.index());
-        }
-        // Keep the last occurrence of each raw member name, then resolve collisions on the
-        // final wire name after stripping `attr.` so the span never emits duplicate `busbar.*`
-        // keys: the later non-null winning member takes precedence.
-        let mut last_wire = std::collections::BTreeMap::new();
-        for member in record.children() {
-            let key = member.key();
-            if last_raw.get(key) == Some(&member.index())
-                && !member.is_null()
-                && !SPAN_OWN.contains(&key)
-            {
-                let wire = key.strip_prefix(ATTR_PREFIX).unwrap_or(key);
-                last_wire.insert(wire, member.index());
-            }
-        }
-        for member in record.children() {
-            let key = member.key();
-            let wire = key.strip_prefix(ATTR_PREFIX).unwrap_or(key);
-            if last_wire.get(wire) == Some(&member.index()) {
-                attribute(span, fld::ATTRIBUTES, &Name::Busbar(wire), member);
-            }
-        }
+        projected_attributes(span, record, attributes);
     });
-    true
+    Line::Span
+}
+
+/// Group the batch's reusable node indices by wire name, then raw name, newest first.
+/// A null shadows earlier copies of its raw name only. Of the remaining bare and `attr.`
+/// variants, keep the later non-null one and restore input order before writing.
+fn projected_attributes(out: &mut Vec<u8>, record: V<'_>, indices: &mut Vec<usize>) {
+    let raw = |i| record.at_index(i).key();
+    let wire = |i| {
+        let key = raw(i);
+        key.strip_prefix(ATTR_PREFIX).unwrap_or(key)
+    };
+    indices.sort_unstable_by_key(|&i| (wire(i), raw(i), std::cmp::Reverse(i)));
+    indices.dedup_by_key(|i| raw(*i));
+    indices.dedup_by(|next, kept| {
+        if wire(*next) != wire(*kept) {
+            return false;
+        }
+        if record.at_index(*kept).is_null() || (*next > *kept && !record.at_index(*next).is_null())
+        {
+            *kept = *next;
+        }
+        true
+    });
+    indices.sort_unstable();
+    for &i in indices.iter() {
+        let member = record.at_index(i);
+        if !member.is_null() {
+            attribute(out, fld::ATTRIBUTES, &Name::Busbar(wire(i)), member);
+        }
+    }
 }
 
 /// The full span record as its span: its ids and name, its start and end in nanoseconds, its
@@ -354,24 +360,46 @@ fn projected_span(out: &mut Vec<u8>, record: V<'_>) -> bool {
 /// qualified key once, see [`key_values`]), its events
 /// (each its time, name and attributes), and its status (an error with its message; unset the
 /// empty status), whatever `fields:` selected.
-fn full_span(out: &mut Vec<u8>, full: V<'_>) -> bool {
-    let Some(ids) = ids(full) else {
-        return false;
+fn full_span(out: &mut Vec<u8>, full: V<'_>) -> Line {
+    let Some(ids) = ids(
+        full.get(field::TRACE_ID),
+        full.get(field::SPAN_ID),
+        full.get(field::PARENT_SPAN_ID),
+    ) else {
+        return Line::NoIdentity;
     };
+    let (Some(start), Some(end)) = (
+        full.get(span_record::START_NS).and_then(V::as_u64),
+        full.get(span_record::END_NS).and_then(V::as_u64),
+    ) else {
+        return Line::InvalidInterval;
+    };
+    if end < start {
+        return Line::InvalidInterval;
+    }
     nested(out, fld::SECOND, |span| {
         head(span, &ids, text(full, field::NAME));
-        fixed64_field(span, fld::START, nanos(full, span_record::START_NS));
-        fixed64_field(span, fld::END, nanos(full, span_record::END_NS));
-        key_values(span, fld::ATTRIBUTES, full.get(span_record::ATTRIBUTES));
+        fixed64_field(span, fld::START, start);
+        fixed64_field(span, fld::END, end);
+        let dropped = key_values(span, fld::ATTRIBUTES, full.get(span_record::ATTRIBUTES));
+        count_field(span, fld::DROPPED_ATTRIBUTES, dropped);
+        let mut dropped_events = 0u32;
         if let Some(events) = full.get(span_record::EVENTS).and_then(V::array) {
             for event in events {
+                let name = text(event, field::NAME);
+                if name.is_empty() {
+                    dropped_events = dropped_events.saturating_add(1);
+                    continue;
+                }
                 nested(span, fld::EVENTS, |body| {
                     fixed64_field(body, fld::FIRST, nanos(event, span_record::TIME_NS));
-                    string_field(body, fld::SECOND, text(event, field::NAME));
-                    key_values(body, fld::THIRD, event.get(span_record::ATTRIBUTES));
+                    string_field(body, fld::SECOND, name);
+                    let dropped = key_values(body, fld::THIRD, event.get(span_record::ATTRIBUTES));
+                    count_field(body, fld::EVENT_DROPPED_ATTRIBUTES, dropped);
                 });
             }
         }
+        count_field(span, fld::DROPPED_EVENTS, dropped_events);
         let error_status = full.get(span_record::STATUS).filter(|status| {
             status.get(span_record::CODE).and_then(V::as_str) == Some(span_record::ERROR)
         });
@@ -383,7 +411,7 @@ fn full_span(out: &mut Vec<u8>, full: V<'_>) -> bool {
             }
         });
     });
-    true
+    Line::Span
 }
 
 /// `source`'s member `key` as text; empty when it is absent or no string.
@@ -541,11 +569,12 @@ impl Eq for OriginalKey<'_> {}
 /// encoded name, taking `.original` until the name is free. A bare key whose free name would take
 /// more than [`MAX_ORIGINAL_SUFFIXES`] suffixes is not sent, so the names stay linear in the list.
 /// A qualified (dotted) key keeps its name, so a repeated one is sent once, its last copy in that
-/// copy's place: OTLP attribute keys are unique.
-fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
+/// copy's place: OTLP attribute keys are unique. Return the count of omitted entries.
+fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) -> u32 {
     let Some(items) = list.and_then(V::array) else {
-        return;
+        return 0;
     };
+    let mut dropped = 0u32;
 
     let mut taken_busbar = std::collections::BTreeSet::new();
     let mut taken_original: std::collections::BTreeMap<
@@ -585,11 +614,14 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
     let mut next_times = std::collections::BTreeMap::new();
     for item in items {
         let Some((key, value)) = entry(item) else {
+            dropped = dropped.saturating_add(1);
             continue;
         };
         if key.contains('.') {
             if last_qualified.get(key) == Some(&item.index()) {
                 attribute(out, field, &Name::As(key), value);
+            } else {
+                dropped = dropped.saturating_add(1);
             }
             continue;
         }
@@ -610,9 +642,18 @@ fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) {
         }
         next_times.insert(key, times + 1);
         if times > MAX_ORIGINAL_SUFFIXES {
+            dropped = dropped.saturating_add(1);
             continue;
         }
         attribute(out, field, &Name::Original(key, times), value);
+    }
+    dropped
+}
+
+fn count_field(out: &mut Vec<u8>, field: u32, count: u32) {
+    if count != 0 {
+        tag(out, field, WIRE_VARINT);
+        varint(out, u64::from(count));
     }
 }
 
@@ -633,17 +674,14 @@ fn attribute(out: &mut Vec<u8>, field: u32, name: &Name<'_>, value: V<'_>) {
 /// release's exporter typed a span's fields): a string its `string_value`, a boolean its
 /// `bool_value`, an integer its `int_value` (a `u64` past `i64::MAX`, which no `int_value` holds, its
 /// decimal digits as a `string_value`, as the previous release wrote such a field), any other
-/// number its `double_value`, an array its `array_value`; an exact one-member `$busbar_f64`
+/// finite number its `double_value`, overflow its original text, an array its `array_value`;
+/// an exact one-member `$busbar_f64`
 /// marker its non-finite `double_value`; any other object its JSON text; a null nothing (an
 /// attribute is omitted, an array item is an `AnyValue` with no value).
 fn any_value(out: &mut Vec<u8>, value: V<'_>) {
     match value.kind() {
         Kind::Null => {}
-        Kind::Str => bytes_field(
-            out,
-            fld::FIRST,
-            value.as_str().unwrap_or_default().as_bytes(),
-        ),
+        Kind::Str | Kind::Overflow => bytes_field(out, fld::FIRST, value.text().as_bytes()),
         Kind::Bool(b) => {
             tag(out, fld::BOOL, WIRE_VARINT);
             varint(out, u64::from(b));
