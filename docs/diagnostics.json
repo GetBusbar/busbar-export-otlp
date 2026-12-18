@@ -6,7 +6,7 @@
     "slug": "otlp-exporter-disabled",
     "title": "OTLP trace exporter disabled (target refused)",
     "summary": "The host refused the OTLP exporter's first completed FETCH to the configured collector (its egress class does not allow the target, or no connector is armed), so trace export to it is disabled and no spans are delivered.",
-    "action": "Check the exporter's `url` and confirm that the host has a FETCH connector configured. A collector on a private, loopback or cluster address is refused (BUSBAR-5051) until the export instance lists its exact origin in `private_reach` (`https://host:port`, or `http://` on loopback only). Restart or reload to re-enable export.",
+    "action": "Confirm that the host has a FETCH connector and run `busbar --validate` to check `settings.url`. Check the resolved addresses against the host's outbound policy. With `outbound.block_private_addresses: true` (the default), this exporter can reach loopback but cannot reach other private addresses, including private cluster IPs. Use HTTPS or a loopback collector with explicit plaintext acceptance in `insecure_transport`. Cloud metadata and the host's own listeners remain blocked. Restart or reload to re-enable export.",
     "since": "1.6.0",
     "retired": false
   },
@@ -49,8 +49,8 @@
     "plugin": "busbar-export-otlp",
     "slug": "otlp-record-skipped",
     "title": "OTLP exporter skipped a trace record",
-    "summary": "A line of the traces stream was not exported because it is not JSON or carries no span identity (trace and span ids), so that span is missing from the collector.",
-    "action": "Check what writes the traces stream; every record must be a JSON object with trace and span ids.",
+    "summary": "The exporter skipped a trace record because of invalid JSON, missing or invalid trace or span IDs, or an invalid full-span time interval.",
+    "action": "Check the traces producer. Each record needs valid trace and span IDs. Full spans also require unsigned nanosecond timestamps with `start_ns` less than or equal to `end_ns`.",
     "since": "1.6.0",
     "retired": false
   },

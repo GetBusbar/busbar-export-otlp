@@ -27,7 +27,10 @@ never a republication; publishing an existing version with other bytes fails.
 
 The official base registry alone is run once more as a DIAGNOSTIC (kind ours, origin ours,
 never gating): it is reported only in report.json's separate `diagnostic` field and in the
-evidence, never in passed/total.
+evidence, never in passed/total. A diagnostic run that cannot complete is recorded there as
+unavailable (its `error`) and never changes the gating verdict. The gating verdict passes only with
+exit code zero, zero violation advice and zero violating entities; a report whose advice and entity
+statistics disagree is refused.
 Both archives are pinned by SHA-256; the registry also names its exact commit.
 
 The positive control is the registry's `service.name` string. The negative control

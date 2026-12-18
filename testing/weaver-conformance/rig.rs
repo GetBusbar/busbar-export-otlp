@@ -534,19 +534,18 @@ fn unpack(archive: &Path, compression: Compression, destination: &Path, limit: u
 
 type Fetch<'a> = &'a dyn Fn(&str, &str, &Path) -> Res<()>;
 
-/// The pinned Weaver executable and the official semconv model directory.
-fn provision(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<(PathBuf, PathBuf)> {
+/// The pinned Weaver executable used by the controls and the gate.
+fn provision(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<PathBuf> {
     if let Some(root) = staged {
-        let (tool, registry) = (root.join("weaver"), root.join("registry"));
+        let tool = root.join("weaver");
         let tool_ok = fs::symlink_metadata(&tool).is_ok_and(|m| {
             use std::os::unix::fs::PermissionsExt as _;
             m.file_type().is_file() && m.permissions().mode() & 0o111 != 0
         });
-        let registry_ok = fs::symlink_metadata(&registry).is_ok_and(|m| m.file_type().is_dir());
-        if !(tool_ok && registry_ok) {
-            return Err("controller did not stage the pinned offline Weaver inputs".into());
+        if !tool_ok {
+            return Err("controller did not stage the pinned offline Weaver executable".into());
         }
-        return Ok((tool, registry));
+        return Ok(tool);
     }
     let platform = (std::env::consts::OS, std::env::consts::ARCH);
     let &Tool {
@@ -564,6 +563,21 @@ fn provision(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<(PathB
         &archive,
     )?;
     unpack(&archive, Compression::Xz, &work.join("tool"), MAX_UNPACKED)?;
+    Ok(work
+        .join("tool")
+        .join(format!("weaver-{triple}"))
+        .join("weaver"))
+}
+
+/// Only the base-only diagnostic needs a separate local copy of the official registry.
+fn diagnostic_registry(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<PathBuf> {
+    if let Some(root) = staged {
+        let registry = root.join("registry");
+        if !fs::symlink_metadata(&registry).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err("controller did not stage the pinned offline Weaver registry".into());
+        }
+        return Ok(registry);
+    }
     let registry = work.join("semconv.tar.gz");
     fetch(
         &format!("https://codeload.github.com/open-telemetry/semantic-conventions/tar.gz/{REGISTRY_COMMIT}"),
@@ -576,14 +590,10 @@ fn provision(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<(PathB
         &work.join("registry"),
         MAX_UNPACKED,
     )?;
-    Ok((
-        work.join("tool")
-            .join(format!("weaver-{triple}"))
-            .join("weaver"),
-        work.join("registry")
-            .join(format!("semantic-conventions-{REGISTRY_COMMIT}"))
-            .join("model"),
-    ))
+    Ok(work
+        .join("registry")
+        .join(format!("semantic-conventions-{REGISTRY_COMMIT}"))
+        .join("model"))
 }
 
 /// busbar-semconv, our published registry (origin ours): its version and every published file's sha256.
@@ -876,7 +886,7 @@ fn report_counts(report: &Value, expected_samples: usize) -> Res<CountMaps<'_>> 
 /// The report.json case counts, as Weaver itself graded them: `(entities, violating)`, where each
 /// entity (span, event, resource, attribute) it checked is one case, and a case fails when Weaver's
 /// highest advice for it is a violation (`statistics.highest_advice_level_counts.violation`).
-fn entity_counts(report: &Value) -> Res<(u64, u64)> {
+fn entity_counts(report: &Value, violations: u64) -> Res<(u64, u64)> {
     let statistics = &report["statistics"];
     let total = statistics
         .get("total_entities")
@@ -889,6 +899,12 @@ fn entity_counts(report: &Value) -> Res<(u64, u64)> {
     if violating > total {
         return Err(format!(
             "Weaver statistics.highest_advice_level_counts.violation {violating} exceeds total_entities {total}"
+        ));
+    }
+    // One entity can receive several violations, but each violating entity needs at least one.
+    if violating > violations || (violating == 0 && violations != 0) {
+        return Err(format!(
+            "Weaver reported {violating} violating entities for {violations} violations"
         ));
     }
     Ok((total, violating))
@@ -937,7 +953,13 @@ fn suite_report(assessment: &Map<String, Value>) -> Value {
         Some(_) => "not-red",
     };
     let (total, failed) = run_counts(assessment, "gating");
-    let diagnostic = assessment.get("diagnostic").map(|_| {
+    let diagnostic = assessment.get("diagnostic").map(|run| {
+        if let Some(error) = run.get("error") {
+            return json!({
+                "kind": "ours", "origin": "ours", "gating": false,
+                "name": DIAGNOSTIC_NAME, "error": error,
+            });
+        }
         let (entities, violating) = run_counts(assessment, "diagnostic");
         json!({
             "kind": "ours",
@@ -1023,12 +1045,16 @@ fn evaluate(
     let report_path = directory.join("live_check.json");
     let report = read_json(&report_path)?;
     let (levels, types) = report_counts(&report, sample.len()).map_err(ctx(name))?;
-    let (entities, violating) = entity_counts(&report).map_err(ctx(name))?;
+    let violations = levels
+        .get("violation")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let (entities, violating) = entity_counts(&report, violations).map_err(ctx(name))?;
     Ok(json!({
         "exit_code": rc,
         "entities": entities,
         "violating_entities": violating,
-        "violations": levels.get("violation").and_then(Value::as_u64).unwrap_or_default(),
+        "violations": violations,
         "advice_level_counts": levels,
         "advice_type_counts": types,
         "report_sha256": digest(&report_path)?,
@@ -1041,7 +1067,7 @@ fn evaluate(
     }))
 }
 
-/// Everything after the evidence directories exist; any error is the verdict's reason.
+/// After the evidence directories exist, control and gating errors fail the suite.
 ///
 /// THE GATING RUN is unmodified Weaver (built-in policies, no advice policies, no filters, empty config)
 /// against our published busbar-semconv registry, which depends on the unmodified official semantic
@@ -1055,7 +1081,7 @@ fn assess(
     assessment: &mut Map<String, Value>,
 ) -> Res<(bool, String)> {
     let staged = std::env::var_os("CONFORMANCE_CAPABILITIES").map(|_| Path::new(STAGED));
-    let (tool, official) = provision(work, staged, &fetch)?;
+    let tool = provision(work, staged, &fetch)?;
     let (gating, provenance) = busbar_registry_from(work, &in_tree_registry())?;
     let cwd = gating.parent().ok_or("the gating registry has no parent")?;
     assessment.insert(
@@ -1105,29 +1131,43 @@ fn assess(
     let run = evaluate(&tool, &gating, cwd, "gating", &sample, evidence)?;
     assessment.insert("gating".into(), run.clone());
     assessment.insert("gating_origin".into(), json!("third-party"));
-    let diagnostic = evaluate(
-        &tool,
-        &official,
-        cwd,
-        "diagnostic-base-only",
-        &sample,
-        evidence,
-    )?;
-    assessment.insert("diagnostic".into(), diagnostic.clone());
-    assessment.insert("diagnostic_name".into(), json!(DIAGNOSTIC_NAME));
-    assessment.insert("diagnostic_origin".into(), json!("ours"));
-    Ok(gate(count, &run, &diagnostic))
+    let diagnostic = diagnostic_registry(work, staged, &fetch).and_then(|official| {
+        evaluate(
+            &tool,
+            &official,
+            cwd,
+            "diagnostic-base-only",
+            &sample,
+            evidence,
+        )
+    });
+    Ok(finish_assessment(assessment, count, &run, diagnostic))
 }
 
-/// The gating verdict and its reason from the gating run's own report; the diagnostic is reported only.
-fn gate(count: usize, gating: &Value, diagnostic: &Value) -> (bool, String) {
-    let pass = is_number(&gating["exit_code"], 0) && is_number(&gating["violations"], 0);
+/// Record diagnostic failures as evidence without changing the completed gating verdict.
+fn finish_assessment(
+    assessment: &mut Map<String, Value>,
+    count: usize,
+    gating: &Value,
+    diagnostic: Res<Value>,
+) -> (bool, String) {
+    let diagnostic = diagnostic.unwrap_or_else(|error| json!({"error": error}));
+    let summary = match diagnostic.get("error") {
+        Some(error) => format!("unavailable ({error})"),
+        None => format!("{} violations", diagnostic["violations"]),
+    };
+    assessment.insert("diagnostic".into(), diagnostic);
+    assessment.insert("diagnostic_name".into(), json!(DIAGNOSTIC_NAME));
+    assessment.insert("diagnostic_origin".into(), json!("ours"));
+    let pass = is_number(&gating["exit_code"], 0)
+        && is_number(&gating["violations"], 0)
+        && is_number(&gating["violating_entities"], 0);
     let reason = format!(
         "GATING (third-party, unmodified Weaver {VERSION}, built-in policies): official semconv v1.45.0 \
          + published busbar-semconv registry (origin ours): {} entities run, {} violations; {count} \
-         actual exported spans. Diagnostic, origin ours, not gating (official base registry alone): {} \
-         violations; traces only",
-        gating["entities_run"], gating["violations"], diagnostic["violations"]
+         actual exported spans. Diagnostic, origin ours, not gating (official base registry alone): \
+         {summary}; traces only",
+        gating["entities_run"], gating["violations"]
     );
     (pass, reason)
 }
@@ -1281,11 +1321,16 @@ fn confined_provision_uses_staged_inputs_without_network() {
     let tool = scratch.0.join("weaver");
     fs::write(&tool, "instrument").unwrap();
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
-    fs::create_dir(scratch.0.join("registry")).unwrap();
     let forbidden = |_: &str, _: &str, _: &Path| -> Res<()> { panic!("network forbidden") };
     assert_eq!(
         provision(&scratch.0, Some(&scratch.0), &forbidden).unwrap(),
-        (tool, scratch.0.join("registry"))
+        tool
+    );
+    assert!(diagnostic_registry(&scratch.0, Some(&scratch.0), &forbidden).is_err());
+    fs::create_dir(scratch.0.join("registry")).unwrap();
+    assert_eq!(
+        diagnostic_registry(&scratch.0, Some(&scratch.0), &forbidden).unwrap(),
+        scratch.0.join("registry")
     );
 }
 
@@ -1356,19 +1401,22 @@ fn official_report_counts_require_the_pinned_statistics_shape() {
 fn entity_counts_come_from_weavers_own_highest_advice_levels() {
     let report = |highest: Value| json!({"statistics": {"total_entities": 34, "highest_advice_level_counts": highest}});
     assert_eq!(
-        entity_counts(&report(json!({"improvement": 22}))).unwrap(),
+        entity_counts(&report(json!({"improvement": 22})), 0).unwrap(),
         (34, 0)
     );
     assert_eq!(
-        entity_counts(&report(json!({"violation": 3, "improvement": 1}))).unwrap(),
+        entity_counts(&report(json!({"violation": 3, "improvement": 1})), 4).unwrap(),
         (34, 3)
     );
+    for (entities, violations) in [(1, 0), (0, 1), (3, 2)] {
+        assert!(entity_counts(&report(json!({"violation": entities})), violations).is_err());
+    }
     for invalid in [
         Value::Null,
         json!({"violation": -1}),
         json!({"violation": 35}),
     ] {
-        let error = entity_counts(&report(invalid)).unwrap_err();
+        let error = entity_counts(&report(invalid), 0).unwrap_err();
         assert!(error.contains("highest_advice_level_counts"), "{error}");
     }
 }
@@ -1705,10 +1753,21 @@ fn the_gating_registry_is_the_pinned_in_tree_source_and_refuses_a_symlink() {
 /// run never changes it.
 #[test]
 fn gating_verdict_is_the_base_plus_published_registry_run() {
-    let clean = json!({"exit_code": 0, "violations": 0, "entities_run": 34});
-    let red = json!({"exit_code": 1, "violations": 3, "entities_run": 34});
-    assert!(gate(7, &clean, &red).0, "a diagnostic red never gates");
-    let (pass, reason) = gate(7, &red, &clean);
+    let clean = json!({"exit_code": 0, "violations": 0, "violating_entities": 0, "entities": 34, "entities_run": 34});
+    let red = json!({"exit_code": 1, "violations": 3, "violating_entities": 2, "entities_run": 34});
+    let mut assessment = Map::new();
+    assessment.insert("gating".into(), clean.clone());
+    assert!(finish_assessment(&mut assessment, 7, &clean, Ok(red.clone())).0);
+    let timeout = || Err("diagnostic timeout".into());
+    let (pass, reason) = finish_assessment(&mut assessment, 7, &clean, timeout());
+    assert!(pass && reason.contains("diagnostic timeout"));
+    let report = suite_report(&assessment);
+    assert_eq!(report["passed"], 34);
+    assert_eq!(report["diagnostic"]["error"], "diagnostic timeout");
+    assert_eq!(report["diagnostic"]["gating"], false);
+    let inconsistent = json!({"exit_code": 0, "violations": 0, "violating_entities": 1});
+    assert!(!finish_assessment(&mut assessment, 7, &inconsistent, timeout()).0);
+    let (pass, reason) = finish_assessment(&mut assessment, 7, &red, Ok(clean));
     assert!(!pass);
     assert!(reason.contains("busbar-semconv"), "{reason}");
 }

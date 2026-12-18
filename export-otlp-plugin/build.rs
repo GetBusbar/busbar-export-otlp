@@ -84,12 +84,62 @@ fn find_lockfile(start: &Path) -> Option<PathBuf> {
     None
 }
 
-fn parse_direct_deps(manifest: &str, include_dev: bool) -> Vec<String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
+/// What a manifest table header is: a dependency list (`[dependencies]`,
+/// `[target.X.dev-dependencies]`), one dependency's own table (`[dependencies.sha2]`, with its
+/// name), or anything else.
+enum Header {
+    Other,
+    List,
+    Table(String),
+}
+
+fn dep_header(header: &str) -> Header {
+    for kind in ["dev-dependencies", "build-dependencies", "dependencies"] {
+        // At the start or after a dot, so `dependencies` never matches inside `dev-dependencies`.
+        let at = if header.starts_with(kind) {
+            Some(0)
+        } else {
+            header.rfind(&format!(".{kind}")).map(|dot| dot + 1)
+        };
+        let Some(at) = at else {
+            continue;
+        };
+        let rest = &header[at + kind.len()..];
+        if rest.is_empty() {
+            return Header::List;
+        }
+        if let Some(name) = rest.strip_prefix('.') {
+            let name = name
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['"', '\'']);
+            if !name.is_empty() {
+                return Header::Table(name.to_owned());
+            }
+        }
+    }
+    Header::Other
+}
+
+/// Every dependency the manifest declares (normal, build and dev, every target), by package name:
+/// `name = ..`, dotted `name.workspace = true`, `[dependencies.name]` tables and `package =`
+/// renames.
+fn parse_direct_deps(manifest: &str) -> Vec<String> {
     enum Section {
         Other,
-        Normal,
-        Dev,
+        List,
+        Table {
+            name: String,
+            package: Option<String>,
+        },
+    }
+
+    fn finish(section: Section, deps: &mut BTreeSet<String>) {
+        if let Section::Table { name, package } = section {
+            deps.insert(package.unwrap_or(name));
+        }
     }
 
     let mut section = Section::Other;
@@ -100,38 +150,41 @@ fn parse_direct_deps(manifest: &str, include_dev: bool) -> Vec<String> {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            let header = line[1..line.len() - 1].trim();
-            section = if header == "dependencies"
-                || header == "build-dependencies"
-                || header.ends_with(".dependencies")
-                || header.ends_with(".build-dependencies")
-            {
-                Section::Normal
-            } else if header == "dev-dependencies" || header.ends_with(".dev-dependencies") {
-                Section::Dev
-            } else {
-                Section::Other
+            let header = line.trim_matches(['[', ']']).trim();
+            let next = match dep_header(header) {
+                Header::Other => Section::Other,
+                Header::List => Section::List,
+                Header::Table(name) => Section::Table {
+                    name,
+                    package: None,
+                },
             };
-            continue;
-        }
-        let active = match section {
-            Section::Normal => true,
-            Section::Dev => include_dev,
-            Section::Other => false,
-        };
-        if !active {
+            finish(std::mem::replace(&mut section, next), &mut deps);
             continue;
         }
         let Some((lhs, rhs)) = line.split_once('=') else {
             continue;
         };
         let key = lhs.trim().trim_matches('"');
-        if key.is_empty() {
-            continue;
+        match &mut section {
+            Section::Other => {}
+            Section::List => {
+                // A dotted key (`sha2.workspace = true`) names the dependency by its first segment.
+                let name = key.split('.').next().unwrap_or("").trim_matches('"');
+                if name.is_empty() {
+                    continue;
+                }
+                let pkg = extract_quoted_field(rhs, "package").unwrap_or_else(|| name.to_owned());
+                deps.insert(pkg);
+            }
+            Section::Table { package, .. } => {
+                if key == "package" {
+                    *package = extract_quoted_field(line, "package");
+                }
+            }
         }
-        let pkg = extract_quoted_field(rhs, "package").unwrap_or_else(|| key.to_owned());
-        deps.insert(pkg);
     }
+    finish(section, &mut deps);
     deps.into_iter().collect()
 }
 
@@ -200,7 +253,10 @@ fn check_lock_bfs(pkg_name: &str, direct_deps: &[String], lock_path: &Path) {
     let graph = parse_lock_graph(&lock_text);
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<Vec<String>> = VecDeque::new();
-    for dep in direct_deps {
+    // Seed from the manifest and from this package's own lock entry, so a spelling the manifest
+    // parser misses is still walked.
+    let locked = graph.get(pkg_name).into_iter().flatten();
+    for dep in direct_deps.iter().chain(locked) {
         if visited.insert(dep.clone()) {
             queue.push_back(vec![pkg_name.to_owned(), dep.clone()]);
         }
@@ -259,13 +315,12 @@ fn scan_source_file(path: &Path) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
-    let mut in_block_comment = false;
+    let code = strip_comments(&text);
     let mut pending_cfg_test = false;
     let mut test_brace_depth: usize = 0;
 
-    for (idx, raw_line) in text.lines().enumerate() {
-        let code = strip_comments(raw_line, &mut in_block_comment);
-        let trimmed = code.trim();
+    for (idx, code_line) in code.lines().enumerate() {
+        let trimmed = code_line.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -319,32 +374,103 @@ fn scan_source_file(path: &Path) {
     }
 }
 
-fn strip_comments(line: &str, in_block_comment: &mut bool) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+/// `text` without its comments (nested block comments included), every newline kept so line
+/// numbers hold. String, raw-string, byte and char literals are copied whole: a `//` or `/*`
+/// inside one is text, not a comment.
+fn strip_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if *in_block_comment {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                *in_block_comment = false;
-                i += 2;
-            } else {
+        let b = bytes[i];
+        if b == b'/' && at(i + 1) == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            *in_block_comment = true;
-            i += 2;
+        if b == b'/' && at(i + 1) == b'*' {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && at(i + 1) == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && at(i + 1) == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
             continue;
         }
-        out.push(bytes[i] as char);
+        // A raw string: `r`, `br` or `cr` starting a token, `#`s and `"`, closed by `"` and as
+        // many `#`s.
+        let ident_before = i > 0 && is_ident_byte(bytes[i - 1]);
+        let raw_prefix = match b {
+            b'r' if !ident_before => Some(1),
+            b'b' | b'c' if !ident_before && at(i + 1) == b'r' => Some(2),
+            _ => None,
+        };
+        if let Some(prefix) = raw_prefix {
+            let mut j = i + prefix;
+            while at(j) == b'#' {
+                j += 1;
+            }
+            if at(j) == b'"' {
+                let hashes = j - (i + prefix);
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' && (1..=hashes).all(|k| at(j + k) == b'#') {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                let end = j.min(bytes.len());
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if b == b'"' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b'"' {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            let end = (j + 1).min(bytes.len());
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+            continue;
+        }
+        // A char literal (`'/'`, `'\''`), not a lifetime (`'a`).
+        if b == b'\'' {
+            let len = if at(i + 1) == b'\\' {
+                // The escaped character at i + 2 is never the closing quote (`'\''`).
+                (i + 3..bytes.len().min(i + 12))
+                    .find(|&j| bytes[j] == b'\'')
+                    .map(|j| j + 1 - i)
+            } else {
+                let width = text[i + 1..].chars().next().map_or(0, char::len_utf8);
+                (width > 0 && at(i + 1 + width) == b'\'').then_some(width + 2)
+            };
+            if let Some(len) = len {
+                out.extend_from_slice(&bytes[i..i + len]);
+                i += len;
+                continue;
+            }
+        }
+        out.push(b);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -394,15 +520,12 @@ fn main() {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     let pkg_name = env::var("CARGO_PKG_NAME").expect("Cargo sets CARGO_PKG_NAME");
-    let include_dev = env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
-        || env::var("BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV")
-            .map(|v| v == "1")
-            .unwrap_or(false);
 
+    // Dev-dependencies are always checked: a build script never sees CARGO_PRIMARY_PACKAGE.
     let manifest_path = manifest_dir.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
-    let direct_deps = parse_direct_deps(&manifest, include_dev);
+    let direct_deps = parse_direct_deps(&manifest);
     for dep in &direct_deps {
         if is_banned(dep) {
             panic!(
@@ -419,4 +542,69 @@ fn main() {
     }
 
     scan_source_dir(&manifest_dir.join("src"));
+}
+
+/// Regression cases for the gate, compiled by `tests/crypto_gate.rs` (a build script has no test
+/// target).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_comment_opener_inside_a_literal_does_not_hide_later_code() {
+        for literal in [
+            r#"out.push_str("/***");"#,
+            r##"let s = r#"/* // "#;"##,
+            "let c = '/'; let d = '*'; let q = '\\'';",
+            r#"let b = b"//";"#,
+        ] {
+            let text = format!("{literal}\nfn f() {{ ring::digest::digest(); }}\n");
+            let code = strip_comments(&text);
+            let second = code.lines().nth(1).unwrap_or_default();
+            assert_eq!(
+                find_banned_reference(second.trim()),
+                Some("ring"),
+                "{literal}"
+            );
+        }
+        let code = strip_comments("a /* x /* nested */ ring::x */ b // ring::y\n'a: c");
+        assert_eq!(code, "a  b \n'a: c");
+        assert_eq!(find_banned_reference(code.trim()), None);
+    }
+
+    #[test]
+    fn every_dependency_spelling_is_parsed() {
+        let manifest = r#"
+[package]
+name = "p"
+[dependencies]
+sha2.workspace = true
+plain = "1"
+renamed = { version = "1", package = "ring" }
+[dependencies.hmac]
+version = "0.12"
+[target.'cfg(unix)'.dev-dependencies.alias]
+package = "openssl"
+[dev-dependencies]
+rsa = "0.9"
+[build-dependencies]
+md5 = "0.7"
+[features]
+x = ["blake3"]
+"#;
+        assert_eq!(
+            parse_direct_deps(manifest),
+            ["hmac", "md5", "openssl", "plain", "ring", "rsa", "sha2"]
+        );
+    }
+
+    /// Both build scripts are one gate, and it holds on this tree (dev-dependencies included).
+    #[test]
+    fn the_gate_passes_on_this_tree_and_both_copies_match() {
+        assert_eq!(
+            include_str!("build.rs"),
+            include_str!("../export-otlp-plugin/build.rs")
+        );
+        main();
+    }
 }

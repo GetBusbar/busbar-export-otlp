@@ -222,6 +222,8 @@ fn a_repeated_qualified_key_is_one_attribute_with_its_last_value() {
     let want = [kv("busbar.pool", "p1"), kv("http.request.method", "POST")];
     assert_eq!(span.attributes, want);
     assert_eq!(span.events[0].attributes, want);
+    assert_eq!(span.dropped_attributes_count, 1);
+    assert_eq!(span.events[0].dropped_attributes_count, 1);
 }
 
 /// The most `.original` suffixes the documented rule gives one escaped name; a later copy is not
@@ -649,6 +651,72 @@ fn full(extra: serde_json::Value) -> serde_json::Value {
     json!({ "span": span })
 }
 
+#[test]
+fn invalid_full_intervals_are_counted_without_affecting_the_next_span() {
+    let mut missing_end = full(json!({}));
+    missing_end["span"]
+        .as_object_mut()
+        .unwrap()
+        .remove("end_ns");
+    let lines = [
+        missing_end,
+        full(json!({"start_ns": "1"})),
+        full(json!({"end_ns": false})),
+        full(json!({"start_ns": 3})),
+        full(json!({"start_ns": 2})),
+    ]
+    .map(|v| v.to_string());
+    let batch = otlp::batch_body(&records(lines.iter().map(String::as_bytes))).unwrap();
+    assert_eq!(batch.lines, 5);
+    assert_eq!(batch.notes().count(), 1);
+    let note = batch.notes().next().unwrap();
+    assert_eq!(note.error, 7144);
+    assert!(note.text.contains("records=4") && note.text.contains("start_ns <= end_ns"));
+    let request = decoded(&batch.body.unwrap());
+    let spans = &request.resource_spans[0].scope_spans[0].spans;
+    assert_eq!(spans.len(), 1);
+    assert_eq!(
+        (spans[0].start_time_unix_nano, spans[0].end_time_unix_nano),
+        (2, 2)
+    );
+}
+
+#[test]
+fn invalid_events_and_excess_event_attributes_have_separate_drop_counts() {
+    let attrs = vec![json!({"key": "pool", "value": 1}); MAX_ORIGINAL_SUFFIXES + 3];
+    let span = span_of(&full(json!({"events": [
+        null, false, [], {}, {"name": ""}, {"name": 1},
+        {"name": "kept", "time_ns": 2, "attributes": attrs},
+    ]})))
+    .unwrap();
+    assert_eq!(span.dropped_events_count, 6);
+    assert_eq!(span.dropped_attributes_count, 0);
+    assert_eq!(span.events.len(), 1);
+    assert_eq!(span.events[0].name, "kept");
+    assert_eq!(span.events[0].attributes.len(), MAX_ORIGINAL_SUFFIXES + 2);
+    assert_eq!(span.events[0].dropped_attributes_count, 1);
+}
+
+#[test]
+fn projected_member_index_resets_between_lines_and_keeps_last_reserved_values() {
+    let first = br#"{"span":{},"trace_id":"bad","trace_id":"0000000000000007","span_id":"0000000000000008","name":"old","start":5,"duration_us":3,"attr.x":"keep","y":"second","x":"gone","x":null,"name":"last","start":2,"span":null}"#;
+    let second = br#"{"trace_id":"0000000000000007","span_id":"0000000000000009","x":"next"}"#;
+    let batch = otlp::batch_body(&records([first.as_slice(), second.as_slice()])).unwrap();
+    let request = decoded(&batch.body.unwrap());
+    let spans = &request.resource_spans[0].scope_spans[0].spans;
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].name, "last");
+    assert_eq!(
+        (spans[0].start_time_unix_nano, spans[0].end_time_unix_nano),
+        (2_000, 5_000)
+    );
+    assert_eq!(
+        spans[0].attributes,
+        [kv("busbar.x", "keep"), kv("busbar.y", "second")]
+    );
+    assert_eq!(spans[1].attributes, [kv("busbar.x", "next")]);
+}
+
 /// A full span record's status: absent and `unset` are the empty status (code 0, no message); an
 /// error with no message is code ERROR with an empty message; an error's message is kept.
 #[test]
@@ -682,7 +750,7 @@ fn high_entropy_ids_encode_to_their_exact_bytes() {
         projected[k] = v.clone();
     }
     let spanned = json!({"span": {"name": "n", "trace_id": ids["trace_id"], "span_id": ids["span_id"],
-        "parent_span_id": ids["parent_span_id"]}});
+        "parent_span_id": ids["parent_span_id"], "start_ns": 1, "end_ns": 2}});
     for record in [projected, spanned] {
         let span = span_of(&record).expect("a span");
         assert_eq!(span.trace_id, trace);
@@ -740,14 +808,14 @@ fn projected_attribute_and_time_edges() {
 fn the_span_member_wins_over_projected_fields() {
     let bad = json!({
         "trace_id": "0000000000000007", "span_id": "0000000000000008", "name": "projected",
-        "span": {"trace_id": "nothex", "span_id": "0000000000000009", "name": "full"},
+        "span": {"trace_id": "nothex", "span_id": "0000000000000009", "name": "full", "start_ns": 1, "end_ns": 2},
     });
     assert!(span_of(&bad).is_none());
     assert!(!is_span(&bad));
     assert!(export_request([&bad]).is_none());
     let both = json!({
         "trace_id": "0000000000000007", "span_id": "0000000000000008", "name": "projected",
-        "span": {"trace_id": "0000000000000007", "span_id": "0000000000000009", "name": "full"},
+        "span": {"trace_id": "0000000000000007", "span_id": "0000000000000009", "name": "full", "start_ns": 1, "end_ns": 2},
     });
     assert_eq!(span_of(&both).unwrap().name, "full");
 }
@@ -871,11 +939,7 @@ fn identity_validation_preserves_uppercase_ids_and_omits_invalid_parents() {
                 "trace_id": "00000000000000AB", "span_id": "00000000000000CD",
                 "parent_span_id": parent, "name": "identity"
             });
-            let record = if full {
-                json!({"span": source})
-            } else {
-                source
-            };
+            let record = if full { self::full(source) } else { source };
             let request =
                 decoded(&export_request([&record]).expect("span survives invalid parent"));
             let span = &request.resource_spans[0].scope_spans[0].spans[0];
@@ -1370,7 +1434,7 @@ fn canon_and_raw_json_handle_unsorted_duplicates_big_float_array_escapes_and_edg
         Some(any_value::Value::DoubleValue(0.0))
     );
 
-    let repeated_marker = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","attributes":[{"key":"x","value":{"$busbar_f64":"NaN","$busbar_f64":"inf"}}]}}"#;
+    let repeated_marker = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","start_ns":1,"end_ns":2,"attributes":[{"key":"x","value":{"$busbar_f64":"NaN","$busbar_f64":"inf"}}]}}"#;
     let bytes = otlp::batch_body(&records([repeated_marker.as_slice()]))
         .expect("records")
         .body
@@ -1383,7 +1447,7 @@ fn canon_and_raw_json_handle_unsorted_duplicates_big_float_array_escapes_and_edg
     };
     assert_eq!(actual.to_bits(), f64::INFINITY.to_bits());
 
-    let mixed_marker = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","attributes":[{"key":"x","value":{"$busbar_f64":"NaN","z":1,"$busbar_f64":"inf"}}]}}"#;
+    let mixed_marker = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","start_ns":1,"end_ns":2,"attributes":[{"key":"x","value":{"$busbar_f64":"NaN","z":1,"$busbar_f64":"inf"}}]}}"#;
     let bytes = otlp::batch_body(&records([mixed_marker.as_slice()]))
         .expect("records")
         .body
@@ -1394,13 +1458,18 @@ fn canon_and_raw_json_handle_unsorted_duplicates_big_float_array_escapes_and_edg
         [kv("busbar.x", r#"{"$busbar_f64":"inf","z":1}"#)]
     );
 
-    assert!(!d.parse(br#"{"n":1e400}"#));
+    assert!(d.parse(br#"{"n":-1E+400}"#));
+    out.clear();
+    assert!(d.root().unwrap().canonical(&mut out));
+    assert_eq!(out, br#"{"n":"-1E+400"}"#);
+    assert!(!d.parse(br#"{"n":1e}"#));
     let overflow_line =
         br#"{"trace_id":"0000000000000007","span_id":"0000000000000008","n":1e400}"#;
     let batched = otlp::batch_body(&records([overflow_line.as_slice()])).expect("records");
-    assert!(batched.body.is_none());
-    assert_eq!(batched.notes().count(), 1);
-    assert!(batched.notes().next().unwrap().text.contains("not JSON"));
+    assert_eq!(batched.notes().count(), 0);
+    let request = decoded(&batched.body.expect("overflow keeps its span"));
+    let span = &request.resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.attributes, [kv("busbar.n", "1e400")]);
 }
 
 #[test]
@@ -1424,7 +1493,7 @@ fn cut_userinfo_and_split_credentials_strip_non_scheme_prefixes() {
 
 #[test]
 fn malformed_key_value_entries_and_null_qualified_collision_are_handled() {
-    let line = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","attributes":["not-an-object",123,null,{"value":"missing-key"},{"key":123,"value":"non-string-key"},{"key":"missing-value"},{"key":"null-value","value":null},{"key":"old","key":"repeated","value":"first","value":"last"},{"key":"busbar.pool","value":null},{"key":"pool","value":"bare"}]}}"#;
+    let line = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","start_ns":1,"end_ns":2,"attributes":["not-an-object",123,null,{"value":"missing-key"},{"key":123,"value":"non-string-key"},{"key":"missing-value"},{"key":"null-value","value":null},{"key":"old","key":"repeated","value":"first","value":"last"},{"key":"busbar.pool","value":null},{"key":"pool","value":"bare"}]}}"#;
     let bytes = otlp::batch_body(&records([line.as_slice()]))
         .expect("records")
         .body
@@ -1448,6 +1517,7 @@ fn a_bare_key_repeated_many_times_does_not_grow_the_request_quadratically() {
     let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
     // `busbar.pool`, then the escaped name with no suffix up to the capped number of suffixes.
     assert_eq!(span.attributes.len(), 2 + MAX_ORIGINAL_SUFFIXES);
+    assert_eq!(span.dropped_attributes_count, 1_982);
     assert_eq!(span.attributes[0].key, "busbar.pool");
     assert_eq!(span.attributes[1].key, "busbar.original.706f6f6c");
     let last = format!(
