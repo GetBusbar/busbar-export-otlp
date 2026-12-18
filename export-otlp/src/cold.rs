@@ -141,6 +141,16 @@ pub(crate) fn no_identity_note(records: usize) -> Note {
     }
 }
 
+/// Full spans skipped before any bytes of the span were written.
+#[cold]
+pub(crate) fn invalid_interval_note(records: usize) -> Note {
+    Note {
+        level: level::WARN,
+        error: SKIPPED_RECORD,
+        text: format!("records={records} OTLP span export skipped an invalid interval (expected unsigned start_ns <= end_ns)"),
+    }
+}
+
 /// The refusal `deliver` answers for a batch it cannot read.
 #[cold]
 pub(crate) fn unreadable(why: Unreadable) -> Fail {

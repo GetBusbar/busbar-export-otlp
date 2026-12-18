@@ -41,8 +41,8 @@ const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
 
 /// The error numbers this sink's `Fail`s and lines carry (`D_ERRORS`, strictly ascending; their rows
 /// are `docs/diagnostics.json`): the exporter disabled because the host refused its target, a non-2xx
-/// answer, a transport failure, a collector's partial rejection, a record skipped (not JSON, or no
-/// span identity), a collector's warning or unreadable reply on an accepted batch.
+/// answer, a transport failure, a collector's partial rejection, a record skipped (invalid JSON, identity
+/// or full-span interval), a collector's warning or unreadable reply on an accepted batch.
 pub const ERRORS: &[u16] = &[
     DISABLED,
     NON_2XX,
@@ -399,14 +399,16 @@ pub(crate) struct Batched {
     pub(crate) lines: u64,
     pub(crate) not_json_note: Option<Note>,
     pub(crate) no_identity_note: Option<Note>,
+    invalid_interval_note: Option<Note>,
 }
 
 impl Batched {
-    /// Aggregate non-JSON diagnostics precede aggregate missing-identity diagnostics.
+    /// Report one warning per reason in validation order.
     pub(crate) fn notes(&self) -> impl Iterator<Item = &Note> {
         self.not_json_note
             .iter()
             .chain(self.no_identity_note.iter())
+            .chain(self.invalid_interval_note.iter())
     }
 
     /// The count on the call must match the number of records, including blank records.
@@ -456,6 +458,7 @@ pub(crate) fn batch_of<'a>(
 ) -> Result<Batched, Unreadable> {
     let mut request = proto::Batch::default();
     let (mut not_json, mut no_identity, mut lines) = (0usize, 0usize, 0u64);
+    let mut invalid_interval = 0usize;
     for read in batch {
         let line = read.map_err(|bad| match bad {
             BadLine::Framing => Unreadable::Framing,
@@ -469,6 +472,7 @@ pub(crate) fn batch_of<'a>(
             proto::Line::Span => {}
             proto::Line::NotJson => not_json += 1,
             proto::Line::NoIdentity => no_identity += 1,
+            proto::Line::InvalidInterval => invalid_interval += 1,
         }
     }
     let not_json_note = (not_json > 0).then(|| crate::cold::not_json_note(not_json));
@@ -478,6 +482,8 @@ pub(crate) fn batch_of<'a>(
         lines,
         not_json_note,
         no_identity_note,
+        invalid_interval_note: (invalid_interval > 0)
+            .then(|| crate::cold::invalid_interval_note(invalid_interval)),
     })
 }
 
