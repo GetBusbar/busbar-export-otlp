@@ -745,34 +745,49 @@ fn the_ambiguous_url_refusal_cuts_the_path_and_query_it_echoes() {
 
 #[test]
 fn a_slashless_or_unparsed_url_never_echoes_a_credential() {
-    for (url, secrets) in [
+    // Every row states its verdict, so an accepted ambiguous URL cannot pass vacuously.
+    for (url, ambiguous, secrets) in [
         (
             "https:user:pass@host/x?k=SECRET",
+            false,
             &["user", "pass", "SECRET"][..],
         ),
-        ("https:svc-token/abc@host/x", &["svc-token", "abc"][..]),
-        ("https:svc:pa/ss@host/x", &["svc:", "pa/ss"][..]),
-        ("https://svc:pa/ss@host/x", &["svc:", "pa/ss"][..]),
+        (
+            "https:svc-token/abc@host/x",
+            true,
+            &["svc-token", "abc"][..],
+        ),
+        ("https:svc:pa/ss@host/x", true, &["svc:", "pa/ss"][..]),
+        ("https://svc:pa/ss@host/x", true, &["svc:", "pa/ss"][..]),
         (
             "https://bad host:99999/x@y?k=SECRET",
+            true,
             &["SECRET", "bad host"][..],
         ),
     ] {
         let bag = format!(r#"{{"url":"{url}"}}"#);
         let parses = url::Url::parse(url).is_ok();
         let verdict = parsed(bag.as_bytes());
-        if let Err(fail) = &verdict {
-            for s in secrets {
-                assert!(!fail.text().contains(s), "{url}: `{s}` in {}", fail.text());
-            }
-        }
-        if !parses {
+        if !ambiguous {
+            assert!(verdict.is_ok(), "{url} must be accepted");
+        } else {
             let fail = verdict.expect_err(url);
+            assert_eq!(fail.code(), refused::R_CONFIG, "{url}");
             assert!(
-                fail.text().contains("url `https:***` is ambiguous"),
+                fail.text().contains("is ambiguous"),
                 "{url}: {}",
                 fail.text()
             );
+            for s in secrets {
+                assert!(!fail.text().contains(s), "{url}: `{s}` in {}", fail.text());
+            }
+            if !parses {
+                assert!(
+                    fail.text().contains("url `https:***` is ambiguous"),
+                    "{url}: {}",
+                    fail.text()
+                );
+            }
         }
         let shown = endpoint(url).shown.clone();
         for s in secrets {

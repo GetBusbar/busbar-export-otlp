@@ -697,6 +697,26 @@ fn invalid_events_and_excess_event_attributes_have_separate_drop_counts() {
     assert_eq!(span.events[0].dropped_attributes_count, 1);
 }
 
+#[test]
+fn projected_member_index_resets_between_lines_and_keeps_last_reserved_values() {
+    let first = br#"{"span":{},"trace_id":"bad","trace_id":"0000000000000007","span_id":"0000000000000008","name":"old","start":5,"duration_us":3,"attr.x":"keep","y":"second","x":"gone","x":null,"name":"last","start":2,"span":null}"#;
+    let second = br#"{"trace_id":"0000000000000007","span_id":"0000000000000009","x":"next"}"#;
+    let batch = otlp::batch_body(&records([first.as_slice(), second.as_slice()])).unwrap();
+    let request = decoded(&batch.body.unwrap());
+    let spans = &request.resource_spans[0].scope_spans[0].spans;
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].name, "last");
+    assert_eq!(
+        (spans[0].start_time_unix_nano, spans[0].end_time_unix_nano),
+        (2_000, 5_000)
+    );
+    assert_eq!(
+        spans[0].attributes,
+        [kv("busbar.x", "keep"), kv("busbar.y", "second")]
+    );
+    assert_eq!(spans[1].attributes, [kv("busbar.x", "next")]);
+}
+
 /// A full span record's status: absent and `unset` are the empty status (code 0, no message); an
 /// error with no message is code ERROR with an empty message; an error's message is kept.
 #[test]
@@ -730,7 +750,7 @@ fn high_entropy_ids_encode_to_their_exact_bytes() {
         projected[k] = v.clone();
     }
     let spanned = json!({"span": {"name": "n", "trace_id": ids["trace_id"], "span_id": ids["span_id"],
-        "parent_span_id": ids["parent_span_id"]}});
+        "parent_span_id": ids["parent_span_id"], "start_ns": 1, "end_ns": 2}});
     for record in [projected, spanned] {
         let span = span_of(&record).expect("a span");
         assert_eq!(span.trace_id, trace);
@@ -788,14 +808,14 @@ fn projected_attribute_and_time_edges() {
 fn the_span_member_wins_over_projected_fields() {
     let bad = json!({
         "trace_id": "0000000000000007", "span_id": "0000000000000008", "name": "projected",
-        "span": {"trace_id": "nothex", "span_id": "0000000000000009", "name": "full"},
+        "span": {"trace_id": "nothex", "span_id": "0000000000000009", "name": "full", "start_ns": 1, "end_ns": 2},
     });
     assert!(span_of(&bad).is_none());
     assert!(!is_span(&bad));
     assert!(export_request([&bad]).is_none());
     let both = json!({
         "trace_id": "0000000000000007", "span_id": "0000000000000008", "name": "projected",
-        "span": {"trace_id": "0000000000000007", "span_id": "0000000000000009", "name": "full"},
+        "span": {"trace_id": "0000000000000007", "span_id": "0000000000000009", "name": "full", "start_ns": 1, "end_ns": 2},
     });
     assert_eq!(span_of(&both).unwrap().name, "full");
 }
@@ -919,11 +939,7 @@ fn identity_validation_preserves_uppercase_ids_and_omits_invalid_parents() {
                 "trace_id": "00000000000000AB", "span_id": "00000000000000CD",
                 "parent_span_id": parent, "name": "identity"
             });
-            let record = if full {
-                json!({"span": source})
-            } else {
-                source
-            };
+            let record = if full { self::full(source) } else { source };
             let request =
                 decoded(&export_request([&record]).expect("span survives invalid parent"));
             let span = &request.resource_spans[0].scope_spans[0].spans[0];
@@ -1477,7 +1493,7 @@ fn cut_userinfo_and_split_credentials_strip_non_scheme_prefixes() {
 
 #[test]
 fn malformed_key_value_entries_and_null_qualified_collision_are_handled() {
-    let line = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","attributes":["not-an-object",123,null,{"value":"missing-key"},{"key":123,"value":"non-string-key"},{"key":"missing-value"},{"key":"null-value","value":null},{"key":"old","key":"repeated","value":"first","value":"last"},{"key":"busbar.pool","value":null},{"key":"pool","value":"bare"}]}}"#;
+    let line = br#"{"span":{"trace_id":"0000000000000007","span_id":"0000000000000008","start_ns":1,"end_ns":2,"attributes":["not-an-object",123,null,{"value":"missing-key"},{"key":123,"value":"non-string-key"},{"key":"missing-value"},{"key":"null-value","value":null},{"key":"old","key":"repeated","value":"first","value":"last"},{"key":"busbar.pool","value":null},{"key":"pool","value":"bare"}]}}"#;
     let bytes = otlp::batch_body(&records([line.as_slice()]))
         .expect("records")
         .body
