@@ -16,11 +16,10 @@ use sonic_rs::BorrowedError;
 /// the sink writes names it: userinfo, a non-OTLP path and the query masked. It is not `Serialize`:
 /// the url can carry a credential. The url is wiped when the settings drop.
 pub(crate) struct OtlpSettings {
-    /// OTLP/HTTP traces endpoint URL (e.g. `http://localhost:4318/v1/traces`) — REQUIRED. When an
-    /// `otlp` export instance is present busbar exports its spans there. A loopback, private or
-    /// cluster collector is reached only through the instance's `private_reach` listing its exact
-    /// origin (`http://localhost:4318` here, with `insecure_transport` for plaintext); otherwise the
-    /// host refuses the dial (BUSBAR-5051).
+    /// Required OTLP/HTTP traces endpoint. The host checks the declared FETCH host and port
+    /// against this setting. At delivery, the default outbound policy allows loopback but
+    /// blocks other private addresses for this egress class. Plain HTTP requires loopback
+    /// and explicit `insecure_transport` acceptance on the instance.
     pub(crate) url: String,
 }
 

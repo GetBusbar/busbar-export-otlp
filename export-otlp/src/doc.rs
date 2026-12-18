@@ -31,6 +31,8 @@ pub(crate) enum Kind {
     /// An integer past `i64::MAX`.
     Big(u64),
     Float(f64),
+    /// A numeric lexeme outside the finite double range. Only attribute encoding treats it as text.
+    Overflow,
     Str,
     Array,
     Object,
@@ -123,6 +125,11 @@ impl<'d> V<'d> {
         self.at
     }
 
+    /// Revisit a node indexed during traversal of this document.
+    pub(crate) fn at_index(self, at: usize) -> Self {
+        Self { doc: self.doc, at }
+    }
+
     /// The member name, for a node that is an object's member.
     pub(crate) fn key(self) -> &'d str {
         self.doc.slice(self.node().key)
@@ -136,10 +143,15 @@ impl<'d> V<'d> {
         matches!(self.kind(), Kind::Object)
     }
 
+    /// Stored text of a string or an out-of-range number.
+    pub(crate) fn text(self) -> &'d str {
+        self.doc.slice(self.node().text)
+    }
+
     /// The string, for a string node.
     pub(crate) fn as_str(self) -> Option<&'d str> {
         match self.kind() {
-            Kind::Str => Some(self.doc.slice(self.node().text)),
+            Kind::Str => Some(self.text()),
             _ => None,
         }
     }
@@ -236,7 +248,7 @@ impl Serialize for Canon<'_> {
             Kind::Int(i) => serializer.serialize_i64(i),
             Kind::Big(u) => serializer.serialize_u64(u),
             Kind::Float(f) => serializer.serialize_f64(f),
-            Kind::Str => serializer.serialize_str(node.as_str().unwrap_or_default()),
+            Kind::Str | Kind::Overflow => serializer.serialize_str(node.text()),
             Kind::Array => {
                 let mut seq = serializer.serialize_seq(None)?;
                 for element in node.children() {
@@ -334,11 +346,15 @@ impl<'de> Visitor<'de> for Seed<'_> {
         })?;
         if let Some(Key::Number) = next {
             // A number as sonic-rs hands it with `use_rawnumber`: its own text, so `-0.0` keeps
-            // its sign (the parsed float path reads it as `0.0`). It is lent from the line, never
-            // copied.
+            // its sign (the parsed float path reads it as `0.0`). Only overflow needs a copy of the lexeme.
             let lexeme: &str = map.next_value()?;
             let kind = number_kind(lexeme).ok_or_else(|| A::Error::custom("invalid number"))?;
-            self.doc.push(self.key, Text::default(), kind);
+            let text = if matches!(kind, Kind::Overflow) {
+                self.doc.intern(lexeme)
+            } else {
+                Text::default()
+            };
+            self.doc.push(self.key, text, kind);
             return Ok(());
         }
         let at = self.doc.push(self.key, Text::default(), Kind::Object);
@@ -360,7 +376,7 @@ impl<'de> Visitor<'de> for Seed<'_> {
 }
 
 /// The node kind of a JSON number's text: an integer keeps the `i64` / `u64` split, anything else
-/// (a fraction, an exponent, an integer past `u64`) is an `f64`; `None` when it is not finite.
+/// (a fraction, an exponent, an integer past `u64`) uses a finite double or keeps the lexeme.
 fn number_kind(lexeme: &str) -> Option<Kind> {
     if !lexeme.contains(['.', 'e', 'E']) {
         if let Ok(i) = lexeme.parse::<i64>() {
@@ -375,11 +391,13 @@ fn number_kind(lexeme: &str) -> Option<Kind> {
             return Some(Kind::Big(u));
         }
     }
-    lexeme
-        .parse::<f64>()
-        .ok()
-        .filter(|f| f.is_finite())
-        .map(Kind::Float)
+    lexeme.parse::<f64>().ok().map(|f| {
+        if f.is_finite() {
+            Kind::Float(f)
+        } else {
+            Kind::Overflow
+        }
+    })
 }
 
 /// An object member's name, or the token of a raw number.

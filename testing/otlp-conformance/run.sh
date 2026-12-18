@@ -68,15 +68,18 @@ TOTAL=0
 source "$HERE/json.sh"
 
 report() {
+  local name version commit
+  name="$(json_string "busbar otlp round-trip check (receiver: opentelemetry-collector-contrib $COLLECTOR_VERSION)")" || return 1
+  version="$(json_string "$COLLECTOR_VERSION")" || return 1
+  commit="$(json_string "${COLLECTOR_IMAGE##*@}")" || return 1
   {
-    printf '{\n  "schema": "busbar.conformance.report/1",\n'
+    printf '{\n  "schema": "busbar.conformance.report/1",\n' || return 1
     # Our own check (kind ours, origin ours); the collector is only its receiver, never the suite.
-    printf '  "kind": "ours",\n  "origin": "ours",\n'
+    printf '  "kind": "ours",\n  "origin": "ours",\n' || return 1
     printf '  "suite": {"name": %s, "version": %s, "commit": %s},\n' \
-      "$(json_string "busbar otlp round-trip check (receiver: opentelemetry-collector-contrib $COLLECTOR_VERSION)")" \
-      "$(json_string "$COLLECTOR_VERSION")" "$(json_string "${COLLECTOR_IMAGE##*@}")"
+      "$name" "$version" "$commit" || return 1
     printf '  "passed": %d,\n  "total": %d,\n  "failed": %d,\n  "skipped": 0,\n' \
-      "$PASSED" "$TOTAL" "$((TOTAL - PASSED))"
+      "$PASSED" "$TOTAL" "$((TOTAL - PASSED))" || return 1
     printf '  "controls": {"control": "%s", "negative_control": "%s", "baseline": null}\n}\n' \
       "$CONTROL_STATE" "$NEGATIVE_STATE"
   } > "$OUT/report.json"
@@ -482,7 +485,7 @@ if [ "$BUILT" = 1 ]; then
   fi
 fi
 
-report
+report || note "could not write required report.json"
 if [ "${#REASONS[@]}" -eq 0 ]; then
   verdict pass true "control (telemetrygen http+grpc, traces+metrics+logs) round-tripped; corrupt protobuf and wrong content-type refused; planted losses caught; every plugin span arrived intact"
   exit $?

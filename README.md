@@ -66,22 +66,28 @@ No other keys are accepted: an unknown field, a duplicate `url`, a non-string `u
 
 ### Private, cluster and loopback collectors
 
-The plugin never dials on its own; the host performs every request and applies its destination
-guard. Because `settings.url` is the plugin's declared operator-configured fetch endpoint, Busbar
-core authorizes private or cluster reach for the configured `settings.url` origin automatically
-(cloud-metadata addresses are always refused regardless of configuration).
+The host checks the collector host and port against the declared FETCH setting, `settings.url`.
+It uses the scheme default when the URL omits the port. Run `busbar --validate` to check the
+configuration. There is no per-export `private_reach` setting.
+
+At delivery, the host applies its destination guard to the resolved addresses. With the default
+`outbound.block_private_addresses: true`, this exporter's `loopback-allowed` class permits loopback
+but refuses other private addresses, including private cluster IPs. A cluster collector needs
+HTTPS and a host policy that permits its addresses. The outbound setting applies globally.
+Cloud metadata addresses and the host's own listeners remain blocked.
+
+A loopback collector can use HTTP with explicit plaintext acceptance beside `module`.
 
 ```yaml
 export:
   traces:
     module: otlp
+    insecure_transport: { accept: plaintext, reason: "Collector runs on loopback" }
     settings:
-      url: https://otel-collector.observability.svc.cluster.local:4318/v1/traces
+      url: http://127.0.0.1:4318/v1/traces
 ```
 
-Plaintext `http://` (including to a loopback collector) requires an explicit
-`insecure_transport: { accept: plaintext, reason: "..." }` beside `module`. See Busbar's
-[configuration reference](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#advanced).
+See Busbar's [configuration reference](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#advanced).
 
 ### Multiple collectors
 
@@ -93,12 +99,14 @@ shared trace producer; each export instance has its own endpoint and delivery st
 **Wire format.** Each batch of the `traces` stream that holds at least one encodable span becomes
 one `POST` with `content-type: application/x-protobuf`, carrying one resource
 (`service.name = busbar`), one scope (`busbar`) and one span per record with a usable trace and
-span id, in batch order. Full span records take precedence and keep
-typed attributes, events, nanosecond timestamps and error status. For a projected record, the
-span's identity, name and timing fields are used and the remaining non-null fields become
-`busbar.<name>` attributes: the encoder keeps the last occurrence of each raw key first, drops
-nulls, and if several surviving fields normalize to the same attribute name (such as `pool` and
-`attr.pool`, which both become `busbar.pool`), only the last surviving value is sent. Only the `traces` stream is accepted; any other stream is refused.
+span id and valid timing, in batch order. Full span records take precedence and require unsigned
+nanosecond timestamps with `start_ns <= end_ns`. They keep typed attributes, named events and
+error status. Entries without a nonempty string event name count toward `dropped_events_count`.
+For a projected record, the span's identity, name and timing fields are used and the remaining
+non-null fields become `busbar.<name>` attributes. The encoder keeps the last occurrence of each
+raw key and drops nulls. When several fields map to the same attribute, the last surviving value
+wins. For example, `pool` and `attr.pool` both map to `busbar.pool`. The exporter accepts only the
+`traces` stream.
 
 **Attribute naming.** A projected field's key, after stripping an optional `attr.` prefix, always
 gets the `busbar.` prefix, so projected `pool` and `busbar.pool` become `busbar.pool` and
@@ -108,10 +116,10 @@ is sent once, with its last value, so attribute keys stay unique); when a list c
 `busbar.pool`, the bare key becomes `busbar.original.706f6f6c` (UTF-8 hex of `pool`) rather than
 overwriting the other attribute, and further `.original` suffixes resolve an already occupied name.
 An escaped name takes at most 16 `.original` suffixes; a further copy of the same bare key in one
-list is not sent.
-Strings, booleans, signed integers, other numbers and arrays keep their types; an unsigned integer
-above `i64::MAX` is sent as its decimal string, and an object other than a non-finite marker as its
-JSON text.
+list is omitted. Each span and event reports omitted list entries in `dropped_attributes_count`.
+Strings, booleans, signed integers and arrays keep their types. Unsigned 64-bit integers above
+`i64::MAX` and numbers outside the finite double range are sent as decimal strings. Other objects
+apart from non-finite markers are sent as JSON text.
 
 **Non-finite numbers.** The host's exact one-member JSON markers `{"$busbar_f64":"NaN"}`,
 `{"$busbar_f64":"inf"}` and `{"$busbar_f64":"-inf"}` become OTLP double values. Ordinary strings
@@ -119,11 +127,11 @@ and other objects keep their existing encoding.
 
 **Delivery.** Core owns batching, retries, backoff and the drop policy. A 2xx acknowledges every
 line of the batch. A non-2xx status or a failed request fails the delivery. A batch with no
-encodable span is acknowledged without a POST. Blank lines are skipped silently. Lines that are not
-JSON, and records without a usable trace and span id, are skipped and not sent; each kind gets
-one counted warning per delivery attempt, so an attempt with both logs two. Skipped lines are
-acknowledged only with the rest of the batch: if the delivery fails, core may offer the same lines
-again, and the exporter re-parses them and repeats the warnings on that attempt. A batch
+encodable span is acknowledged without a POST. Blank lines are skipped silently. Invalid JSON,
+unusable trace or span IDs and invalid full-span intervals each cause a record to be skipped,
+with one counted warning per reason per delivery attempt. Skipped lines are acknowledged only
+with the rest of the batch. If the delivery fails, core may offer the same lines again, and the
+exporter re-parses them and repeats the warnings on that attempt. A batch
 that does not frame, holds a non-text record, or whose line count differs from the host's count is
 refused before anything is sent.
 
@@ -153,7 +161,7 @@ delivery failure.
 | `BUSBAR-busbar-export-otlp-7141` | Collector answered non-2xx |
 | `BUSBAR-busbar-export-otlp-7142` | Delivery failed (transport error, refusal after the first request, or size limit) |
 | `BUSBAR-busbar-export-otlp-7143` | Collector partially rejected a batch |
-| `BUSBAR-busbar-export-otlp-7144` | Trace record skipped (not JSON, or no span identity) |
+| `BUSBAR-busbar-export-otlp-7144` | Trace record skipped (invalid JSON, identity or full-span interval) |
 | `BUSBAR-busbar-export-otlp-7145` | Collector warning, or an unreadable 2xx reply |
 
 Full entries are in [`docs/diagnostics.json`](docs/diagnostics.json).
