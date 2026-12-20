@@ -573,6 +573,23 @@ mod tests {
     }
 
     #[test]
+    fn literal_text_is_not_a_crate_reference() {
+        let text = r##"let msg = "ring::example";
+let raw = r#"sha2::example"#;
+let bytes = b"digest::example";"##;
+        let code = strip_comments(text);
+        assert_eq!(code.lines().count(), 3);
+        assert_eq!(find_banned_reference(&code), None);
+    }
+
+    #[test]
+    fn single_quoted_dependency_names_and_renames_use_the_package_name() {
+        let manifest =
+            "[dependencies]\n'plain' = '1'\nother = { package = 'renamed', version = '1' }";
+        assert_eq!(parse_direct_deps(manifest), ["plain", "renamed"]);
+    }
+
+    #[test]
     fn every_dependency_spelling_is_parsed() {
         let manifest = r#"
 [package]
