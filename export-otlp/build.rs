@@ -165,12 +165,16 @@ fn parse_direct_deps(manifest: &str) -> Vec<String> {
         let Some((lhs, rhs)) = line.split_once('=') else {
             continue;
         };
-        let key = lhs.trim().trim_matches('"');
+        let key = lhs.trim().trim_matches(['"', '\'']);
         match &mut section {
             Section::Other => {}
             Section::List => {
                 // A dotted key (`sha2.workspace = true`) names the dependency by its first segment.
-                let name = key.split('.').next().unwrap_or("").trim_matches('"');
+                let name = key
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(['"', '\'']);
                 if name.is_empty() {
                     continue;
                 }
@@ -194,8 +198,9 @@ fn extract_quoted_field(rhs: &str, field: &str) -> Option<String> {
         let after = rest[pos + field.len()..].trim_start();
         if let Some(after_eq) = after.strip_prefix('=') {
             let val = after_eq.trim_start();
-            if let Some(inner) = val.strip_prefix('"') {
-                if let Some(end) = inner.find('"') {
+            if let Some(quote @ ('"' | '\'')) = val.chars().next() {
+                let inner = &val[1..];
+                if let Some(end) = inner.find(quote) {
                     return Some(inner[..end].to_owned());
                 }
             }
@@ -374,9 +379,14 @@ fn scan_source_file(path: &Path) {
     }
 }
 
-/// `text` without its comments (nested block comments included), every newline kept so line
-/// numbers hold. String, raw-string, byte and char literals are copied whole: a `//` or `/*`
-/// inside one is text, not a comment.
+/// Keep source locations stable while hiding text that cannot name a crate.
+fn mask_literal(out: &mut Vec<u8>, literal: &[u8]) {
+    out.push(b' ');
+    out.extend(literal.iter().copied().filter(|&b| b == b'\n'));
+    out.push(b' ');
+}
+
+/// Remove comments and mask literals, preserving every newline for diagnostics.
 fn strip_comments(text: &str) -> String {
     let bytes = text.as_bytes();
     let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
@@ -435,7 +445,7 @@ fn strip_comments(text: &str) -> String {
                     j += 1;
                 }
                 let end = j.min(bytes.len());
-                out.extend_from_slice(&bytes[i..end]);
+                mask_literal(&mut out, &bytes[i..end]);
                 i = end;
                 continue;
             }
@@ -446,7 +456,7 @@ fn strip_comments(text: &str) -> String {
                 j += if bytes[j] == b'\\' { 2 } else { 1 };
             }
             let end = (j + 1).min(bytes.len());
-            out.extend_from_slice(&bytes[i..end]);
+            mask_literal(&mut out, &bytes[i..end]);
             i = end;
             continue;
         }
@@ -462,7 +472,7 @@ fn strip_comments(text: &str) -> String {
                 (width > 0 && at(i + 1 + width) == b'\'').then_some(width + 2)
             };
             if let Some(len) = len {
-                out.extend_from_slice(&bytes[i..i + len]);
+                mask_literal(&mut out, &bytes[i..i + len]);
                 i += len;
                 continue;
             }
