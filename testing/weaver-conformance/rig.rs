@@ -1,21 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Official Weaver checks on this invocation's real Collector-captured plugin spans.
-//!
-//! No custom advice policy, finding filter, or severity override. The gating verdict is unmodified Weaver
-//! (built-in policies) against the official semconv v1.45.0 registry plus our PUBLISHED busbar-semconv
-//! registry (origin `ours`), resolved by its pinned version and sha256s through Weaver's own manifest
-//! dependencies. The official base registry alone is a diagnostic run (origin `ours`, never gating). This
-//! evaluates traces/resources only: the plugin does not export metrics or logs.
-//!
-//! `testing/weaver-conformance/run.sh` runs [`weaver_conformance`] (ignored by ordinary test runs)
-//! with `CONFORMANCE_OUT` set; the remaining tests are this rig's own targeted tests.
-//!
-//! THE INSTRUMENT ARCHIVES ARE UNTRUSTED INPUT until proven otherwise. Each is SHA-256 pinned and
-//! verified before it is opened; its decompressed stream is then listed in full and refused unless
-//! every member is a regular file or directory whose path is relative with only normal components,
-//! and the members total at most 512 MiB. Only then is a fresh directory created and the same
-//! members unpacked into it, with no ownership, setuid/setgid/sticky bits, group/world write or
-//! extended attributes carried over, and each member confined to that directory.
+//! Weaver live-check conformance rig over Collector-captured plugin spans.
+//! Instrument archives are SHA-256 verified, pre-validated for safe paths/bounds, and unpacked without privilege bits.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -25,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-/// Test-only FIPS 180-4 SHA-256 (zero external crypto crates).
+// Test-only FIPS 180-4 SHA-256 (zero external crypto crates).
 struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
@@ -205,10 +190,10 @@ impl Write for Sha256 {
 }
 
 const VERSION: &str = "0.28.0";
-/// semantic-conventions v1.45.0.
+// semantic-conventions v1.45.0
 const REGISTRY_COMMIT: &str = "fb30ca17193b551473b1f43c315482918ab6987c";
 const REGISTRY_SHA: &str = "aefd780086389034d492f3cbe52e180dd74e6057700ce1663c59d21c8a497818";
-/// One pinned Weaver release asset: the platform it serves (`std::env::consts`), its triple and SHA-256.
+
 struct Tool {
     os: &'static str,
     arch: &'static str,
@@ -242,16 +227,14 @@ const TOOLS: &[Tool] = &[
         sha256: "40dd65d72b43bc97041b849203e450b322cd786629af8f926cfd2d05798d9ca4",
     },
 ];
-/// The controller's read-only staging of the pinned Weaver executable and semconv model.
 const STAGED: &str = "/opt/busbar-conformance/weaver";
 const MAX_CAPTURE: u64 = 16 * 1024 * 1024;
 const MAX_DOWNLOAD: u64 = 128 * 1024 * 1024;
-/// The declared member sizes an archive may total.
 const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
-/// The decompressed tar stream (members plus headers and padding): a decompression-bomb bound.
+// Decompression-bomb cap on the full tar stream (members plus headers/padding).
 const MAX_TAR_STREAM: u64 = 1024 * 1024 * 1024;
 const WEAVER_TIMEOUT: Duration = Duration::from_secs(180);
-/// The diagnostic run (ours, never gating): its counts never reach report.json passed/total.
+// Diagnostic base-only run (never gating).
 const DIAGNOSTIC_NAME: &str =
     "weaver live-check, official semconv v1.45.0 base registry alone, diagnostic only";
 
@@ -269,7 +252,6 @@ fn digest(path: &Path) -> Res<String> {
     Ok(hasher.finalize_hex())
 }
 
-/// Every object's keys in sorted order, whatever map the serde_json build uses.
 fn sorted(value: Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -292,7 +274,6 @@ fn read_json(path: &Path) -> Res<Value> {
     serde_json::from_str(&text).map_err(ctx(format!("parse {}", path.display())))
 }
 
-/// Python-style truthiness, as the evaluation criteria were stated.
 fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -308,9 +289,6 @@ fn is_number(value: &Value, want: i64) -> bool {
     value.is_number() && value.as_f64() == Some(want as f64)
 }
 
-// ---- provisioning ------------------------------------------------------------------------------
-
-/// The SHA-256 pin and the size bound of a downloaded archive.
 fn verify_download(target: &Path, expected: &str) -> Res<()> {
     let size = fs::metadata(target)
         .map_err(ctx(format!("stat {}", target.display())))?
@@ -324,7 +302,6 @@ fn verify_download(target: &Path, expected: &str) -> Res<()> {
     Ok(())
 }
 
-/// Download `url` (HTTPS only, redirects included) into a new file, then verify its pin.
 fn fetch(url: &str, expected: &str, target: &Path) -> Res<()> {
     let file = fs::OpenOptions::new()
         .write(true)
@@ -374,7 +351,6 @@ enum Compression {
     Xz,
 }
 
-/// Copy at most [`MAX_TAR_STREAM`] bytes; more is refused.
 fn bounded_copy(source: &mut impl Read, target: &Path) -> Res<()> {
     let mut out = fs::OpenOptions::new()
         .write(true)
@@ -391,7 +367,6 @@ fn bounded_copy(source: &mut impl Read, target: &Path) -> Res<()> {
     out.flush().map_err(ctx("flush decompressed archive"))
 }
 
-/// The archive's tar stream, decompressed into `target`.
 fn decompress(archive: &Path, compression: Compression, target: &Path) -> Res<()> {
     match compression {
         Compression::Gzip => {
@@ -423,7 +398,7 @@ fn decompress(archive: &Path, compression: Compression, target: &Path) -> Res<()
     }
 }
 
-/// Relative, with only normal (or `.`) components and at least one normal one.
+// Require a relative path with at least one normal component and no parent/root traversal.
 fn confined(path: &Path) -> bool {
     let mut normal = false;
     for component in path.components() {
@@ -436,12 +411,10 @@ fn confined(path: &Path) -> bool {
     normal
 }
 
-/// Whether this member is archive metadata (a pax global header), never unpacked.
 fn metadata_only(entry: &tar::Entry<'_, File>) -> bool {
     entry.header().entry_type().is_pax_global_extensions()
 }
 
-/// Refuse a member that is not a plain file or directory confined to the destination.
 fn check_member(entry: &tar::Entry<'_, File>) -> Res<()> {
     let kind = entry.header().entry_type();
     let path = entry
@@ -463,7 +436,7 @@ fn check_member(entry: &tar::Entry<'_, File>) -> Res<()> {
     Ok(())
 }
 
-/// List every member of the tar stream before anything is extracted.
+// Validate every member before extracting anything to disk.
 fn validate(tar_path: &Path, limit: u64) -> Res<()> {
     let file = File::open(tar_path).map_err(ctx(format!("open {}", tar_path.display())))?;
     let mut archive = tar::Archive::new(file);
@@ -492,7 +465,6 @@ fn validate(tar_path: &Path, limit: u64) -> Res<()> {
     Ok(())
 }
 
-/// Unpack a validated tar stream into the fresh `destination`.
 fn extract(tar_path: &Path, destination: &Path) -> Res<()> {
     fs::create_dir(destination).map_err(ctx(format!("create {}", destination.display())))?;
     let file = File::open(tar_path).map_err(ctx(format!("open {}", tar_path.display())))?;
@@ -521,10 +493,8 @@ fn extract(tar_path: &Path, destination: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Decompress, validate every member, and only then unpack into a new `destination`.
 fn unpack(archive: &Path, compression: Compression, destination: &Path, limit: u64) -> Res<()> {
     let stream = archive.with_extension("tar-stream");
-    // A failed or oversized decompression leaves a partial stream; it is removed with the rest.
     let result = decompress(archive, compression, &stream)
         .and_then(|()| validate(&stream, limit))
         .and_then(|()| extract(&stream, destination));
@@ -534,7 +504,6 @@ fn unpack(archive: &Path, compression: Compression, destination: &Path, limit: u
 
 type Fetch<'a> = &'a dyn Fn(&str, &str, &Path) -> Res<()>;
 
-/// The pinned Weaver executable used by the controls and the gate.
 fn provision(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<PathBuf> {
     if let Some(root) = staged {
         let tool = root.join("weaver");
@@ -569,7 +538,6 @@ fn provision(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<PathBu
         .join("weaver"))
 }
 
-/// Only the base-only diagnostic needs a separate local copy of the official registry.
 fn diagnostic_registry(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<PathBuf> {
     if let Some(root) = staged {
         let registry = root.join("registry");
@@ -596,16 +564,13 @@ fn diagnostic_registry(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> 
         .join("model"))
 }
 
-/// busbar-semconv, our published registry (origin ours): its version and every published file's sha256.
 const BUSBAR_SEMCONV_PIN: &str = include_str!("busbar-semconv.pin");
-/// A parsed [`BUSBAR_SEMCONV_PIN`].
+
 struct Pin {
     version: String,
-    /// `(file name, sha256)` in publication order.
     files: Vec<(String, String)>,
 }
 
-/// The pin file: `version<TAB>x.y.z`, then one `name<TAB>sha256` row per published file; `#` comments.
 fn parse_pin(text: &str) -> Res<Pin> {
     let mut version = None;
     let mut files: Vec<(String, String)> = Vec::new();
@@ -650,19 +615,12 @@ fn parse_pin(text: &str) -> Res<Pin> {
     Ok(Pin { version, files })
 }
 
-/// The repository's own busbar-semconv source (`testing/weaver-conformance/registry/`): the files
-/// busbar-release `publish semconv` publishes from this commit.
 fn in_tree_registry() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/weaver-conformance/registry")
 }
 
-/// busbar-semconv for the gating run, copied from `source` into `work/gating/busbar-semconv-<version>`
-/// and held file by file to busbar-semconv.pin (the same pin `publish semconv` enforces). export-otlp
-/// PRODUCES this registry, so its gate reads the commit under test ([`in_tree_registry`]): the exact
-/// bytes that commit publishes, never a fetched copy (circular before the first publication, stale after
-/// an edit). A missing, non-regular or off-pin file is refused. The manifest names the official registry
-/// by an absolute, commit-pinned upstream URL (Weaver's own manifest dependency mechanism; Weaver
-/// fetches it itself). Returns the registry directory and its provenance record.
+// Copies and SHA-256 verifies the in-tree busbar-semconv registry against busbar-semconv.pin.
+// Rejects symlinks or missing/modified files so the gate always evaluates the commit under test.
 pub(crate) fn busbar_registry_from(work: &Path, source: &Path) -> Res<(PathBuf, Value)> {
     let pin = parse_pin(BUSBAR_SEMCONV_PIN)?;
     let gating = work.join("gating");
@@ -696,9 +654,6 @@ pub(crate) fn busbar_registry_from(work: &Path, source: &Path) -> Res<(PathBuf, 
     Ok((directory, provenance))
 }
 
-// ---- samples -----------------------------------------------------------------------------------
-
-/// One OTLP AnyValue as a Weaver sample value and its declared primitive type, if any.
 fn any_value(value: &Value) -> Res<(Value, Option<String>)> {
     let map = match value {
         Value::Null => return Ok((Value::Null, None)),
@@ -742,7 +697,6 @@ fn any_value(value: &Value) -> Res<(Value, Option<String>)> {
     }
 }
 
-/// `object[key]`, defaulting when absent; present-but-wrong types are refused.
 fn field<'a>(object: &'a Value, key: &str, default: &'a Value) -> Res<&'a Value> {
     match object {
         Value::Object(map) => Ok(map.get(key).unwrap_or(default)),
@@ -779,7 +733,6 @@ fn attributes(values: &Value) -> Res<Vec<Value>> {
         .collect()
 }
 
-/// Every span/resource/scope/event/link attribute, preserved without renaming.
 fn samples(capture: &Path) -> Res<(Vec<Value>, usize)> {
     let refused = || "missing, indirect, or oversized actual exporter capture".to_string();
     let meta = fs::symlink_metadata(capture).map_err(|_| refused())?;
@@ -854,8 +807,6 @@ fn samples(capture: &Path) -> Res<(Vec<Value>, usize)> {
     Ok((output, spans))
 }
 
-// ---- evaluation --------------------------------------------------------------------------------
-
 fn count_map<'a>(statistics: &'a Value, key: &str) -> Res<&'a Map<String, Value>> {
     statistics
         .get(key)
@@ -866,7 +817,6 @@ fn count_map<'a>(statistics: &'a Value, key: &str) -> Res<&'a Map<String, Value>
         })
 }
 
-/// The fields used for the verdict from Weaver v0.28.0's cumulative statistics.
 fn report_counts(report: &Value, expected_samples: usize) -> Res<CountMaps<'_>> {
     let reported = report
         .get("samples")
@@ -883,9 +833,6 @@ fn report_counts(report: &Value, expected_samples: usize) -> Res<CountMaps<'_>> 
     ))
 }
 
-/// The report.json case counts, as Weaver itself graded them: `(entities, violating)`, where each
-/// entity (span, event, resource, attribute) it checked is one case, and a case fails when Weaver's
-/// highest advice for it is a violation (`statistics.highest_advice_level_counts.violation`).
 fn entity_counts(report: &Value, violations: u64) -> Res<(u64, u64)> {
     let statistics = &report["statistics"];
     let total = statistics
@@ -910,20 +857,16 @@ fn entity_counts(report: &Value, violations: u64) -> Res<(u64, u64)> {
     Ok((total, violating))
 }
 
-/// The official control held: no violation on a known-good sample.
 fn control_held(control: &Value) -> bool {
     is_number(&control["exit_code"], 0) && !truthy(&control["violations"])
 }
 
-/// The official judge graded the planted type_mismatch red, and nothing else.
 fn negative_held(negative: &Value) -> bool {
     is_number(&negative["exit_code"], 1)
         && is_number(&negative["advice_type_counts"]["type_mismatch"], 1)
         && is_number(&negative["violations"], 1)
 }
 
-/// One evaluation's `(entities, violating)` counts as recorded in `assessment[key]`; `(0, 0)` when
-/// that run never evaluated.
 fn run_counts(assessment: &Map<String, Value>, key: &str) -> (u64, u64) {
     assessment.get(key).map_or((0, 0), |s| {
         let total = s["entities"].as_u64().unwrap_or_default();
@@ -934,13 +877,8 @@ fn run_counts(assessment: &Map<String, Value>, key: &str) -> (u64, u64) {
     })
 }
 
-/// `$CONFORMANCE_OUT/report.json` (busbar.conformance.report/1) from the evaluations recorded in
-/// `assessment`: the GATING run's entity counts (`assessment.gating`, never any other run's) and
-/// both controls' states (`not-run` when a leg never evaluated). The report is third-party
-/// conformance (`kind` conformance, `origin` third-party): unmodified Weaver with its built-in
-/// policies. A diagnostic run (`assessment.diagnostic`) is ours and never gating: its counts are
-/// reported in the separate `diagnostic` field, never in passed/total/failed. `suite.commit` is the
-/// pinned semantic-conventions registry commit Weaver judges against.
+// Emits busbar.conformance.report/1 using only `assessment.gating` for passed/total/failed;
+// `assessment.diagnostic` is reported separately and never gates.
 fn suite_report(assessment: &Map<String, Value>) -> Value {
     let control = match assessment.get("control") {
         None => "not-run",
@@ -984,8 +922,6 @@ fn suite_report(assessment: &Map<String, Value>) -> Value {
     })
 }
 
-/// One official `weaver registry live-check` over `sample`, with its report's required shape, run from
-/// `cwd` (where a registry's relative manifest dependency paths resolve).
 fn evaluate(
     tool: &Path,
     registry: &Path,
@@ -1058,7 +994,6 @@ fn evaluate(
         "advice_level_counts": levels,
         "advice_type_counts": types,
         "report_sha256": digest(&report_path)?,
-        // Weaver's own cumulative statistics, copied verbatim.
         "entities_run": report["statistics"]["total_entities"],
         "entities_without_advice": report["statistics"]
             .get("no_advice_count")
@@ -1067,13 +1002,6 @@ fn evaluate(
     }))
 }
 
-/// After the evidence directories exist, control and gating errors fail the suite.
-///
-/// THE GATING RUN is unmodified Weaver (built-in policies, no advice policies, no filters, empty config)
-/// against our published busbar-semconv registry, which depends on the unmodified official semantic
-/// conventions v1.45.0 through Weaver's own manifest dependency mechanism. Its counts are report.json's.
-/// Both controls run against that same gating registry. The official base registry alone is run once more
-/// as a DIAGNOSTIC (ours, never gating): it shows which findings the busbar registry accounts for.
 fn assess(
     out: &Path,
     work: &Path,
@@ -1144,7 +1072,7 @@ fn assess(
     Ok(finish_assessment(assessment, count, &run, diagnostic))
 }
 
-/// Record diagnostic failures as evidence without changing the completed gating verdict.
+// Record diagnostic failures as evidence without altering the gating verdict.
 fn finish_assessment(
     assessment: &mut Map<String, Value>,
     count: usize,
@@ -1172,8 +1100,6 @@ fn finish_assessment(
     (pass, reason)
 }
 
-/// The suite: writes `evidence/assessment.json`, `report.json` and `verdict.json` under
-/// `CONFORMANCE_OUT`.
 fn run() -> Res<bool> {
     let out = PathBuf::from(std::env::var_os("CONFORMANCE_OUT").ok_or("CONFORMANCE_OUT is unset")?);
     fs::create_dir_all(&out).map_err(ctx("create CONFORMANCE_OUT"))?;
@@ -1226,9 +1152,6 @@ fn weaver_conformance() {
     }
 }
 
-// ---- the rig's own targeted tests ----------------------------------------------------------------
-
-/// A fresh scratch directory under the system temp dir, removed on drop.
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -1250,7 +1173,6 @@ impl Drop for Scratch {
 
 fn capture(root: &Path, spans: Value) -> PathBuf {
     let path = root.join("traces.json");
-    // Collector emits one complete OTLP request per line.
     let request = json!({"resourceSpans": [{"resource": {"attributes": []}, "scopeSpans": [{"spans": spans}]}]});
     fs::write(&path, request.to_string() + "\n").unwrap();
     path
@@ -1340,7 +1262,6 @@ fn missing_confined_inputs_fail_without_download_fallback() {
     let forbidden = |_: &str, _: &str, _: &Path| -> Res<()> { panic!("network forbidden") };
     let error = provision(&scratch.0, Some(&scratch.0), &forbidden).unwrap_err();
     assert!(error.contains("pinned offline"), "{error}");
-    // A staged symlink is not a staged executable.
     fs::create_dir(scratch.0.join("registry")).unwrap();
     std::os::unix::fs::symlink("/bin/sh", scratch.0.join("weaver")).unwrap();
     let error = provision(&scratch.0, Some(&scratch.0), &forbidden).unwrap_err();
@@ -1487,10 +1408,8 @@ fn a_download_that_does_not_match_its_pin_is_refused() {
     verify_download(&archive, &pinned).unwrap();
 }
 
-/// One test member: raw name bytes, type, mode, data, link name.
 type Member<'a> = (&'a [u8], tar::EntryType, u32, &'a [u8], Option<&'a str>);
 
-/// A gzip tar built member by member, header name bytes written unvalidated.
 fn tar_gz(path: &Path, members: &[Member<'_>]) {
     let encoder =
         flate2::write::GzEncoder::new(File::create(path).unwrap(), flate2::Compression::fast());
@@ -1618,7 +1537,7 @@ fn an_unsafe_member_refuses_the_whole_archive_before_anything_is_extracted() {
     for (label, unsafe_member) in cases {
         let scratch = Scratch::new("unsafe");
         let archive = scratch.0.join("tool.tar.gz");
-        // The unsafe member comes LAST: validation must list everything before extracting.
+        // Place unsafe member last to prove full pre-extraction validation.
         tar_gz(&archive, &[ok, unsafe_member]);
         let destination = scratch.0.join("tool");
         let error = unpack(&archive, Compression::Gzip, &destination, MAX_UNPACKED).unwrap_err();
@@ -1648,12 +1567,11 @@ fn members_beyond_the_size_bound_refuse_the_archive() {
     unpack(&archive, Compression::Gzip, &destination, 20).unwrap();
 }
 
-/// A stream that fails to decompress leaves no partial `.tar-stream` behind.
 #[test]
 fn a_failed_decompression_removes_its_partial_stream() {
     let scratch = Scratch::new("corrupt");
     let archive = scratch.0.join("tool.tar.gz");
-    // A gzip header followed by a body that is not deflate data.
+    // Valid gzip header followed by invalid deflate bytes.
     fs::write(
         &archive,
         b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03not deflate data at all",
@@ -1668,9 +1586,6 @@ fn a_failed_decompression_removes_its_partial_stream() {
     );
 }
 
-// ---- the published busbar-semconv registry (origin ours) ------------------------------------------
-
-/// The registry source this repository publishes (busbar-release `publish semconv`), read for comparison.
 fn registry_source(name: &str) -> Vec<u8> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../testing/weaver-conformance/registry")
@@ -1695,7 +1610,6 @@ fn the_busbar_registry_pin_names_a_version_and_every_published_file() {
     }
 }
 
-/// A source edit without a new version (and its publication) is refused: the published bytes are immutable.
 #[test]
 fn the_registry_source_is_exactly_what_its_pin_publishes() {
     let pin = parse_pin(BUSBAR_SEMCONV_PIN).unwrap();
@@ -1706,8 +1620,6 @@ fn the_registry_source_is_exactly_what_its_pin_publishes() {
     }
 }
 
-/// Weaver's own dependency mechanism: the published manifest declares the official registry by its schema
-/// URL, at the path the rig provisions beside it.
 #[test]
 fn the_published_manifest_depends_on_the_pinned_official_registry() {
     let manifest = String::from_utf8(registry_source("manifest.yaml")).unwrap();
@@ -1720,7 +1632,6 @@ fn the_published_manifest_depends_on_the_pinned_official_registry() {
     assert!(manifest.contains("  - schema_url: https://opentelemetry.io/schemas/1.45.0\n"));
 }
 
-/// The gating registry is the in-tree source held to its pin; a symlink in place of a file is refused.
 #[test]
 fn the_gating_registry_is_the_pinned_in_tree_source_and_refuses_a_symlink() {
     let scratch = Scratch::new("in-tree");
@@ -1749,8 +1660,6 @@ fn the_gating_registry_is_the_pinned_in_tree_source_and_refuses_a_symlink() {
     assert!(error.contains("not a regular file"), "{error}");
 }
 
-/// The gate is the gating run alone (official base + published busbar registry); the diagnostic base-only
-/// run never changes it.
 #[test]
 fn gating_verdict_is_the_base_plus_published_registry_run() {
     let clean = json!({"exit_code": 0, "violations": 0, "violating_entities": 0, "entities": 34, "entities_run": 34});
@@ -1772,9 +1681,6 @@ fn gating_verdict_is_the_base_plus_published_registry_run() {
     assert!(reason.contains("busbar-semconv"), "{reason}");
 }
 
-/// PM ruling (3): the published manifest references absolute, versioned URLs a third party can resolve,
-/// never a path relative to whoever runs Weaver. The official dependency is the commit-pinned upstream
-/// semantic-conventions archive (the bytes REGISTRY_SHA pins), its `model` directory.
 #[test]
 fn the_published_manifest_references_only_absolute_versioned_urls() {
     let manifest = String::from_utf8(registry_source("manifest.yaml")).unwrap();
@@ -1793,7 +1699,6 @@ fn the_published_manifest_references_only_absolute_versioned_urls() {
             assert!(value.trim().starts_with("https://"), "{line}");
         }
     }
-    // Nothing is provisioned beside the published registry for Weaver to find by a relative path.
     let scratch = Scratch::new("abs-published");
     let (dir, _) = busbar_registry_from(&scratch.0, &in_tree_registry()).unwrap();
     let beside: Vec<_> = fs::read_dir(dir.parent().unwrap())
@@ -1803,8 +1708,6 @@ fn the_published_manifest_references_only_absolute_versioned_urls() {
     assert_eq!(beside, [dir.file_name().unwrap().to_owned()]);
 }
 
-/// O-1: report.json passed/total/failed are the gating run's own counts. A diagnostic run's counts
-/// (ours, never gating) are reported in their own labelled field and never reach passed/total.
 #[test]
 fn report_counts_come_from_the_gating_run_and_never_from_a_diagnostic_run() {
     let mut a = Map::new();
@@ -1821,7 +1724,6 @@ fn report_counts_come_from_the_gating_run_and_never_from_a_diagnostic_run() {
         "diagnostic".into(),
         json!({"entities": 34, "violating_entities": 0}),
     );
-    // A clean run under any other key (the former overlay key included) is never the count source.
     a.insert(
         "subject".into(),
         json!({"entities": 34, "violating_entities": 0}),
@@ -1842,7 +1744,6 @@ fn report_counts_come_from_the_gating_run_and_never_from_a_diagnostic_run() {
         (&diagnostic["entities"], &diagnostic["violating_entities"]),
         (&json!(34), &json!(0))
     );
-    // No gating run: zero cases, never a diagnostic run's counts.
     a.remove("gating");
     let report = suite_report(&a);
     assert_eq!(

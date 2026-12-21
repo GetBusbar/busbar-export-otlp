@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The tests' reader of a delivered batch as bytes: one `TEXT` record per line (a 8-byte head: tag, two reserved
-//! bytes, body length; the body padded to 8), read in place into the sink's one pipeline ([`super::batch_of`]).
-//! In production the SDK's `Batch` reader hands those lines.
+//! Test helper reading framed `TEXT` records into [`super::batch_of`].
 
 use super::{batch_of, Batched, Unreadable};
 use busbar_plugin_sdk::typed::export::BadLine;
 
-/// The `TEXT` record tag of a line.
 const TEXT: u16 = 1;
 
 fn frames(batch: &[u8]) -> impl Iterator<Item = Result<&[u8], BadLine>> {
@@ -41,7 +38,6 @@ fn frames(batch: &[u8]) -> impl Iterator<Item = Result<&[u8], BadLine>> {
     })
 }
 
-/// What the sink's pipeline makes of `batch`, the lines read as the SDK reads them.
 pub(crate) fn batch_body(batch: &[u8]) -> Result<Batched, Unreadable> {
     batch_of(frames(batch))
 }

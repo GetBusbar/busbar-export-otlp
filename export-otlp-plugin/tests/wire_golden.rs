@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open, every deliver with its FETCH step, every refusal) was recorded from the image before
-//! its port to the typed interface, and the image must answer exactly it. A changed byte fails here with the
-//! transcript.
+//! Byte-for-byte wire golden check against `wire_golden.txt` for all plugin crossings.
 
 mod golden;
 
@@ -14,7 +11,6 @@ use busbar_plugin_sdk::records::tag;
 use busbar_plugin_sdk::types::Status;
 use golden::{need_res, Deliver};
 
-/// Settings: current and invalid.
 const SETTINGS: [&str; 20] = [
     r#"{"url":"https://collector.example:4318/v1/traces"}"#,
     r#"{"url":"http://127.0.0.1:4318/v1/traces"}"#,
@@ -148,7 +144,7 @@ fn the_wire_is_the_recorded_golden() {
     for status in 1..=9 {
         answers.push(need_res(op::FETCH, status, 0, b"", &[]));
     }
-    // Each answer for the first delivery; then the same answer after the instance is admitted or refused.
+    // Exercise each answer both as the initial delivery and after admission settles.
     for answer in &answers {
         let mut step = 0;
         wire += &golden::export(plugin, good, &one, &[], &[], |_| {
@@ -191,9 +187,6 @@ fn the_wire_is_the_recorded_golden() {
     );
 }
 
-/// export 4.0, through the image's real `deliver` entry: a batch that holds another number of lines than the call
-/// states is refused whole (REFUSED R_INVALID, naming both counts) before any FETCH Need; the same lines stated
-/// truly are fetched.
 #[test]
 fn a_misstated_line_count_is_refused_before_any_fetch() {
     let plugin = &busbar_export_otlp_plugin::PLUGIN;

@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The conformance subject's driver: busbar-export-otlp's own request builder, fed a JSON-lines
-//! `traces` batch, delivering what the sink would deliver to a real collector.
-//!
-//! It is the ignored library test `conformance_driver::driver`, run with `--ignored --exact`; its
-//! mode and arguments come from `BUSBAR_OTLP_DRIVER_MODE`, `BUSBAR_OTLP_DRIVER_ARG1` and
-//! `BUSBAR_OTLP_DRIVER_ARG2`, not from argv:
-//!
-//!   body <batch.jsonl> <out.bin>             write the OTLP request body the sink builds
-//!   send <url> <batch.jsonl>                 POST it with the sink's own headers and target
-//!
-//! Records that are no span are skipped, by the sink's own reading of the records (`otlp::batch_body`). The test
-//! passes iff the collector answered 2xx (send) or a body was built (body). The sink's `Endpoint`
-//! supplies the URL and headers, so what is sent is what the sink would send; only the host's
-//! FETCH is replaced by a plain HTTP/1.1 client.
+//! Conformance driver (`conformance_driver::driver`, run with `--ignored --exact`).
+//! Reads `BUSBAR_OTLP_DRIVER_{MODE,ARG1,ARG2}` for `body <batch> <out>` or `send <url> <batch>`.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -20,8 +8,6 @@ use std::net::TcpStream;
 use crate::otlp::{batch_body, Endpoint};
 use crate::OtlpSettings;
 
-/// The request the sink builds for the JSON lines of a batch file: each non-blank line is one record, as the host
-/// writes a delivered batch.
 fn body(batch: &[u8]) -> Vec<u8> {
     let lines = batch
         .split(|b| *b == b'\n')

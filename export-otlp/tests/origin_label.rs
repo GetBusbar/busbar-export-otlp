@@ -1,5 +1,4 @@
-//! Owner scope (30 Nov): the otlp check is Busbar's own. The collector is only the receiver, so the verdict must
-//! not present opentelemetry-collector-contrib as the suite, and must say the pass/total come from our check.
+//! Verifies the OTLP conformance verdict labels this as Busbar's own check with the Collector as receiver.
 
 use std::fs;
 use std::path::PathBuf;

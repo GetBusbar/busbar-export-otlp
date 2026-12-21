@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's private pieces, tested where they are private: what each delivery answers and logs
-//! (`Otlp::settle_with_clock`), what a batch makes (`batch_body`), what a request carries
-//! (`Endpoint`) and what the settings refuse (`parsed`). The calls themselves (describe, check,
-//! open, deliver over a FETCH Need) run through the conformance runner with
-//! `testing/conformance/cases.toml`.
+//! Unit tests for `Otlp` delivery settlement, batching, endpoint headers, and settings parsing.
 
 use super::*;
 use busbar_plugin_sdk::fail::{failed, refused};
 use busbar_plugin_sdk::host::level;
 
-/// An `ExportTraceServiceResponse` body carrying `partial_success`, encoded by the OpenTelemetry
-/// project's own types.
 fn partial_success_body(rejected_spans: i64, error_message: &str) -> Vec<u8> {
     use opentelemetry_proto::tonic::collector::trace::v1::{
         ExportTracePartialSuccess, ExportTraceServiceResponse,
@@ -39,7 +33,6 @@ fn endpoint(url: &str) -> Endpoint {
     Endpoint::of(&OtlpSettings { url: url.into() })
 }
 
-/// An instance at `url` whose host has already carried one export, for the answers a 2xx carries.
 fn admitted(url: &str) -> Otlp {
     let otlp = Otlp::new(endpoint(url));
     let first = otlp.settle(fetched(200, Vec::new()));
@@ -54,7 +47,6 @@ fn admitted(url: &str) -> Otlp {
     otlp
 }
 
-/// The one line `settle` wrote for `result`.
 fn one_note(otlp: &Otlp, result: Result<Fetched, NeedErr>) -> Note {
     let settled = otlp.settle(result);
     assert_eq!(settled.notes().count(), 1, "{settled:?}");
@@ -78,7 +70,6 @@ fn a_partial_success_reply_is_a_warn_line_and_an_empty_one_is_silent() {
         "endpoint=https://***@c.example/v1/traces rejected_spans=3 OTLP collector rejected part \
          of this batch: \"too old ***\""
     );
-    // A rejection is the collector's verdict on those spans, not a failure: the batch is answered.
     assert!(otlp
         .settle(fetched(200, partial_success_body(2, "")))
         .answer
@@ -214,7 +205,7 @@ fn a_partial_success_message_is_quoted_capped_and_need_not_be_utf8() {
     assert!(note.text.ends_with("…\""), "{:?}", note.text);
     assert!(note.text.chars().count() < 256 + 120, "{:?}", note.text);
 
-    // A message that is not UTF-8 (0xff) is read lossily, never refused.
+    // Non-UTF-8 (0xff) decodes lossily instead of failing the response.
     let inner = [0x08, 0x04, 0x12, 0x02, 0xff, b'a'];
     let mut body = vec![0x0a, inner.len() as u8];
     body.extend_from_slice(&inner);
@@ -297,7 +288,7 @@ fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
     assert!(otlp.refused());
     assert_eq!(fail.code(), Otlp::disabled().code());
 
-    // A refusal after an admitting answer is a failed export, not a verdict: the run stays enabled.
+    // A refusal after admission is a failed export, not a disabling verdict.
     let admitted = admitted("https://c.example/v1/traces");
     let note = one_note(&admitted, Err(NeedErr::Denied));
     assert_eq!((note.level, note.error), (level::WARN, 7142));
@@ -308,7 +299,6 @@ fn the_first_refusal_disables_the_run_and_a_late_one_changes_nothing() {
     );
     assert!(!note.text.contains("disabling"));
     assert!(!admitted.refused());
-    // And a 2xx after a verdict does not lift it.
     assert!(otlp
         .settle(fetched(200, Vec::new()))
         .notes()
@@ -367,7 +357,6 @@ fn a_first_transport_error_closes_admission_and_an_http_response_announces_traci
 
 #[test]
 fn a_userinfo_no_basic_credential_can_carry_is_refused() {
-    // Was: cut, one WARN line, exports without it. Flipped by the doctor's ruling: the settings are refused.
     for (username, password) in [
         ("us%3Aer", "sample-pass"),
         ("display%1Fname", "sample-pass"),
@@ -444,7 +433,6 @@ fn a_batch_is_split_into_its_span_lines() {
         let made = batch_of(batch.as_bytes());
         let body = made.body.unwrap_or_else(|| panic!("{batch:?}: no body"));
         assert_eq!(span_ids(&body), want, "{batch:?}");
-        // Every non-blank line is answered: the ACK covers skipped records too (they are never retried).
         assert_eq!(made.lines, lines, "{batch:?}");
     }
     for empty in [&b""[..], b"\n\r\n  \n"] {
@@ -453,7 +441,6 @@ fn a_batch_is_split_into_its_span_lines() {
     }
 }
 
-/// What `batch_body` makes of the non-blank lines of `text`, each one record as the host writes them.
 fn batch_of(text: &[u8]) -> Batched {
     let lines = text
         .split(|b| *b == b'\n')
@@ -461,8 +448,6 @@ fn batch_of(text: &[u8]) -> Batched {
     batch_body(&crate::tests::records(lines)).expect("records")
 }
 
-/// A newline byte inside a record is part of that one record: a span spread over lines is one line of the
-/// batch and one span, and a blank record is a line of the batch that is nothing to skip and logs nothing.
 #[test]
 fn a_newline_inside_a_record_does_not_split_it() {
     let spread = "{\"trace_id\":\"0000000000000001\",\n\"span_id\":\"0000000000000001\",\n\"name\":\"s1\",\n\"start\":1,\n\"duration_us\":1}";
@@ -473,7 +458,6 @@ fn a_newline_inside_a_record_does_not_split_it() {
     assert!(made.notes().next().is_none());
 }
 
-/// A record that is not generic TEXT, or a batch that does not frame, is refused whole.
 #[test]
 fn a_record_that_is_not_text_or_does_not_frame_is_refused() {
     let mut other = crate::tests::records([line(1).as_bytes()]);
@@ -484,8 +468,7 @@ fn a_record_that_is_not_text_or_does_not_frame_is_refused() {
     assert_eq!(batch_body(&cut).err(), Some(Unreadable::Framing));
 }
 
-/// PIN, written before the batch is read as records: the request body three span lines make, as hex (also
-/// exercised through a whole delivery in `testing/conformance/cases.toml`).
+// Pinned hex encoding of a three-span batch (matches testing/conformance/cases.toml).
 const PINNED_REQUEST_HEX: &str = "0acb010a1a0a180a0c736572766963652e6e616d6512080a0662757362617212ac010a080a0662757362617212340a1000000000000000000000000000000001120800000000000000012a027331300139e80300000000000041d00700000000000012340a1000000000000000000000000000000002120800000000000000022a027332300139e80300000000000041d00700000000000012340a1000000000000000000000000000000003120800000000000000032a027333300139e80300000000000041d007000000000000";
 
 fn hex(bytes: &[u8]) -> String {
@@ -500,14 +483,12 @@ fn pinned_request_bytes_of_a_clean_batch() {
     assert_eq!(hex(made.body.as_ref().expect("a body")), PINNED_REQUEST_HEX);
 }
 
-/// A `traces` line for the span with id `n`.
 fn line(n: u64) -> String {
     format!(
         r#"{{"trace_id":"{n:016x}","span_id":"{n:016x}","name":"s{n}","start":1,"duration_us":1}}"#
     )
 }
 
-/// The span ids (as numbers) the request `body` carries, in order.
 fn span_ids(body: &[u8]) -> Vec<u64> {
     use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
     use prost::Message as _;
@@ -519,9 +500,6 @@ fn span_ids(body: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-/// A batch of many bad lines writes one skipped-record line per kind of skip, counting the lines it
-/// skipped, not one line per record: a bad batch cannot flood the log. A line that is not JSON is
-/// logged as such, not as a record with no span identity.
 #[test]
 fn skipped_records_are_one_counted_line_per_kind_and_batch() {
     let batch = format!(
@@ -549,8 +527,6 @@ fn skipped_records_are_one_counted_line_per_kind_and_batch() {
     assert_eq!((none.lines, none.notes().count()), (2, 2));
 }
 
-/// The declaration is exactly the six numbers the sink raises, ascending (`d.errors` needs that), and
-/// every one is carried by a line or a `Fail` some answer gives.
 #[test]
 fn every_declared_error_number_is_raised() {
     assert_eq!(ERRORS, &[7140, 7141, 7142, 7143, 7144, 7145]);
@@ -593,7 +569,6 @@ fn the_settings_refuse_in_the_grammars_words_and_say_why() {
         "{empty}"
     );
     assert!(refused_text(b"{}").contains("missing field `url`"));
-    // Every array is refused with the one refusal: the schema requires an object.
     let arrays: [&[u8]; 5] = [
         b"[]",
         b" \n [\"https://collector.invalid/v1/traces\"]",
@@ -745,7 +720,6 @@ fn the_ambiguous_url_refusal_cuts_the_path_and_query_it_echoes() {
 
 #[test]
 fn a_slashless_or_unparsed_url_never_echoes_a_credential() {
-    // Every row states its verdict, so an accepted ambiguous URL cannot pass vacuously.
     for (url, ambiguous, secrets) in [
         (
             "https:user:pass@host/x?k=SECRET",
@@ -826,8 +800,6 @@ fn a_collector_credential_never_renders_through_debug() {
     assert!(!text.contains("hunter2") && !text.contains("KEY"), "{text}");
 }
 
-/// The describe's schema is the file the repo publishes, with `url` a plain string (core resolves a
-/// module reference at the declared `D_REF_PATH` before the plugin reads the bag).
 #[test]
 fn the_settings_schema_states_url_as_a_plain_required_string() {
     let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).expect("schema is JSON");
@@ -872,8 +844,6 @@ fn a_settings_refusal_never_echoes_the_bag() {
     }
 }
 
-/// export 4.0: `deliver` states its line count. The count and the batch are one fact said twice, so a batch
-/// that holds another number of lines is refused whole (R_INVALID), naming both numbers, before anything is sent.
 #[test]
 fn a_stated_line_count_the_batch_does_not_hold_is_refused_naming_both() {
     let batch = crate::tests::records([&b""[..], b" ", b"{}"]);
@@ -886,7 +856,6 @@ fn a_stated_line_count_the_batch_does_not_hold_is_refused_naming_both() {
         fail.text(),
         "core stated 2 lines for a delivered batch that holds 3"
     );
-    // Every record is a line of the batch, including blank records.
     assert!(batch_body(&batch)
         .expect("records")
         .validate_count(3)
@@ -999,21 +968,15 @@ fn retry_after_dates_use_the_host_clock_and_saturate_at_zero() {
     }
 }
 
-// ---- the deliveries and credential refusals the harness tests (records.rs, url_credential.rs, suite.rs) made ----
-
-/// The operator's URL: userinfo (it leaves the URL as `Authorization: Basic`).
 const OPERATOR_URL: &str = "https://user:pass@collector.example:4318/v1/traces";
-/// What the sink POSTs to.
 const POSTED_URL: &str = "https://collector.example:4318/v1/traces";
 
-/// A `traces` line for the span with id `n`, on one line.
 fn span(n: u64) -> String {
     format!(
         r#"{{"trace_id":"{n:016x}","span_id":"{n:016x}","name":"s{n}","start":1,"duration_us":1}}"#
     )
 }
 
-/// The same span with a newline byte between its members: still one JSON value, so still one record.
 fn spread(n: u64) -> String {
     format!(
         "{{\"trace_id\":\"{n:016x}\",\n\"span_id\":\"{n:016x}\",\n\"name\":\"s{n}\",\n\"start\":1,\n\"duration_us\":1}}"
@@ -1025,7 +988,6 @@ fn batch_of_spans(spans: &[String]) -> Batched {
     batch_body(&batch).expect("a readable batch")
 }
 
-/// The request the sink makes for a batch: this URL, these headers, this body, this reply bound.
 fn pinned(spans: &[String]) {
     let endpoint = Endpoint::of(&OtlpSettings {
         url: OPERATOR_URL.into(),
@@ -1045,22 +1007,18 @@ fn pinned(spans: &[String]) {
     assert_eq!(REPLY_LIMIT, 64 * 1024);
 }
 
-/// PIN: a batch of several records with no newline in a value makes exactly this one request.
 #[test]
 fn records_without_a_newline_make_this_exact_request() {
     let spans: Vec<String> = (1..=3).map(span).collect();
     pinned(&spans);
 }
 
-/// A newline byte inside a record is part of that one record: the same three spans, each spread over lines, make
-/// the same request.
 #[test]
 fn spread_records_make_the_pinned_request() {
     let spans: Vec<String> = (1..=3).map(spread).collect();
     pinned(&spans);
 }
 
-/// Three records are three lines, accepted as three (one request for the batch).
 #[test]
 fn records_with_newlines_are_counted_as_that_many_lines() {
     let spans: Vec<String> = (1..=3).map(spread).collect();
@@ -1069,7 +1027,6 @@ fn records_with_newlines_are_counted_as_that_many_lines() {
     assert!(batched.body.is_some());
 }
 
-/// A batch on any stream but `traces` is refused as invalid (and so nothing is fetched).
 #[test]
 fn a_batch_on_another_stream_is_refused() {
     assert!(carried(Stream::TRACES).is_ok());
@@ -1077,7 +1034,6 @@ fn a_batch_on_another_stream_is_refused() {
     assert_eq!(fail.code(), refused::R_INVALID);
 }
 
-/// A batch with no span in it is accepted whole, with no request to send.
 #[test]
 fn a_batch_with_no_span_makes_no_request() {
     let lines: [&[u8]; 3] = [b"not json", b"{}", b" "];
@@ -1086,8 +1042,6 @@ fn a_batch_with_no_span_makes_no_request() {
     assert_eq!(batched.lines, 3);
 }
 
-/// Userinfo no Basic credential can carry (RFC 7617), and why each is refused; every one carries the canary in
-/// both halves so a refusal that echoed it would show.
 const MALFORMED: [(&str, &str); 6] = [
     (
         "https://canary%3Auser:canarypw@collector.example:4318/v1/traces",
@@ -1115,9 +1069,6 @@ const MALFORMED: [(&str, &str); 6] = [
     ),
 ];
 
-/// A credential written in the `url` setting is sent exactly as configured or the settings are refused (R_CONFIG,
-/// words that name `url` and carry nothing of the credential). `check` and `open` both read the bag through
-/// `parsed`, and `check` states its FETCH endpoint only after `parsed` accepts, so a refusal makes no FETCH.
 #[test]
 fn a_url_credential_basic_cannot_carry_is_refused_not_dropped() {
     for (url, why) in MALFORMED {
@@ -1131,14 +1082,12 @@ fn a_url_credential_basic_cannot_carry_is_refused_not_dropped() {
     }
 }
 
-/// The control: a credential Basic can carry is accepted, so the refusals above are about the credential.
 #[test]
 fn a_url_credential_basic_can_carry_is_accepted() {
     let bag = r#"{"url":"https://user:p%40ss@collector.example:4318/v1/traces"}"#;
     assert!(parsed(bag.as_bytes()).is_ok());
 }
 
-/// A bag without a url and an ambiguous credential url are refused R_CONFIG (were the migrate-suite refusals).
 #[test]
 fn a_bag_without_a_url_and_an_ambiguous_credential_url_are_refused() {
     for bag in [
@@ -1150,7 +1099,6 @@ fn a_bag_without_a_url_and_an_ambiguous_credential_url_are_refused() {
     }
 }
 
-/// The error numbers the sink declares are the diagnostics file's rows (C-ERRORS' otlp arm).
 #[test]
 fn the_diagnostics_file_matches_the_declared_error_numbers() {
     const FILE: &str = include_str!("../../docs/diagnostics.json");

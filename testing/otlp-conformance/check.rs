@@ -1,28 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The 'intact' half of the OTLP conformance suite. Ordinary regression tests run in the
-//! library test target; the executable checker shares this independent oracle.
-//!
-//!   compare  <fixture.jsonl> <traces.json>     every fixture span arrived intact
-//!   bites    <fixture.jsonl> <traces.json>     the comparison catches planted damage
-//!   tally    <fixture.jsonl> <traces.json>     print "<passed> <total>": the report.json counts
-//!   control  <dir> <service> <signal> <min>    telemetrygen data arrived well-formed
-//!   count    <traces.json>                     print the number of spans the collector wrote
-//!   want     <fixture.jsonl>                   print the number of spans the fixture must deliver
-//!   artifact <build.jsonl> <name>              print the executable cargo built for target <name>
-//!
-//! `<traces.json>` is the collector file exporter's output: one OTLP/JSON request per line. The
-//! expected spans are derived here from the fixture, independently of the sink's encoder, from the
-//! rules in export-otlp/src/proto.rs's header (the documented mapping); then both sides are reduced
-//! to one canonical form and compared exactly.
-//!
-//! Verdict lines are `FAIL: ...` per problem, or `ok: ...`. A problem or an unreadable
-//! collector output fails the check.
+//! Independent OTLP conformance oracle comparing fixture spans against Collector OTLP/JSON output.
+//! Modes: `compare`, `bites`, `tally`, `control`, `count`, `want`, `artifact`.
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-/// A canonical OTLP AnyValue.
 #[derive(Debug, Clone, PartialEq)]
 enum Any {
     Empty,
@@ -30,10 +13,9 @@ enum Any {
     Int(i64),
     Bool(bool),
     Double(f64),
-    /// NaN compares equal to another NaN in the oracle.
+    // NaN compares equal to NaN in the oracle.
     NaN,
     Array(Vec<Any>),
-    /// A kind the checker does not model: its name and raw value.
     Other(String, Value),
 }
 
@@ -48,7 +30,6 @@ struct Event {
     dropped_attrs: u64,
 }
 
-/// A span in canonical form, on either side of the comparison.
 #[derive(Debug, Clone, PartialEq)]
 struct Span {
     trace: String,
@@ -71,7 +52,6 @@ fn is_integer_text(text: &str) -> bool {
     !text.contains(['.', 'e', 'E'])
 }
 
-/// A JSON number as the integer it is written as, or `None` for a float.
 fn int_of(n: &serde_json::Number) -> Option<i128> {
     let text = n.to_string();
     if is_integer_text(&text) {
@@ -81,7 +61,6 @@ fn int_of(n: &serde_json::Number) -> Option<i128> {
     }
 }
 
-/// A fixture JSON value as the canonical OTLP AnyValue.
 fn val(v: &Value) -> Any {
     match v {
         Value::Null => Any::Empty,
@@ -116,16 +95,12 @@ fn fixture_numbers_are_finite(value: &Value) -> bool {
     }
 }
 
-/// Nested numbers preserve the old oracle's float spelling for decimal and exponent
-/// lexemes, including integral floats and two-digit negative exponents. Integers
-/// outside the i64/u64 range follow the exporter's binary64 fallback.
+// Formats nested floats to match canonical JSON output; out-of-range integers fall back to binary64.
 fn object_json(value: &Value) -> String {
     match value {
         Value::Number(n) if n.as_i64().is_none() && n.as_u64().is_none() => {
             let text = n.to_string();
             if is_integer_text(&text) {
-                // Out-of-range integers become binary64. Both JSON serializers use zmij
-                // for the decimal spelling of these finite floats.
                 let f = n.as_f64().expect("finite fixture number");
                 return serde_json::to_string(&f).expect("JSON floating-point number");
             }
@@ -185,15 +160,12 @@ fn object_json(value: &Value) -> String {
     }
 }
 
-/// A 16-hex-digit, non-zero id, lowercased.
 fn sid(x: Option<&Value>) -> Option<String> {
     let s = x?.as_str()?;
     let hex = s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
     (hex && s.bytes().any(|b| b != b'0')).then(|| s.to_ascii_lowercase())
 }
 
-/// The documented naming rule: qualified keys stay unchanged; bare Busbar fields receive the
-/// busbar namespace. A collision preserves both. A repeated qualified key is its last copy.
 fn kvs(list: Option<&Value>) -> (Attrs, u64) {
     const MAX_ORIGINAL_SUFFIXES: usize = 16;
     let items = list
@@ -249,7 +221,6 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// A host timestamp or duration, defaulting to zero unless the fixture supplies an unsigned integer.
 fn fixture_u64(v: Option<&Value>) -> u64 {
     v.and_then(Value::as_u64).unwrap_or_default()
 }
@@ -268,8 +239,7 @@ const OWN: [&str; 7] = [
     "span",
 ];
 
-/// The members of a JSON-object line in the order the file writes them (`serde_json`'s map sorts
-/// them); `None` for anything that is not one object.
+// Preserves raw JSON member order (`serde_json::Map` sorts keys).
 fn ordered(line: &str) -> Option<Vec<(String, Value)>> {
     struct Members(Vec<(String, Value)>);
     impl<'de> serde::Deserialize<'de> for Members {
@@ -297,15 +267,14 @@ fn ordered(line: &str) -> Option<Vec<(String, Value)>> {
     serde_json::from_str::<Members>(line).ok().map(|m| m.0)
 }
 
-/// serde_json normalizes exponents (1e400 becomes 1e+400). On a validated line with
-/// overflow, preserve the original number tokens before building the fixture's values.
+// Preserves raw overflow number lexemes before serde_json normalizes exponents (1e400 -> 1e+400).
 fn quote_overflows(line: &str) -> String {
     let mut out = String::new();
     let mut rest = line;
     while let Some(at) = rest.find(|c: char| c == '"' || c == '-' || c.is_ascii_digit()) {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        // Consume a whole token so digits inside strings, including escaped quotes, stay intact.
+        // Advance past whole JSON tokens so digits inside strings stay intact.
         let mut tokens =
             serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
         tokens.next().expect("token").expect("validated fixture");
@@ -397,8 +366,7 @@ fn expected(fixture: &str) -> Result<Vec<Span>, Failure> {
         } else {
             let start = fixture_u64(r.get("start")).saturating_mul(1_000);
             let duration = fixture_u64(r.get("duration_us")).saturating_mul(1_000);
-            // Walk backwards so the first eligible member for each wire key wins. A null still
-            // shadows earlier occurrences of its raw name, but it never claims a wire key.
+            // Walk backwards so the latest non-null alias wins; nulls only shadow their own raw key.
             let mut seen_raw = BTreeSet::new();
             let mut seen_wire = BTreeSet::new();
             let mut attrs: Attrs = fields
@@ -507,7 +475,6 @@ fn collector_double(v: &Value) -> Option<f64> {
     }
 }
 
-/// The Collector may omit a default timestamp or write an unsigned decimal string or number.
 fn collector_timestamp(v: Option<&Value>) -> Result<u64, Failure> {
     match v {
         None => Ok(0),
@@ -515,7 +482,6 @@ fn collector_timestamp(v: Option<&Value>) -> Result<u64, Failure> {
     }
 }
 
-/// The numeric fields used by the Collector for enums.
 fn nano(v: Option<&Value>) -> Result<i128, Failure> {
     match v {
         None => Ok(0),
@@ -532,7 +498,6 @@ fn drop_count(message: &Value, field: &str) -> Result<u64, Failure> {
     }
 }
 
-/// (resource attrs, scope name, canonical span) for every span in the collector's file.
 fn received(traces: &str) -> Result<Received, Failure> {
     let mut out = Vec::new();
     for line in traces.lines().filter(|l| !l.trim().is_empty()) {
@@ -700,10 +665,7 @@ fn compare(fixture: &str, traces: &str) -> Result<Vec<String>, Failure> {
     Ok(problems)
 }
 
-/// The suite's case counts, read from the collector's own output: one case per fixture span (it
-/// passes when it arrived exactly once, intact, under resource service.name=busbar and scope
-/// `busbar`, the same tests `compare` applies) and one failed case per span that arrived but was
-/// never sent. `(passed, total)`.
+// Returns (passed, total): one case per expected span plus one failure per unexpected span.
 fn tally(fixture: &str, traces: &str) -> Result<(usize, usize), Failure> {
     let want = expected(fixture)?;
     let got = received(traces)?;
@@ -727,7 +689,6 @@ fn tally(fixture: &str, traces: &str) -> Result<(usize, usize), Failure> {
 
 type Spans<'a> = Vec<&'a mut Value>;
 
-/// Every span of one OTLP/JSON request.
 fn span_refs(doc: &mut Value) -> Spans<'_> {
     let mut out = Vec::new();
     if let Some(rss) = doc.get_mut("resourceSpans").and_then(Value::as_array_mut) {
@@ -757,8 +718,6 @@ fn integer_attribute(attr: &Value) -> bool {
         })
 }
 
-/// Damage one span of one request the way a lossy exporter would. `None`: no request holds a
-/// span the damage applies to (the comparison cannot be tested against it).
 fn damage(name: &str, docs: &mut [Value]) -> Option<()> {
     type Pick = fn(&Value) -> bool;
     let has: Pick = match name {
@@ -775,7 +734,6 @@ fn damage(name: &str, docs: &mut [Value]) -> Option<()> {
         "a lost event" => |s| s["events"].as_array().is_some_and(|e| !e.is_empty()),
         _ => |_| true,
     };
-    // Requests are searched in order; the first holding a matching span is damaged.
     let index = docs.iter().position(|d| any_span(d, has))?;
     let doc = &mut docs[index];
     if name == "a lost resource" {
@@ -845,7 +803,6 @@ const DAMAGE: [&str; 8] = [
     "a lost span",
 ];
 
-/// Damage the received spans in ways a lossy exporter would; every one must be caught.
 fn bites(fixture: &str, traces: &str) -> Result<Vec<String>, Failure> {
     if !compare(fixture, traces)?.is_empty() {
         return Ok(vec![
@@ -860,7 +817,6 @@ fn bites(fixture: &str, traces: &str) -> Result<Vec<String>, Failure> {
     let mut missed = Vec::new();
     for name in DAMAGE {
         let mut docs = lines.clone();
-        // A damage with no span to apply to is an error of the run, as the missing `next()` was.
         damage(name, &mut docs)
             .ok_or_else(|| format!("StopIteration: nothing to damage for {name}"))?;
         let damaged: String = docs.iter().map(|d| format!("{d}\n")).collect();
@@ -943,7 +899,6 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-/// Count the Collector's gauge, sum or histogram points only after checking their OTLP payloads.
 fn metric_points(value: &Value) -> Result<usize, Failure> {
     let metric = value
         .as_object()
@@ -1069,14 +1024,13 @@ fn read(path: &str) -> Result<String, Failure> {
     std::fs::read_to_string(path).map_err(|e| format!("OSError: {e}"))
 }
 
-/// What a mode reports: problems found (none: clean), or a number the suite reads.
 enum Report {
     Problems(Vec<String>),
     Number(usize),
     Text(String),
 }
 
-/// Run one mode; the verdict lines, and whether the run is clean.
+/// Runs one oracle mode and returns `(report_output, is_clean)`.
 pub fn run(mode: &str, args: &[String]) -> (String, bool) {
     let arg = |i: usize| {
         args.get(i)
@@ -1146,7 +1100,6 @@ mod tests {
         json!({"key": key, "value": value})
     }
 
-    /// What the collector writes for FIXTURE: the exact reverse of the documented mapping.
     fn collected() -> String {
         let span = |trace: &str,
                     id: &str,
@@ -1680,10 +1633,8 @@ mod tests {
         let wrong = traces.replace(r#"{"stringValue":"busbar"}"#, r#"{"stringValue":"other"}"#);
         assert_eq!(tally(FIXTURE, &wrong).unwrap(), (0, 3));
         assert_eq!(tally(FIXTURE, "").unwrap(), (0, 3));
-        // a span id the fixture never sent: the sent span is missing and the stranger is counted
         let changed = traces.replace("00000000000000b5", "ffffffffffffffff");
         assert_eq!(tally(FIXTURE, &changed).unwrap(), (2, 4));
-        // every span delivered twice: none arrived exactly once
         assert_eq!(
             tally(FIXTURE, &format!("{traces}{traces}")).unwrap(),
             (0, 3)

@@ -5,14 +5,12 @@ use std::ops::Deref;
 
 use busbar_plugin_sdk::secure::SecureVec;
 
-/// Hand an owned text to the shared ABI owner, which wipes its bytes as it drops (adopted without a
-/// copy); `text` is left empty.
+// Moves owned text into SecureVec without copying so its bytes are wiped on drop.
 pub(crate) fn wipe(text: &mut String) {
     drop(SecureVec::from(std::mem::take(text).into_bytes()));
 }
 
-/// The URL parser owns a serialization separate from the operator's setting. Consume it through
-/// Url's safe From<Url> implementation before wiping; never mutate Url's private representation.
+// Wraps url::Url and wipes its owned serialization via From<Url> on drop.
 pub(crate) struct ParsedUrl(Option<url::Url>);
 
 impl ParsedUrl {

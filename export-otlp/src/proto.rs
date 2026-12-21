@@ -1,47 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! ONE `traces` BATCH → ONE OTLP/HTTP protobuf `ExportTraceServiceRequest`
-//! (`opentelemetry/proto/collector/trace/v1/trace_service.proto`, OTLP 1.x). The encoder writes
-//! protobuf fields using the `.proto` field numbers. The generated `opentelemetry-proto` types
-//! provide an independent reference for the tests. The request carries one resource
-//! (`service.name = busbar`), one scope (`busbar`) and one `Span` per record in batch order.
-//! When a record carries a `span` object, `full_span` maps its nanosecond timestamps,
-//! events, status and typed attributes instead of the projected-field path.
-//!
-//! The request is written straight into one buffer from the parsed line ([`Batch`]), field by field
-//! in tag order with each proto3 default left out, which is the byte layout `prost`'s derive writes
-//! for these messages. Only the collector's reply is decoded with `prost`.
+//! Encodes `traces` batches directly into canonical OTLP 1.x `ExportTraceServiceRequest` protobuf
+//! (`opentelemetry/proto/collector/trace/v1/trace_service.proto`); only collector replies use `prost`.
 
 use busbar_plugin_sdk::secure::SecureVec;
 use prost::{bytes::Bytes, Message as _};
 
 use crate::doc::{Doc, Kind, V};
 
-/// `ResourceSpans.resource`, encoded: the resource whose one attribute is `service.name = busbar`.
+// Pre-encoded ResourceSpans.resource (`service.name = busbar`).
 const RESOURCE: &[u8] = b"\x0a\x1a\x0a\x18\x0a\x0cservice.name\x12\x08\x0a\x06busbar";
-/// `ScopeSpans.scope`, encoded: the instrumentation scope named `busbar`.
+// Pre-encoded ScopeSpans.scope (`busbar`).
 const SCOPE: &[u8] = b"\x0a\x08\x0a\x06busbar";
-/// The room a request's head takes at most: [`RESOURCE`], [`SCOPE`] and the tag and length of the
-/// two messages that hold them.
+// Max leading bytes for RESOURCE, SCOPE, and two length-delimited headers.
 const HEAD_ROOM: usize = RESOURCE.len() + SCOPE.len() + 2 * (1 + 10);
-/// A producer-contributed attribute is the member `attr.<key>` of the export kind's record; the
-/// span attribute is named `<key>`. A count of a declared unit (`usage.<class>`) is kept whole.
+// Producer attribute prefix stripped on projected records; `usage.*` stays intact.
 const ATTR_PREFIX: &str = "attr.";
 
-/// SI conversion from the host's projected epoch microseconds to OTLP nanoseconds.
 const NANOS_PER_MICROSECOND: u64 = 1_000;
-/// OTLP trace/v1 TraceId width. The host's u64 identity occupies its trailing bytes.
+// OTLP TraceId is 16 bytes (host u64 occupies trailing 8); all-zero IDs are invalid.
 const TRACE_ID_BYTES: usize = 16;
-/// Host span identities are u64 values written as fixed-width hexadecimal text.
 const RECORD_ID_BYTES: usize = std::mem::size_of::<u64>();
 const RECORD_ID_HEX_DIGITS: usize = RECORD_ID_BYTES * 2;
 const HEX_RADIX: u32 = 16;
-/// OTLP trace/v1 reserves an all-zero trace or span identity as invalid.
 const INVALID_RECORD_ID: u64 = 0;
 
-/// The members of a `traces` line that make the span itself, as the export kind's record spells
-/// them: the plugin names no core crate, so it states the ones it reads.
 mod field {
     pub(super) const TRACE_ID: &str = "trace_id";
     pub(super) const SPAN_ID: &str = "span_id";
@@ -51,8 +35,6 @@ mod field {
     pub(super) const DURATION_US: &str = "duration_us";
 }
 
-/// Full-span JSON vocabulary of the export kind's `traces` record (its `span` member: `key_values`,
-/// events, status), and the host's non-finite double marker (an exact one-member object).
 mod span_record {
     pub(super) const KEY: &str = "key";
     pub(super) const VALUE: &str = "value";
@@ -68,44 +50,30 @@ mod span_record {
     pub(super) const NON_FINITE_F64: &str = "$busbar_f64";
 }
 
-/// Wire types of a proto field's tag.
 const WIRE_VARINT: u32 = 0;
 const WIRE_FIXED64: u32 = 1;
 const WIRE_LEN: u32 = 2;
 
-/// `SPAN_KIND_INTERNAL`.
 const SPAN_KIND_INTERNAL: u64 = 1;
-
-/// `Status.code` `STATUS_CODE_ERROR`.
 const STATUS_CODE_ERROR: u64 = 2;
 
-/// The reserved member of a `traces` line carrying the full span record (the host hands it to a
-/// sink that takes span records).
 const SPAN_MEMBER: &str = "span";
 
-/// Where a bare attribute name goes: Busbar's own namespace.
 const BUSBAR_NAMESPACE: &str = "busbar.";
-/// Where a bare name that is already taken goes, its UTF-8 bytes reversibly hex encoded after it.
 const ORIGINAL_NAMESPACE: &str = "busbar.original.";
-/// What each further collision of one name appends.
 const ORIGINAL_SUFFIX: &str = ".original";
-/// The most `.original` suffixes one escaped name takes. Every later copy of a bare key takes one
-/// more suffix than the copy before, so without a cap a list repeating one key `n` times writes
-/// names whose total length grows with `n²`; a copy past the cap is not sent.
+// Cap `.original` collision suffixes to prevent O(n^2) output growth on repeated bare keys.
 const MAX_ORIGINAL_SUFFIXES: usize = 16;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-/// The request's field numbers, from `trace_service.proto`, `trace.proto`, `common.proto` and
-/// `resource.proto`.
+// OTLP protobuf field tags (`trace_service.proto`, `trace.proto`, `common.proto`, `resource.proto`).
 mod fld {
-    /// `ExportTraceServiceRequest.resource_spans`, `ResourceSpans.resource`, `Resource.attributes`,
-    /// `ScopeSpans.scope`, `KeyValue.key`, `AnyValue.string_value`, `InstrumentationScope.name`,
-    /// `Event.time_unix_nano`, `Span.trace_id`, `ArrayValue.values`.
+    // resource_spans, resource, attributes, scope, KeyValue.key, string_value, scope.name,
+    // Event.time_unix_nano, Span.trace_id, ArrayValue.values.
     pub(super) const FIRST: u32 = 1;
-    /// `ResourceSpans.scope_spans`, `ScopeSpans.spans`, `KeyValue.value`, `Span.span_id`,
-    /// `Event.name`, `Status.message`.
+    // scope_spans, spans, KeyValue.value, Span.span_id, Event.name, Status.message.
     pub(super) const SECOND: u32 = 2;
-    /// `AnyValue.int_value`, `Event.attributes`, `Status.code`.
+    // int_value, Event.attributes, Status.code.
     pub(super) const THIRD: u32 = 3;
     pub(super) const BOOL: u32 = 2;
     pub(super) const INT: u32 = 3;
@@ -124,36 +92,29 @@ mod fld {
     pub(super) const STATUS: u32 = 15;
 }
 
-/// `ExportTraceServiceResponse` (collector/trace/v1): a collector's 2xx answer.
 #[derive(Clone, PartialEq, prost::Message)]
 struct ExportTraceServiceResponse {
     #[prost(message, optional, tag = "1")]
     partial_success: Option<ExportTracePartialSuccess>,
 }
 
-/// `ExportTracePartialSuccess` (collector/trace/v1).
 #[derive(Clone, PartialEq, prost::Message)]
 struct ExportTracePartialSuccess {
     #[prost(int64, tag = "1")]
     rejected_spans: i64,
-    /// A proto `string`, read as bytes (same wire type) so a message that is not UTF-8 cannot fail
-    /// the decode and lose the rejected count.
+    // Decoded as raw bytes (same wire type as string) so invalid UTF-8 never loses rejected_spans.
     #[prost(bytes = "bytes", tag = "2")]
     error_message: Bytes,
 }
 
-/// What a collector's 2xx body says it rejected: `Ok(Some((rejected_spans, error_message)))` when
-/// its `partial_success` states a rejected count other than zero (a negative one included, which no
-/// well-formed reply states) or carries a message (a view of the guarded reply body),
-/// `Ok(None)` for an empty body or a fully accepted batch, and the decode error for a body that is
-/// no `ExportTraceServiceResponse`: a malformed reply is never taken as a fully accepted batch.
+// Malformed replies return Err so they are never treated as fully accepted.
 pub(crate) fn collector_response(
     body: SecureVec,
 ) -> Result<Option<(i64, Bytes)>, prost::DecodeError> {
     if body.is_empty() {
         return Ok(None);
     }
-    // Passing concrete Bytes lets prost keep the field as a view of the original SecureVec.
+    // Concrete Bytes lets prost keep error_message as a view into the original SecureVec.
     let Some(partial) =
         ExportTraceServiceResponse::decode(Bytes::from_owner(body))?.partial_success
     else {
@@ -165,20 +126,14 @@ pub(crate) fn collector_response(
     )
 }
 
-/// What one line of a batch was.
 pub(crate) enum Line {
-    /// A span, now in the request.
     Span,
-    /// Not one JSON value.
     NotJson,
-    /// A JSON value with no usable trace or span identity.
     NoIdentity,
-    /// A full span without an ordered pair of unsigned nanosecond timestamps.
     InvalidInterval,
 }
 
-/// An encoded `ExportTraceServiceRequest` inside its buffer, starting at `start` so batch
-/// finalization never shifts the payload across the reserved headroom.
+// Slice starts at `start` so finalization writes headers in headroom without shifting spans.
 #[derive(Debug)]
 pub(crate) struct EncodedBatch {
     buf: Vec<u8>,
@@ -199,8 +154,6 @@ impl AsRef<[u8]> for EncodedBatch {
     }
 }
 
-/// One batch becoming one request: the parsed line, and the request's spans written after
-/// [`HEAD_ROOM`] bytes, where the head goes once their length is known.
 #[derive(Default)]
 pub(crate) struct Batch {
     doc: Doc,
@@ -209,7 +162,6 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    /// Takes one line of the batch: its span is written to the request when it has one.
     pub(crate) fn push_line(&mut self, line: &[u8]) -> Line {
         if !self.doc.parse(line) {
             return Line::NotJson;
@@ -223,15 +175,12 @@ impl Batch {
         span(&mut self.out, record, &mut self.attributes)
     }
 
-    /// The encoded `ExportTraceServiceRequest` carrying the spans taken, in order, or `None` when
-    /// there are none: one resource (`service.name = busbar`), one scope (`busbar`), the spans.
     pub(crate) fn finish(self) -> Option<EncodedBatch> {
         let mut out = self.out;
         if out.len() <= HEAD_ROOM {
             return None;
         }
-        // Back from the spans: the scope, the `ScopeSpans` that holds it and them, the resource,
-        // the `ResourceSpans` that holds it all.
+        // Write ScopeSpans and ResourceSpans headers backwards into the reserved headroom.
         let mut from = HEAD_ROOM - SCOPE.len();
         out[from..HEAD_ROOM].copy_from_slice(SCOPE);
         from = frame_before(&mut out, from, fld::SECOND);
@@ -244,8 +193,6 @@ impl Batch {
     }
 }
 
-/// The tag and length of the message `field` whose body is `out[at..]`, written to end at `at`;
-/// where they start.
 fn frame_before(out: &mut [u8], at: usize, field: u32) -> usize {
     let mut digits = [0u8; 10];
     let width = varint_digits((out.len() - at) as u64, &mut digits);
@@ -254,14 +201,12 @@ fn frame_before(out: &mut [u8], at: usize, field: u32) -> usize {
     at - width - 1
 }
 
-/// A span's ids: the trace id after 8 zero bytes, the span id, the parent when present.
 struct Ids {
     trace: [u8; TRACE_ID_BYTES],
     span: [u8; RECORD_ID_BYTES],
     parent: Option<[u8; RECORD_ID_BYTES]>,
 }
 
-/// Decode only the last occurrence of each identity field.
 fn ids(trace: Option<V<'_>>, span: Option<V<'_>>, parent: Option<V<'_>>) -> Option<Ids> {
     let trace_id = id(trace?)?;
     let span = id(span?)?;
@@ -275,7 +220,6 @@ fn ids(trace: Option<V<'_>>, span: Option<V<'_>>, parent: Option<V<'_>>) -> Opti
     })
 }
 
-/// The span's ids and `SPAN_KIND_INTERNAL`, in field order around its name.
 fn head(out: &mut Vec<u8>, ids: &Ids, name: &str) {
     bytes_field(out, fld::FIRST, &ids.trace);
     bytes_field(out, fld::SECOND, &ids.span);
@@ -287,8 +231,7 @@ fn head(out: &mut Vec<u8>, ids: &Ids, name: &str) {
     varint(out, SPAN_KIND_INTERNAL);
 }
 
-/// Read the top-level members once. Assignments keep the last value, including a null or
-/// mistyped replacement. A final full span takes precedence over every projected field.
+// Last occurrence wins for each top-level key; a final `span` object overrides projected fields.
 fn span(out: &mut Vec<u8>, record: V<'_>, attributes: &mut Vec<usize>) -> Line {
     if !record.is_object() {
         return Line::NoIdentity;
@@ -325,9 +268,8 @@ fn span(out: &mut Vec<u8>, record: V<'_>, attributes: &mut Vec<usize>) -> Line {
     Line::Span
 }
 
-/// Group the batch's reusable node indices by wire name, then raw name, newest first.
-/// A null shadows earlier copies of its raw name only. Of the remaining bare and `attr.`
-/// variants, keep the later non-null one and restore input order before writing.
+// Deduplicate by wire key keeping the latest non-null bare or `attr.` variant;
+// a null shadows earlier copies of its own raw key only, then restore input order.
 fn projected_attributes(out: &mut Vec<u8>, record: V<'_>, indices: &mut Vec<usize>) {
     let raw = |i| record.at_index(i).key();
     let wire = |i| {
@@ -355,11 +297,6 @@ fn projected_attributes(out: &mut Vec<u8>, record: V<'_>, indices: &mut Vec<usiz
     }
 }
 
-/// The full span record as its span: its ids and name, its start and end in nanoseconds, its
-/// attributes in the order and types the host states them (an array an `array_value`; a repeated
-/// qualified key once, see [`key_values`]), its events
-/// (each its time, name and attributes), and its status (an error with its message; unset the
-/// empty status), whatever `fields:` selected.
 fn full_span(out: &mut Vec<u8>, full: V<'_>) -> Line {
     let Some(ids) = ids(
         full.get(field::TRACE_ID),
@@ -414,18 +351,15 @@ fn full_span(out: &mut Vec<u8>, full: V<'_>) -> Line {
     Line::Span
 }
 
-/// `source`'s member `key` as text; empty when it is absent or no string.
 fn text<'d>(source: V<'d>, key: &str) -> &'d str {
     source.get(key).and_then(V::as_str).unwrap_or_default()
 }
 
-/// `source`'s member `key` as an unsigned number; zero when it is absent or none.
 fn nanos(source: V<'_>, key: &str) -> u64 {
     source.get(key).and_then(V::as_u64).unwrap_or_default()
 }
 
-/// A record's trace or span id — 16 hex digits — as its 8 big-endian bytes; `None` when it is not
-/// one, or is zero (the invalid id in OTLP).
+// Decodes 16 hex digits into 8 big-endian bytes; rejects zero (invalid in OTLP).
 fn id(value: V<'_>) -> Option<[u8; RECORD_ID_BYTES]> {
     let text = value.as_str()?;
     if text.len() != RECORD_ID_HEX_DIGITS || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -437,16 +371,9 @@ fn id(value: V<'_>) -> Option<[u8; RECORD_ID_BYTES]> {
     Some(n.to_be_bytes())
 }
 
-/// An attribute's name as it goes on the wire. OTel attributes have a namespace: an already
-/// qualified standard or custom key stays as it is, and Busbar's bare tracing and projected
-/// fields go in its own namespace.
 enum Name<'a> {
-    /// The key, as it is.
     As(&'a str),
-    /// `busbar.` and the key.
     Busbar(&'a str),
-    /// `busbar.original.`, the key's bytes in lowercase hex, and `.original` the given number of
-    /// times.
     Original(&'a str, usize),
 }
 
@@ -482,9 +409,6 @@ impl Name<'_> {
     }
 }
 
-/// A `KeyValue` entry of an attribute list, as the host states it: a member `key` that is a string
-/// and a `value` that is not null (the last of each, when the item repeats one). Anything else is
-/// skipped. The item's members are read once.
 fn entry(item: V<'_>) -> Option<(&str, V<'_>)> {
     let (mut key, mut value) = (None, None);
     for member in item.children() {
@@ -498,8 +422,7 @@ fn entry(item: V<'_>) -> Option<(&str, V<'_>)> {
     (!value.is_null()).then_some((key, value))
 }
 
-/// A bare attribute name's hex-encoded form, either already hex (`Hex`) or raw UTF-8 (`Raw`)
-/// expanded on the fly to its lowercase hex bytes for zero-allocation comparison.
+// Compares hex strings against raw UTF-8 expanded on the fly without allocating.
 #[derive(Copy, Clone)]
 enum OriginalKey<'a> {
     Hex(&'a str),
@@ -564,12 +487,8 @@ impl PartialEq for OriginalKey<'_> {
 
 impl Eq for OriginalKey<'_> {}
 
-/// `[{key, value}, …]` as `KeyValue` messages of `field`, in order. A caller can supply both `pool`
-/// and `busbar.pool`: never merge or overwrite them, the later bare one goes to its reversibly hex
-/// encoded name, taking `.original` until the name is free. A bare key whose free name would take
-/// more than [`MAX_ORIGINAL_SUFFIXES`] suffixes is not sent, so the names stay linear in the list.
-/// A qualified (dotted) key keeps its name, so a repeated one is sent once, its last copy in that
-/// copy's place: OTLP attribute keys are unique. Return the count of omitted entries.
+// Encodes unique OTLP keys: dotted keys keep their last copy; bare keys use `busbar.<key>`,
+// falling back to hex-escaped `busbar.original.<hex>` with up to MAX_ORIGINAL_SUFFIXES suffixes.
 fn key_values(out: &mut Vec<u8>, field: u32, list: Option<V<'_>>) -> u32 {
     let Some(items) = list.and_then(V::array) else {
         return 0;
@@ -657,7 +576,6 @@ fn count_field(out: &mut Vec<u8>, field: u32, count: u32) {
     }
 }
 
-/// One `KeyValue` message of `field`.
 fn attribute(out: &mut Vec<u8>, field: u32, name: &Name<'_>, value: V<'_>) {
     nested(out, field, |body| {
         let len = name.len();
@@ -670,14 +588,8 @@ fn attribute(out: &mut Vec<u8>, field: u32, name: &Name<'_>, value: V<'_>) {
     });
 }
 
-/// A record value as its `AnyValue` member, typed as the record states it (as the previous
-/// release's exporter typed a span's fields): a string its `string_value`, a boolean its
-/// `bool_value`, an integer its `int_value` (a `u64` past `i64::MAX`, which no `int_value` holds, its
-/// decimal digits as a `string_value`, as the previous release wrote such a field), any other
-/// finite number its `double_value`, overflow its original text, an array its `array_value`;
-/// an exact one-member `$busbar_f64`
-/// marker its non-finite `double_value`; any other object its JSON text; a null nothing (an
-/// attribute is omitted, an array item is an `AnyValue` with no value).
+// Encodes JSON values to OTLP AnyValue: u64 > i64::MAX and overflow serialize as string_value;
+// exact single-key `$busbar_f64` objects decode to non-finite doubles; other objects become JSON.
 fn any_value(out: &mut Vec<u8>, value: V<'_>) {
     match value.kind() {
         Kind::Null => {}
@@ -712,7 +624,6 @@ fn any_value(out: &mut Vec<u8>, value: V<'_>) {
     }
 }
 
-/// The value's JSON text as a `string_value`.
 fn json_text(out: &mut Vec<u8>, value: V<'_>) {
     nested(out, fld::FIRST, |text| {
         let written = value.canonical(text);
@@ -720,13 +631,11 @@ fn json_text(out: &mut Vec<u8>, value: V<'_>) {
     });
 }
 
-/// `double_value`.
 fn double(out: &mut Vec<u8>, value: f64) {
     tag(out, fld::DOUBLE, WIRE_FIXED64);
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-/// `n`'s decimal digits, written at the end of `digits`.
 fn decimal(mut n: u64, digits: &mut [u8; 20]) -> &[u8] {
     let mut at = digits.len();
     loop {
@@ -740,12 +649,10 @@ fn decimal(mut n: u64, digits: &mut [u8; 20]) -> &[u8] {
     &digits[at..]
 }
 
-/// A field's tag.
 fn tag(out: &mut Vec<u8>, field: u32, wire: u32) {
     varint(out, u64::from((field << 3) | wire));
 }
 
-/// `n` as a base-128 varint, its bytes at the start of `digits`; how many there are (one or more).
 fn varint_digits(mut n: u64, digits: &mut [u8; 10]) -> usize {
     let mut len = 0;
     while n >= 0x80 {
@@ -757,28 +664,24 @@ fn varint_digits(mut n: u64, digits: &mut [u8; 10]) -> usize {
     len + 1
 }
 
-/// `n` as a base-128 varint.
 fn varint(out: &mut Vec<u8>, n: u64) {
     let mut digits = [0u8; 10];
     let len = varint_digits(n, &mut digits);
     out.extend_from_slice(&digits[..len]);
 }
 
-/// A bytes field, always written.
 fn bytes_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
     tag(out, field, WIRE_LEN);
     varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
 
-/// A proto3 string field: left out when empty.
 fn string_field(out: &mut Vec<u8>, field: u32, text: &str) {
     if !text.is_empty() {
         bytes_field(out, field, text.as_bytes());
     }
 }
 
-/// A proto3 `fixed64` field: left out when zero.
 fn fixed64_field(out: &mut Vec<u8>, field: u32, value: u64) {
     if value != 0 {
         tag(out, field, WIRE_FIXED64);
@@ -786,8 +689,7 @@ fn fixed64_field(out: &mut Vec<u8>, field: u32, value: u64) {
     }
 }
 
-/// A message field of `out`: its tag, then its length once `body` has written it. One byte is kept
-/// for the length, so only a body of 128 bytes or more is moved (to make room for the rest of it).
+// Reserves 1 length byte so bodies < 128 bytes avoid shifting; larger bodies rotate right.
 fn nested(out: &mut Vec<u8>, field: u32, body: impl FnOnce(&mut Vec<u8>)) {
     tag(out, field, WIRE_LEN);
     let at = out.len();

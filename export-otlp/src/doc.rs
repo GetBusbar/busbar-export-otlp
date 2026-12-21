@@ -1,45 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! ONE JSON LINE, PARSED INTO REUSED BUFFERS. A `traces` line becomes a flat list of nodes (kind,
-//! key, subtree size) over one text pool. [`Doc`] retains the capacity of both buffers between
-//! lines. The `sonic-rs` deserializer is created for each line and may allocate scratch space to
-//! decode escaped strings. A [`V`] is a cheap view of one node. The grammar, the nesting limit and
-//! every refusal are `sonic-rs`'s own (the line is driven through its serde deserializer, AGREED
-//! 223), and the numbers keep the `i64` / `u64` / `f64` split.
+//! Flat JSON node arena reused across trace lines via `sonic-rs` raw-number deserialization.
 
 use std::fmt;
 
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
-/// A range of the text pool.
 #[derive(Clone, Copy, Default)]
 struct Text {
     at: usize,
     len: usize,
 }
 
-/// What a node holds. A string's text is the node's `text`; an array's elements and an object's
-/// members are the nodes that follow it.
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Null,
     Bool(bool),
-    /// An integer that fits an `i64`.
     Int(i64),
-    /// An integer past `i64::MAX`.
     Big(u64),
     Float(f64),
-    /// A numeric lexeme outside the finite double range. Only attribute encoding treats it as text.
+    // Numeric lexeme outside finite f64 range; encoded as text only in attributes.
     Overflow,
     Str,
     Array,
     Object,
 }
 
-/// One node: its member name (an object member's key; empty elsewhere), its string, and how many
-/// nodes lie below it.
 #[derive(Clone, Copy)]
 struct Node {
     key: Text,
@@ -48,7 +36,6 @@ struct Node {
     below: usize,
 }
 
-/// The parsed line.
 #[derive(Default)]
 pub(crate) struct Doc {
     nodes: Vec<Node>,
@@ -56,8 +43,7 @@ pub(crate) struct Doc {
 }
 
 impl Doc {
-    /// Replaces the document with `line`'s value. `false` when `line` is not one JSON value (the
-    /// document is then unspecified until the next parse).
+    // Returns false if `line` is not a single valid JSON value (leaving Doc unspecified).
     pub(crate) fn parse(&mut self, line: &[u8]) -> bool {
         self.nodes.clear();
         self.text.clear();
@@ -69,7 +55,6 @@ impl Doc {
         seed.deserialize(&mut de).is_ok() && de.end().is_ok()
     }
 
-    /// The parsed value.
     pub(crate) fn root(&self) -> Option<V<'_>> {
         (!self.nodes.is_empty()).then_some(V { doc: self, at: 0 })
     }
@@ -103,7 +88,6 @@ impl Doc {
     }
 }
 
-/// One node of a [`Doc`].
 #[derive(Clone, Copy)]
 pub(crate) struct V<'d> {
     doc: &'d Doc,
@@ -115,22 +99,18 @@ impl<'d> V<'d> {
         self.doc.nodes[self.at]
     }
 
-    /// What the node holds.
     pub(crate) fn kind(self) -> Kind {
         self.node().kind
     }
 
-    /// The node's position in the document; two views of one node share it.
     pub(crate) fn index(self) -> usize {
         self.at
     }
 
-    /// Revisit a node indexed during traversal of this document.
     pub(crate) fn at_index(self, at: usize) -> Self {
         Self { doc: self.doc, at }
     }
 
-    /// The member name, for a node that is an object's member.
     pub(crate) fn key(self) -> &'d str {
         self.doc.slice(self.node().key)
     }
@@ -143,12 +123,10 @@ impl<'d> V<'d> {
         matches!(self.kind(), Kind::Object)
     }
 
-    /// Stored text of a string or an out-of-range number.
     pub(crate) fn text(self) -> &'d str {
         self.doc.slice(self.node().text)
     }
 
-    /// The string, for a string node.
     pub(crate) fn as_str(self) -> Option<&'d str> {
         match self.kind() {
             Kind::Str => Some(self.text()),
@@ -156,7 +134,6 @@ impl<'d> V<'d> {
         }
     }
 
-    /// The unsigned integer, for a non-negative integer node.
     pub(crate) fn as_u64(self) -> Option<u64> {
         match self.kind() {
             Kind::Int(i) => u64::try_from(i).ok(),
@@ -165,7 +142,6 @@ impl<'d> V<'d> {
         }
     }
 
-    /// The nodes below this one, in order.
     pub(crate) fn children(self) -> Children<'d> {
         Children {
             doc: self.doc,
@@ -174,12 +150,11 @@ impl<'d> V<'d> {
         }
     }
 
-    /// The elements, for an array node.
     pub(crate) fn array(self) -> Option<Children<'d>> {
         matches!(self.kind(), Kind::Array).then(|| self.children())
     }
 
-    /// The member `key` of an object node; the last one when the line repeats it.
+    // Returns the last matching member when keys are duplicated.
     pub(crate) fn get(self, key: &str) -> Option<V<'d>> {
         if !self.is_object() {
             return None;
@@ -193,7 +168,7 @@ impl<'d> V<'d> {
         found
     }
 
-    /// For an object whose members all carry one name, its last member (the one a map keeps).
+    // Returns the last member when every member shares the same key.
     pub(crate) fn single_member(self) -> Option<V<'d>> {
         let mut name: Option<&str> = None;
         let mut last = None;
@@ -208,14 +183,12 @@ impl<'d> V<'d> {
         last
     }
 
-    /// Appends the node as compact JSON with its object members in key order, a repeated key once
-    /// (its last value), as a parsed map is written. `false` if the write failed.
+    // Emits compact JSON with sorted, deduplicated object keys (last value wins).
     pub(crate) fn canonical(self, out: &mut Vec<u8>) -> bool {
         sonic_rs::to_writer(&mut *out, &Canon(self)).is_ok()
     }
 }
 
-/// The nodes below one node.
 #[derive(Clone, Copy)]
 pub(crate) struct Children<'d> {
     doc: &'d Doc,
@@ -236,7 +209,6 @@ impl<'d> Iterator for Children<'d> {
     }
 }
 
-/// A node as a parsed value is written: members in key order, a repeated key once.
 struct Canon<'d>(V<'d>);
 
 impl Serialize for Canon<'_> {
@@ -271,7 +243,6 @@ impl Serialize for Canon<'_> {
     }
 }
 
-/// Parses one value into the document, below the node being filled.
 struct Seed<'d> {
     doc: &'d mut Doc,
     key: Text,
@@ -345,8 +316,7 @@ impl<'de> Visitor<'de> for Seed<'_> {
             doc: &mut *self.doc,
         })?;
         if let Some(Key::Number) = next {
-            // A number as sonic-rs hands it with `use_rawnumber`: its own text, so `-0.0` keeps
-            // its sign (the parsed float path reads it as `0.0`). Only overflow needs a copy of the lexeme.
+            // `use_rawnumber` preserves raw lexemes (keeping `-0.0` signed); only overflow needs interned text.
             let lexeme: &str = map.next_value()?;
             let kind = number_kind(lexeme).ok_or_else(|| A::Error::custom("invalid number"))?;
             let text = if matches!(kind, Kind::Overflow) {
@@ -375,12 +345,10 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 }
 
-/// The node kind of a JSON number's text: an integer keeps the `i64` / `u64` split, anything else
-/// (a fraction, an exponent, an integer past `u64`) uses a finite double or keeps the lexeme.
 fn number_kind(lexeme: &str) -> Option<Kind> {
     if !lexeme.contains(['.', 'e', 'E']) {
         if let Ok(i) = lexeme.parse::<i64>() {
-            // `-0` is a float zero, as the parser reads it.
+            // Treat `-0` as float 0.0 to match sonic-rs's parsed float path.
             return Some(if i == 0 && lexeme.starts_with('-') {
                 Kind::Float(0.0)
             } else {
@@ -400,13 +368,11 @@ fn number_kind(lexeme: &str) -> Option<Kind> {
     })
 }
 
-/// An object member's name, or the token of a raw number.
 enum Key {
     Name(Text),
     Number,
 }
 
-/// Reads an object member's name into the text pool.
 struct KeySeed<'d> {
     doc: &'d mut Doc,
 }

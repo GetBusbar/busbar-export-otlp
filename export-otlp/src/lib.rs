@@ -1,37 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! **`busbar-export-otlp`** — the OTLP trace sink as a `kind: export` plugin:
-//! `export.<name>.module: otlp`.
-//!
-//! **What it carries.** The `traces` stream (`STREAM_TRACES`): one JSON line per closed span, built by
-//! the host's traces producer. The full `span` record, requested with `FB_SPAN_RECORDS`, takes
-//! precedence and supplies its own attributes. For a projected record, the sink uses the span's
-//! identity, name and timing fields and maps the remaining non-null fields to `busbar.<name>` span
-//! attributes. Each batch becomes one OTLP/HTTP protobuf `ExportTraceServiceRequest` ([`proto`]) with
-//! one resource (`service.name = busbar`), one scope (`busbar`) and one span per record.
-//!
-//! **Who dials.** The HOST. A delivery is one FETCH Need: `POST`, `content-type: application/x-protobuf`,
-//! to the instance's `url` setting with its userinfo stripped, under the `loopback-allowed` egress class
-//! (`https://`, or plaintext `http://` to a loopback collector only). `check` states that one URL as
-//! an endpoint. Credentials the operator embedded in the URL (`https://user:pass@collector/…`) never
-//! ride the URL: they move into an `Authorization: Basic` header, and every line this sink writes masks
-//! them; a url whose credential would be misread as its host is refused.
-//!
-//! **Delivery.** Core owns batching, retries, backoff and the drop policy; this sink answers each
-//! `deliver` honestly. A 2xx is `ACK` of every line of the batch (a skipped record is counted and
-//! logged, never retried), with no `CUSTODY` record: an OTLP 2xx is ACCEPTED, the default. A non-2xx
-//! status, a refused or failed FETCH is a `Fail` core retries or drops by its policy.
-//!
-//! **Admission.** The host's connector judges every export against the egress class. A refusal on
-//! the first completed FETCH logs `…; disabling OTLP trace export` (`BUSBAR-busbar-export-otlp-7140`)
-//! and every later batch is refused without a Need. The first HTTP response for an active instance
-//! logs `OTLP tracing enabled`.
-//!
-//! **Settings** ([`OtlpSettings`]): `url`, required, a `D_REF_PATH` position.
-//!
-//! One plugin, both ways in: [`PLUGIN`] is the header a linked build registers, and the sibling
-//! `busbar-export-otlp-plugin` cdylib exports the same header as its one symbol.
+//! OTLP/HTTP trace export sink plugin (`kind: export`, module `otlp`).
+//! Encodes `traces` batches into `ExportTraceServiceRequest` protobuf and delivers via host FETCH.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -102,21 +73,16 @@ use userinfo::{basic_authorization, cut_userinfo, scrub};
 
 pub use otlp::{Otlp, ERRORS, PLUGIN};
 
-/// OTLP/HTTP's binary protobuf encoding.
 pub(crate) const CONTENT_TYPE: &str = "application/x-protobuf";
-/// The OTLP/HTTP traces path (the specification's default), kept in a log line: it is not a secret.
+// Default OTLP traces path; safe to retain unmasked in logs.
 const OTLP_TRACES_PATH: &str = "/v1/traces";
 
-/// The parsed URL, wiped when it drops.
 pub(crate) fn parsed_url(text: &str) -> Result<owners::ParsedUrl, url::ParseError> {
     owners::ParsedUrl::parse(text)
 }
 
-/// `url` as a log line or `Debug` names it: scheme, a masked userinfo, host
-/// and port. A path becomes `/***` unless it is `/` or OTLP's own `/v1/traces`, since a collector key
-/// may ride in the path. A query becomes `?***` (`?api-key=`). A fragment is dropped. A string that
-/// is not a URL, or names no host (`admin:secret`, whose first word may be the credential), keeps
-/// only an `http`/`https` scheme (see [`unparsed_target`]).
+// Formats a URL for logs/Debug: masks userinfo, non-default paths, and queries; drops fragments.
+// Hostless or ambiguous inputs keep only an http/https scheme to avoid leaking credentials.
 pub(crate) fn log_target(url: &str) -> String {
     let Ok(u) = parsed_url(url) else {
         return unparsed_target(url);
@@ -149,12 +115,8 @@ pub(crate) fn log_target(url: &str) -> String {
     out
 }
 
-/// The parts of `url` that can carry a credential, as [`scrub`] cuts them from foreign text: the URL
-/// as written and masked ([`mask_url`]), the URL without userinfo (`clean`), its nondefault path
-/// and segments, query and its whole and alternate pair values, fragment, password and username.
-/// These are also percent-decoded, and query values are additionally form-decoded. The `authorization` its
-/// userinfo became ([`split_credentials`]) and that value's token are included verbatim.
-/// Each part is wiped when the list is.
+// Collects credential-bearing URL parts (raw, percent/form-decoded, and Basic token) in wiping
+// storage, sorted longest-first for scrubbing collector replies.
 pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>) -> Vec<SecureVec> {
     let mut parts: Vec<SecureVec> = Vec::with_capacity(18);
     let mut form_values = Vec::new();
@@ -206,14 +168,12 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
     parts
 }
 
-/// The whole values of standard query fields and the individual pair values recognized by the
-/// partial mask. Each is split before decoding, so an escaped separator remains data.
+// Splits query fields before decoding so percent-encoded separators stay data.
 fn query_values(query: &str) -> impl Iterator<Item = &str> {
     query
         .split('&')
         .flat_map(|field| {
             let mut subfields = field.split(mask::SECONDARY_PAIR_SEPARATORS);
-            // An unsplit field is already included in full.
             let first = subfields.next().filter(|part| part.len() < field.len());
             std::iter::once(field).chain(first).chain(subfields)
         })
@@ -225,8 +185,6 @@ fn query_values(query: &str) -> impl Iterator<Item = &str> {
         .filter(|value| !value.is_empty())
 }
 
-/// The display when the host is uncertain. An opening `http` or `https` scheme becomes
-/// `<scheme>:***`. All other spellings become `***`.
 fn unparsed_target(url: &str) -> String {
     let scheme = url
         .split_once(':')
@@ -235,10 +193,7 @@ fn unparsed_target(url: &str) -> String {
     scheme.map_or_else(|| "***".to_string(), |s| format!("{s}:***"))
 }
 
-/// Borrow the HTTP(S) authority and its following text as written, after the URL parser has
-/// identified the scheme. It skips tabs and newlines while consuming leading slashes and
-/// backslashes. Ignored bytes after the last separator (or after the colon in a slashless URL)
-/// belong to the original authority.
+// Slices raw HTTP(S) authority and tail, mirroring URL parser tab/newline/slash handling.
 fn http_authority<'a>(url: &'a str, parsed: &url::Url) -> Option<(&'a str, &'a str)> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
@@ -252,7 +207,7 @@ fn http_authority<'a>(url: &'a str, parsed: &url::Url) -> Option<(&'a str, &'a s
     Some(rest.split_at(end))
 }
 
-/// A literal `@` after the original HTTP(S) authority might disappear during path normalization.
+// Inspect raw tail because path normalization can drop a literal '@'.
 fn has_at_after_authority(url: &str, parsed: &url::Url) -> bool {
     let tail = match http_authority(url, parsed) {
         Some((_, tail)) => tail,
@@ -261,9 +216,7 @@ fn has_at_after_authority(url: &str, parsed: &url::Url) -> bool {
     tail.contains('@')
 }
 
-/// An `@` after the authority may mark a credential whose unescaped delimiter was read as the
-/// end of the host. An unparseable URL containing an `@` is also ambiguous. Both refusals use the
-/// same coarse display as an unparseable URL.
+// Reject URLs with '@' after the authority or unparseable '@' to prevent credential/host confusion.
 pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
     const GUIDANCE: &str = "Percent-encode a `/`, `?` or `#` inside the credential (`%2F`, `%3F`, \
                             `%23`), or write an `@` meant for the path as `%40`";
@@ -282,13 +235,8 @@ pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
     }
 }
 
-/// Split any userinfo OUT of `endpoint`: `(the clean endpoint, Some(Authorization: Basic
-/// base64(user:pass)))` — RFC 7617, each half percent-decoded — or `(clean, None)` when it carries
-/// no usable credential. Unparseable URLs still have any `@`-delimited userinfo cut via
-/// [`cut_userinfo`], and URLs without userinfo are canonicalized when they carry whitespace,
-/// control characters, backslashes, or non-standard scheme introducers. Empty userinfo, userinfo
-/// with a colon in the username, and userinfo with an ASCII control character in either field are
-/// cut with no `Authorization`. What the request carries never holds the secret in its URL.
+// Splits RFC 7617 Basic userinfo out of the endpoint URL; unparseable URLs still strip userinfo.
+// Drops credentials with control bytes or ':' in username, and canonicalizes non-canonical URLs.
 pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     let Ok(parsed) = parsed_url(endpoint) else {
         return (cut_userinfo(endpoint, ""), None);
@@ -310,8 +258,7 @@ pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
         } else {
             None
         };
-    // A parsed URL holds a userinfo only beside a non-empty host and never under `file:` (the URL
-    // standard refuses both), so the userinfo is exactly what lies between its scheme and host.
+    // Parsed URLs only hold userinfo beside a non-empty host (never `file:`), between scheme and host.
     let prefix = &parsed[..Position::BeforeUsername];
     let suffix = &parsed[Position::BeforeHost..];
     let mut clean = String::with_capacity(prefix.len() + suffix.len());
@@ -320,8 +267,6 @@ pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     (clean, authorization)
 }
 
-/// Whether a parsed URL without userinfo needs canonicalization from `parsed.as_str()` rather than
-/// preserving `endpoint` verbatim.
 fn needs_canonicalization(endpoint: &str) -> bool {
     if endpoint
         .bytes()
@@ -346,27 +291,22 @@ fn needs_canonicalization(endpoint: &str) -> bool {
     after_scheme.starts_with(b"/")
 }
 
-/// Whether `parsed` carries a userinfo: a username or a password.
 fn has_userinfo(parsed: &url::Url) -> bool {
     !parsed.username().is_empty() || parsed.password().is_some()
 }
 
-/// Userinfo in the original HTTP(S) authority, including a syntactically empty label.
 fn source_userinfo<'a>(url: &'a str, parsed: &url::Url) -> Option<&'a str> {
     http_authority(url, parsed)
         .and_then(|(authority, _)| authority.rsplit_once('@'))
         .map(|(userinfo, _)| userinfo)
 }
 
-/// Tabs and newlines in HTTP(S) userinfo are discarded by the parser. RFC 7617 still forbids
-/// them, even when the parsed userinfo is empty.
+// URL parsers strip tabs/newlines in userinfo, which RFC 7617 still forbids.
 fn has_ignored_userinfo_controls(userinfo: &str) -> bool {
     userinfo.contains(['\t', '\r', '\n'])
 }
 
-/// Whether the userinfo `url` carries cannot be sent exactly as written as an `Authorization: Basic` credential:
-/// a `:` in the username, an ASCII control character in either half (or a tab, CR or LF the parser discards), a
-/// half that is not UTF-8, or an allocation that fails. Such settings are refused, never sent without it.
+// True when configured userinfo cannot be sent verbatim as RFC 7617 UTF-8 Basic auth.
 pub(crate) fn userinfo_unsendable(url: &str) -> bool {
     let Ok(parsed) = parsed_url(url) else {
         return false;
@@ -377,7 +317,6 @@ pub(crate) fn userinfo_unsendable(url: &str) -> bool {
     has_userinfo(&parsed) && !userinfo::sendable_as_basic(parsed.username(), parsed.password())
 }
 
-/// Whether `url` parses and carries a username, a password, or discarded userinfo controls.
 #[cfg(test)]
 pub(crate) fn carries_userinfo(url: &str) -> bool {
     parsed_url(url).is_ok_and(|parsed| {
