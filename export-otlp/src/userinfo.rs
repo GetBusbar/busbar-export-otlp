@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A CONFIGURED URL'S CREDENTIAL, KEPT TO ITS ONE USE: the userinfo of the operator's `url` becomes an
-//! `Authorization: Basic` header value and leaves the URL; every piece of the URL that can carry a
-//! credential is cut from foreign text (a collector's reply) before a line carries it. Every
-//! intermediate that holds a credential is a `SecureVec` buffer, wiped when it drops.
+//! URL userinfo extraction, RFC 7617 Basic encoding, and reply scrubbing in `SecureVec` storage.
 
 use std::borrow::Cow;
 
@@ -12,27 +9,23 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_plugin_sdk::secure::SecureVec;
 
-/// What a cut part reads as.
 const CUT: &str = "***";
-/// The `Authorization` header prefix for HTTP Basic credentials (RFC 7617).
 pub(crate) const BASIC_PREFIX: &[u8] = b"Basic ";
 
-/// `%XX` (two hex digits, either case) decoded to its octet; any other byte, a `%` not followed by two
-/// hex digits included, stays as it is. A `+` is not a space. Only the tests ask for the infallible form.
+// Infallible test wrapper around raw percent-decoding:
+// leaves malformed `%` escapes untouched and does not map `+` to space.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn percent_decode(s: &[u8]) -> SecureVec {
     decode(s, false).expect("percent-decoded credential allocation")
 }
 
-/// A query value decoded as URL form text. Literal `+` becomes a space, and `%2B` becomes `+`. `None` when the
-/// allocation fails (the caller then has one scrub part fewer, never a wrong credential).
+// Form-decodes query values ('+' -> space, '%2B' -> '+'); returns None on allocation failure.
 #[must_use]
 pub(crate) fn form_text(s: &[u8]) -> Option<SecureVec> {
     Some(lossy_text(&decode(s, true)?))
 }
 
-/// The decoded bytes in custody, or `None` when the allocation fails.
 fn decode(s: &[u8], form: bool) -> Option<SecureVec> {
     let hex = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
@@ -59,8 +52,7 @@ fn decode(s: &[u8], form: bool) -> Option<SecureVec> {
     Some(out)
 }
 
-/// Percent-decode and validate userinfo for RFC 7617 Basic authentication: no `:` in username, no
-/// ASCII control characters in either field, and not empty in both.
+// RFC 7617 validation: no ':' in username, no ASCII controls, not both empty.
 fn decoded_userinfo(
     username: &str,
     password: Option<&str>,
@@ -85,7 +77,6 @@ fn decoded_userinfo(
     Some((username, password))
 }
 
-/// Encode pre-validated userinfo octets as `Basic <base64(user:pass)>`.
 fn encode_basic(username: &[u8], password: Option<&[u8]>) -> Option<SecureVec> {
     let pass = password.unwrap_or_default();
     let capacity = username.len().checked_add(1)?.checked_add(pass.len())?;
@@ -102,20 +93,14 @@ fn encode_basic(username: &[u8], password: Option<&[u8]>) -> Option<SecureVec> {
     Some(value)
 }
 
-/// The userinfo as a Basic credential: `Basic ` and the padded standard base64 of `user:pass`
-/// (RFC 7617; each half percent-decoded, read as octets whatever they spell). `None` when a username
-/// holds a `:`, either field contains an ASCII control character, or the userinfo is empty. A
-/// missing password is an empty one.
+// Builds RFC 7617 `Basic <base64(user:pass)>` from percent-decoded userinfo octets.
 #[must_use]
 pub(crate) fn basic_authorization(username: &str, password: Option<&str>) -> Option<SecureVec> {
     let (username, password) = decoded_userinfo(username, password)?;
     encode_basic(&username, password.as_deref())
 }
 
-/// Whether the userinfo can be sent as an `Authorization: Basic` credential exactly as written: both halves
-/// percent-decode to UTF-8 (RFC 7617 `charset=UTF-8`), the username holds no `:`, neither half holds an ASCII
-/// control character, and every allocation succeeds. `false` means the settings are refused, never that the
-/// credential is dropped.
+// Validates that userinfo can be sent verbatim as RFC 7617 UTF-8 Basic auth.
 #[must_use]
 pub(crate) fn sendable_as_basic(username: &str, password: Option<&str>) -> bool {
     let Some((username, password)) = decoded_userinfo(username, password) else {
@@ -128,15 +113,13 @@ pub(crate) fn sendable_as_basic(username: &str, password: Option<&str>) -> bool 
         && encode_basic(&username, password.as_deref()).is_some()
 }
 
-/// `url` with the text between its scheme's `://` and its last `@` replaced by `with`: a userinfo cut
-/// out of text that is not (or may not be) a parseable URL. No `@` leaves it as it is.
+// Strips userinfo up to the last '@' for unparseable URLs.
 #[must_use]
 pub(crate) fn cut_userinfo(url: &str, with: &str) -> String {
     let Some(at) = url.rfind('@') else {
         return url.to_string();
     };
-    // A scheme is ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ); anything else before the `://` is
-    // part of the userinfo itself and is cut with it.
+    // RFC 3986 scheme grammar; anything else before `://` is part of userinfo and stripped.
     if let Some((scheme, _)) = url[..at].split_once("://") {
         if scheme
             .as_bytes()
@@ -152,7 +135,7 @@ pub(crate) fn cut_userinfo(url: &str, with: &str) -> String {
     format!("{with}{}", &url[at + 1..])
 }
 
-/// `parts` and each part percent-decoded (a credential written escaped may be echoed unescaped).
+// Appends percent-decoded variants so unescaped echoes are also scrubbed.
 #[must_use]
 pub(crate) fn and_decoded(mut parts: Vec<SecureVec>) -> Vec<SecureVec> {
     let given = parts.len();
@@ -166,12 +149,11 @@ pub(crate) fn and_decoded(mut parts: Vec<SecureVec>) -> Vec<SecureVec> {
     parts
 }
 
-/// Borrow text that was constructed from UTF-8 without transferring its secure owner.
 pub(crate) fn text(bytes: &SecureVec) -> &str {
     std::str::from_utf8(bytes).expect("credential text is UTF-8")
 }
 
-/// String::from_utf8_lossy's replacement semantics, written directly into guarded storage.
+// UTF-8 lossy replacement directly into wiping storage.
 pub(crate) fn lossy_text(mut bytes: &[u8]) -> SecureVec {
     let mut out = SecureVec::new();
     loop {
@@ -193,13 +175,10 @@ pub(crate) fn lossy_text(mut bytes: &[u8]) -> SecureVec {
     }
 }
 
-/// Redact every occurrence of a credential part in the original collector text. Overlapping
-/// occurrences share a mask, including overlapping occurrences of the same part. Borrow the
-/// original text when it has no matches.
+// Redacts all credential parts, merging overlapping matches; borrows input when untouched.
 #[must_use]
 pub(crate) fn scrub<'a>(input: &'a str, parts: &[SecureVec]) -> Cow<'a, str> {
-    // Keep only the furthest match end for each start byte. Storage is bounded by input length
-    // even when many parts match at the same position.
+    // Track furthest match end per start byte to bound scratch storage to input length.
     let mut ends = Vec::<usize>::new();
     for needle in parts.iter().map(text) {
         let Some(first) = needle.chars().next() else {

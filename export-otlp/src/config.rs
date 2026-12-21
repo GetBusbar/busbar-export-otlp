@@ -1,30 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `settings:` of an `export.<name>.module: otlp` instance, the bag core hands `check` and `open`
-//! (the `url` position is a `D_REF_PATH`, so core has resolved a module reference to its plain
-//! string). Parsed by the config parser the fleet names (`sonic-rs`, AGREED 223) using its borrowed
-//! decoder over a wiping arena, with one-line refusals for malformed settings, unknown fields and a
-//! missing `url`.
+//! Deserializer for `export.<name>.module: otlp` settings over a wiping arena.
 
 use busbar_plugin_sdk::secure::SecureVec;
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sonic_rs::BorrowedError;
 
-/// `settings:` of an `export.<name>.module: otlp` instance. Its `Debug` names the url as every line
-/// the sink writes names it: userinfo, a non-OTLP path and the query masked. It is not `Serialize`:
-/// the url can carry a credential. The url is wiped when the settings drop.
+// Debug masks credentials and Drop wipes `url`; intentionally not `Serialize`.
 pub(crate) struct OtlpSettings {
-    /// Required OTLP/HTTP traces endpoint. The host checks the declared FETCH host and port
-    /// against this setting. At delivery, the default outbound policy allows loopback but
-    /// blocks other private addresses for this egress class. Plain HTTP requires loopback
-    /// and explicit `insecure_transport` acceptance on the instance.
     pub(crate) url: String,
 }
 
-/// Emits a visitor's `visit_bool`, integer, `visit_f64` and `visit_unit` methods, each returning
-/// `Ok($value)`: the wrong-type marker the parser turns into a one-line refusal.
 macro_rules! visit_scalars_as {
     ($value:expr) => {
         visit_scalars_as!(@each $value; visit_bool: bool, visit_i64: i64, visit_i128: i128,
@@ -43,7 +31,7 @@ macro_rules! visit_scalars_as {
     };
 }
 
-/// Serde can drop the URL before the enclosing settings are fully deserialized.
+// Wipes the URL if serde aborts before OtlpSettings is constructed.
 struct WipingString(String);
 
 impl Drop for WipingString {
@@ -52,7 +40,7 @@ impl Drop for WipingString {
     }
 }
 
-/// Why a settings bag could not be parsed. Never owns an input excerpt or credential text.
+// Never owns input excerpts or credential text.
 #[derive(Debug)]
 pub(crate) enum SettingsError {
     MissingUrl,
@@ -121,8 +109,7 @@ impl<'de> Deserialize<'de> for ParsedBag {
                 Ok(ParsedBag(Err(SettingsError::InvalidTypeSettings)))
             }
 
-            /// The settings schema requires an object: every array, whatever it holds, is refused
-            /// with the one refusal, never as a positional struct.
+            // Schema requires an object; reject arrays rather than decoding as positional structs.
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(ParsedBag(Err(SettingsError::NotObject)))
@@ -188,9 +175,7 @@ fn is_safe_field_name(field: &str) -> bool {
 }
 
 impl OtlpSettings {
-    /// The settings `bag` names. An empty bag is `{}`, so it is refused for the missing `url`, not
-    /// as JSON that ended early. Decodes JSON escapes into a wiping arena so URL credentials never
-    /// enter unwiped parser scratch.
+    // Empty input maps to MissingUrl; escapes decode into a wiping arena so credentials stay wiped.
     pub(crate) fn parse(bag: &[u8]) -> Result<Self, SettingsError> {
         if bag.iter().all(u8::is_ascii_whitespace) {
             return Err(SettingsError::MissingUrl);
@@ -228,8 +213,7 @@ impl std::fmt::Debug for OtlpSettings {
     }
 }
 
-/// The one-line settings refusal, constructed solely from fixed diagnostic text and validated
-/// field names without ever copying credential input into an error buffer.
+// Built only from static text and validated field names so credentials are never echoed.
 pub(crate) fn words(error: &SettingsError) -> String {
     match error {
         SettingsError::MissingUrl => "missing field `url`".to_owned(),

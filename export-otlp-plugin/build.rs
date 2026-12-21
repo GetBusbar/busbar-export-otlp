@@ -84,9 +84,6 @@ fn find_lockfile(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// What a manifest table header is: a dependency list (`[dependencies]`,
-/// `[target.X.dev-dependencies]`), one dependency's own table (`[dependencies.sha2]`, with its
-/// name), or anything else.
 enum Header {
     Other,
     List,
@@ -123,9 +120,6 @@ fn dep_header(header: &str) -> Header {
     Header::Other
 }
 
-/// Every dependency the manifest declares (normal, build and dev, every target), by package name:
-/// `name = ..`, dotted `name.workspace = true`, `[dependencies.name]` tables and `package =`
-/// renames.
 fn parse_direct_deps(manifest: &str) -> Vec<String> {
     enum Section {
         Other,
@@ -258,8 +252,7 @@ fn check_lock_bfs(pkg_name: &str, direct_deps: &[String], lock_path: &Path) {
     let graph = parse_lock_graph(&lock_text);
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<Vec<String>> = VecDeque::new();
-    // Seed from the manifest and from this package's own lock entry, so a spelling the manifest
-    // parser misses is still walked.
+    // Seed from both the manifest and the lockfile entry so unparsed spellings are still walked.
     let locked = graph.get(pkg_name).into_iter().flatten();
     for dep in direct_deps.iter().chain(locked) {
         if visited.insert(dep.clone()) {
@@ -379,14 +372,13 @@ fn scan_source_file(path: &Path) {
     }
 }
 
-/// Keep source locations stable while hiding text that cannot name a crate.
 fn mask_literal(out: &mut Vec<u8>, literal: &[u8]) {
     out.push(b' ');
     out.extend(literal.iter().copied().filter(|&b| b == b'\n'));
     out.push(b' ');
 }
 
-/// Remove comments and mask literals, preserving every newline for diagnostics.
+// Strip comments and mask literals while preserving newlines for diagnostic line numbers.
 fn strip_comments(text: &str) -> String {
     let bytes = text.as_bytes();
     let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
@@ -421,8 +413,7 @@ fn strip_comments(text: &str) -> String {
             }
             continue;
         }
-        // A raw string: `r`, `br` or `cr` starting a token, `#`s and `"`, closed by `"` and as
-        // many `#`s.
+        // Raw string (`r`, `br`, `cr`) at a token boundary with matching `#` delimiters.
         let ident_before = i > 0 && is_ident_byte(bytes[i - 1]);
         let raw_prefix = match b {
             b'r' if !ident_before => Some(1),
@@ -460,10 +451,10 @@ fn strip_comments(text: &str) -> String {
             i = end;
             continue;
         }
-        // A char literal (`'/'`, `'\''`), not a lifetime (`'a`).
+        // Char literal (`'/'`, `'\''`), not a lifetime (`'a`).
         if b == b'\'' {
             let len = if at(i + 1) == b'\\' {
-                // The escaped character at i + 2 is never the closing quote (`'\''`).
+                // Escaped byte at i + 2 cannot be the closing quote.
                 (i + 3..bytes.len().min(i + 12))
                     .find(|&j| bytes[j] == b'\'')
                     .map(|j| j + 1 - i)
@@ -554,8 +545,7 @@ fn main() {
     scan_source_dir(&manifest_dir.join("src"));
 }
 
-/// Regression cases for the gate, compiled by `tests/crypto_gate.rs` (a build script has no test
-/// target).
+// Regression tests compiled by `tests/crypto_gate.rs` (build scripts have no test target).
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,7 +615,6 @@ x = ["blake3"]
         );
     }
 
-    /// Both build scripts are one gate, and it holds on this tree (dev-dependencies included).
     #[test]
     fn the_gate_passes_on_this_tree_and_both_copies_match() {
         assert_eq!(
