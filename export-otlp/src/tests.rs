@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The sink's own suite: the OTLP encoding (checked against the OpenTelemetry project's generated
-//! types) and the URL credential helpers. What each delivery answers and logs, and what the settings
-//! refuse, is `otlp_tests.rs`; the conformance runner drives the built plugin with
-//! `testing/conformance/cases.toml` (and `busbar-export-otlp-plugin`'s `tests/wire_golden.rs`).
+//! Unit tests for OTLP protobuf encoding (verified against `opentelemetry-proto`) and URL credentials.
 
 use super::*;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -14,12 +11,10 @@ use opentelemetry_proto::tonic::trace::v1::{span::SpanKind, ResourceSpans, Scope
 use prost::Message as _;
 use serde_json::json;
 
-/// The suite's view of the percent-decoder, over text.
 fn percent_decode(s: &str) -> Vec<u8> {
     userinfo::percent_decode(s.as_bytes()).to_vec()
 }
 
-/// The Basic value of a split, as plain text.
 fn authorization(split: (String, Option<SecureVec>)) -> (String, Option<String>) {
     (
         split.0,
@@ -27,20 +22,16 @@ fn authorization(split: (String, Option<SecureVec>)) -> (String, Option<String>)
     )
 }
 
-/// Standard base64 (RFC 4648 §4, `=`-padded) through the `base64` crate: the suite's independent
-/// check of the Basic credential the SDK encodes.
 pub(crate) fn base64(input: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(input)
 }
 
-/// The parts an endpoint cuts from foreign text for `url`, as `Endpoint::of` asks for them.
 fn secret_parts(url: &str) -> Vec<SecureVec> {
     let (clean, authorization) = split_credentials(url);
     super::secret_parts(url, &clean, authorization.as_deref())
 }
 
-/// A delivered batch as the host writes it: one generic `TEXT` record per line, the body exactly the line.
 pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut batch = Vec::new();
     for line in lines {
@@ -57,8 +48,6 @@ pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> 
     batch
 }
 
-/// The request the sink's one pipeline ([`otlp::batch_body`]) builds for `records`, each its own
-/// record, as the host hands a `traces` batch.
 fn export_request<'a>(records: impl IntoIterator<Item = &'a serde_json::Value>) -> Option<Vec<u8>> {
     let lines: Vec<String> = records.into_iter().map(ToString::to_string).collect();
     let batch = self::records(lines.iter().map(String::as_bytes));
@@ -68,7 +57,6 @@ fn export_request<'a>(records: impl IntoIterator<Item = &'a serde_json::Value>) 
         .map(|body| body.to_vec())
 }
 
-/// Whether the sink takes `record` as a span (it has a usable span identity).
 fn is_span(record: &serde_json::Value) -> bool {
     export_request([record]).is_some()
 }
@@ -97,7 +85,6 @@ fn kv(key: &str, value: &str) -> KeyValue {
     }
 }
 
-/// The request the publisher's types say one span is.
 fn expected(span: Span) -> ExportTraceServiceRequest {
     ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans {
@@ -118,16 +105,13 @@ fn expected(span: Span) -> ExportTraceServiceRequest {
     }
 }
 
-/// Decode `bytes` with the OpenTelemetry project's own types, and require that re-encoding the
-/// decoded message reproduces them BYTE FOR BYTE — so the encoding is the proto's canonical one,
-/// not merely one a lenient decoder accepts.
+// Decode with opentelemetry-proto and require byte-for-byte round-trip equality (canonical encoding).
 fn decoded(bytes: &[u8]) -> ExportTraceServiceRequest {
     let request = ExportTraceServiceRequest::decode(bytes).expect("an OTLP request");
     assert_eq!(request.encode_to_vec(), bytes, "the canonical encoding");
     request
 }
 
-/// A child span, every field the `traces` stream produces: each lands in its OTLP field.
 #[test]
 fn a_traces_record_is_one_otlp_span_every_field_in_its_place() {
     let record = json!({
@@ -161,8 +145,6 @@ fn a_traces_record_is_one_otlp_span_every_field_in_its_place() {
     assert_eq!(decoded(&bytes), expected(span));
 }
 
-/// A root span carries no parent and only the attributes it has; an empty attribute value is
-/// still the attribute (its `oneof` member is set).
 #[test]
 fn a_root_span_has_no_parent_and_only_its_own_attributes() {
     let record = json!({
@@ -205,8 +187,6 @@ fn custom_attribute_namespaces_preserve_standard_keys_and_colliding_values() {
     );
 }
 
-/// A qualified key repeated in a span's or an event's attribute list is sent once, its last value
-/// in its last place: OTLP attribute keys MUST be unique.
 #[test]
 fn a_repeated_qualified_key_is_one_attribute_with_its_last_value() {
     let list = json!([
@@ -226,12 +206,8 @@ fn a_repeated_qualified_key_is_one_attribute_with_its_last_value() {
     assert_eq!(span.events[0].dropped_attributes_count, 1);
 }
 
-/// The most `.original` suffixes the documented rule gives one escaped name; a later copy is not
-/// sent.
 const MAX_ORIGINAL_SUFFIXES: usize = 16;
 
-/// The names the documented rule gives `keys`, written out with no shortcut: every key is compared
-/// with every other.
 fn named_by_the_rule(keys: &[String]) -> Vec<String> {
     let hex = |key: &str| key.bytes().map(|b| format!("{b:02x}")).collect::<String>();
     let mut names = Vec::new();
@@ -267,10 +243,6 @@ fn named_by_the_rule(keys: &[String]) -> Vec<String> {
     names
 }
 
-/// Every attribute list is named as the rule names it: lists with no namesake and no namespaced
-/// key (the usual ones, where nothing is searched), keys that share their one-byte hash without
-/// being equal, repeated keys, keys whose `busbar.` and `busbar.original.` names are taken, and
-/// lists longer than the 256 hashes there are.
 #[test]
 fn every_attribute_is_named_as_the_rule_names_it() {
     let hash = |key: &str| {
@@ -436,8 +408,6 @@ fn a_record_without_a_span_identity_encodes_to_nothing() {
     }
 }
 
-/// A batch is ONE request: each record that is a span, in batch order; a record that is none adds
-/// nothing.
 #[test]
 fn a_batch_is_one_request_carrying_each_span_in_order() {
     let records = [
@@ -494,14 +464,8 @@ fn the_small_encoders_match_their_standards() {
     );
 }
 
-/// The credential split (moved with the exporter from busbar's composition root, K9e-2): whatever
-/// userinfo the endpoint carries — both halves, the password alone, the user alone, percent-encoded
-/// — leaves the URL and becomes `Authorization: Basic base64(user:pass)`; an endpoint with none is
-/// untouched and authenticates with nothing.
 #[test]
 fn every_shape_of_userinfo_leaves_the_url_for_a_basic_header() {
-    // Obviously synthetic userinfo, and each expected header built at runtime by the independent
-    // `base64` crate (itself pinned to RFC 4648 vectors below): no credential-shaped literal.
     let (user, pass) = ("test-only-user", "test-only-pass");
     let basic = |userinfo: String| Some(format!("Basic {}", base64(userinfo.as_bytes())));
     let cases = [
@@ -579,9 +543,6 @@ fn raw_http_authority_keeps_whitespace_after_the_last_separator() {
     }
 }
 
-/// A password with an unescaped `/`, `?` or `#` makes the url unparsable (the text before it reads as
-/// a port) and ends a first-delimiter "authority" inside the password: the userinfo cut must still
-/// remove the whole password from the log form, the dial target and the settings Debug.
 #[test]
 fn an_unescaped_delimiter_in_a_password_does_not_defeat_the_userinfo_cut() {
     for (url, secret) in [
@@ -634,7 +595,6 @@ fn an_unparsable_url_keeps_its_userinfo_out_of_lines_debug_and_the_target() {
     }
 }
 
-/// The `Span` the sink encodes `record` as, through the request it builds.
 fn span_of(record: &serde_json::Value) -> Option<Span> {
     let bytes = export_request([record])?;
     Some(decoded(&bytes).resource_spans[0].scope_spans[0].spans[0].clone())
@@ -717,8 +677,6 @@ fn projected_member_index_resets_between_lines_and_keeps_last_reserved_values() 
     assert_eq!(spans[1].attributes, [kv("busbar.x", "next")]);
 }
 
-/// A full span record's status: absent and `unset` are the empty status (code 0, no message); an
-/// error with no message is code ERROR with an empty message; an error's message is kept.
 #[test]
 fn a_full_span_records_status_is_empty_unless_it_is_an_error() {
     let status =
@@ -733,8 +691,6 @@ fn a_full_span_records_status_is_empty_unless_it_is_an_error() {
     assert_eq!((s.code, s.message.as_str()), (2, "boom"), "{s:?}");
 }
 
-/// Real ids are high-entropy: the 16 hex digits are the exact 8 big-endian bytes (the trace id
-/// after 8 zero bytes), on the projected path and the full span's.
 #[test]
 fn high_entropy_ids_encode_to_their_exact_bytes() {
     let tail = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18];
@@ -759,10 +715,6 @@ fn high_entropy_ids_encode_to_their_exact_bytes() {
     }
 }
 
-/// Projected-attribute edges: a JSON null is no attribute; an integer past `i64::MAX` (which no
-/// `int_value` holds) is its decimal digits as a `string_value`, as 1.5.5 wrote a `u64` field,
-/// never a wrapped negative `int_value`, on the projected path and the full span's; a `start` near
-/// `u64::MAX` saturates instead of overflowing. RED before: `op` was `int_value` -1.
 #[test]
 fn projected_attribute_and_time_edges() {
     let record = json!({
@@ -802,8 +754,6 @@ fn projected_attribute_and_time_edges() {
     );
 }
 
-/// The `span` member wins: malformed ids in it are no span even beside valid projected ids; with
-/// both valid, the span member's name is the span's.
 #[test]
 fn the_span_member_wins_over_projected_fields() {
     let bad = json!({
@@ -868,8 +818,6 @@ fn log_target_masks_a_credential_in_its_fall_through_branches() {
     assert!(!shown.contains(KEY), "{shown}");
 }
 
-/// A parsed url's nondefault path is `/***` and its query `?***`: a collector key may ride in
-/// either. `/` and OTLP's own `/v1/traces` are shown as they are.
 #[test]
 fn log_target_masks_a_parsed_urls_path_and_query() {
     const KEY: &str = "CANARYpath3";
@@ -900,8 +848,6 @@ fn log_target_masks_a_parsed_urls_path_and_query() {
     }
 }
 
-/// A hostless url that parses (`user:secret`, no `@`) names its first word as a scheme, and that
-/// word may be the credential's front: a line shows it no more than an unparsed url's.
 #[test]
 fn a_hostless_urls_scheme_word_stays_out_of_lines() {
     for text in ["admin:CANARYhostless", "admin:CANARYhostless/v1/traces"] {
@@ -953,7 +899,6 @@ fn identity_validation_preserves_uppercase_ids_and_omits_invalid_parents() {
     }
 }
 
-/// The neutral JSON marker restores non-finite doubles on every typed attribute path.
 #[test]
 fn nonfinite_markers_decode_as_otlp_doubles() {
     for (marker, expected) in [
@@ -1007,7 +952,6 @@ fn nonfinite_markers_decode_as_otlp_doubles() {
     }
 }
 
-/// Only exact markers are special: strings and marker-like objects keep their old types.
 #[test]
 fn nonfinite_marker_collisions_remain_text() {
     for value in [
@@ -1061,8 +1005,6 @@ fn nonfinite_marker_support_preserves_finite_numbers() {
     }
 }
 
-/// The URL standard gives a userinfo no place beside an empty host or under `file:`, so such a url
-/// does not parse: its userinfo is cut as an unparsed url's is, and no `Authorization` is made.
 #[test]
 fn a_userinfo_beside_no_host_or_under_file_is_cut_as_unparsed() {
     for (text, clean) in [
@@ -1270,9 +1212,6 @@ fn otlp_gate_uses_its_staged_tool_directory_without_controller_capabilities() {
     );
 }
 
-/// export-otlp PRODUCES busbar-semconv: its gate judges its spans against the registry in the commit under
-/// test (the exact bytes `publish semconv` publishes from it, held to busbar-semconv.pin), never a published
-/// copy. An off-pin or missing file is refused.
 #[test]
 fn weaver_gating_registry_is_the_in_tree_published_source() {
     use crate::weaver_rig::busbar_registry_from;
@@ -1308,7 +1247,6 @@ fn weaver_gating_registry_is_the_in_tree_published_source() {
     );
     let _ = std::fs::remove_dir_all(&work);
 
-    // An edited registry file without a new pinned version is refused.
     let edited = scratch("edited-source");
     std::fs::copy(tree.join("manifest.yaml"), edited.join("manifest.yaml")).unwrap();
     std::fs::write(edited.join("busbar.yaml"), b"groups: []\n").unwrap();
@@ -1317,7 +1255,6 @@ fn weaver_gating_registry_is_the_in_tree_published_source() {
     assert!(error.contains("checksum"), "{error}");
     let _ = std::fs::remove_dir_all(&work);
 
-    // A missing file is refused, never filled from elsewhere.
     std::fs::remove_file(edited.join("busbar.yaml")).unwrap();
     let work = scratch("missing");
     let error = busbar_registry_from(&work, &edited).unwrap_err();
@@ -1505,9 +1442,6 @@ fn malformed_key_value_entries_and_null_qualified_collision_are_handled() {
     );
 }
 
-/// A bare key repeated thousands of times in one list sends its first copies only: the escaped
-/// names stop at the suffix cap, so the request grows linearly with the record, not with the
-/// square of the repeat count.
 #[test]
 fn a_bare_key_repeated_many_times_does_not_grow_the_request_quadratically() {
     let attrs: Vec<serde_json::Value> = (0..2_000)
@@ -1515,7 +1449,6 @@ fn a_bare_key_repeated_many_times_does_not_grow_the_request_quadratically() {
         .collect();
     let bytes = export_request([&full(json!({ "attributes": attrs }))]).expect("a span");
     let span = &decoded(&bytes).resource_spans[0].scope_spans[0].spans[0];
-    // `busbar.pool`, then the escaped name with no suffix up to the capped number of suffixes.
     assert_eq!(span.attributes.len(), 2 + MAX_ORIGINAL_SUFFIXES);
     assert_eq!(span.dropped_attributes_count, 1_982);
     assert_eq!(span.attributes[0].key, "busbar.pool");

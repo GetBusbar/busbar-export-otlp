@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Behavioral tests for command.sh, the suite's bounded-command helper; no collector, Docker
-//! daemon or compiler is involved. Compiled into busbar-export-otlp's test target.
+//! Behavioral tests for `command.sh` timeout and process-group cleanup.
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
@@ -9,10 +8,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Room for a loaded runner to start the nested fixture shell before the helper's deadline.
 const COMMAND_SECONDS: &str = "3";
 const TEST_WAIT_SECONDS: &str = "10";
-/// The fixture's finite sleep cleans up after a regressed helper.
 const FIXTURE_FAILSAFE_SECONDS: u32 = 20;
 const TIMEOUT_EXIT: i32 = 124;
 const UNAVAILABLE_EXIT: i32 = 127;
@@ -26,7 +23,7 @@ fn helper() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testing/otlp-conformance/command.sh")
 }
 
-/// A fixture whose child inherits stdout: output cannot reach EOF while the child lives.
+// Child inherits stdout so EOF blocks until the process group terminates.
 fn group_fixture() -> String {
     format!("sleep {FIXTURE_FAILSAFE_SECONDS} & echo '{READY}'; sleep {FIXTURE_FAILSAFE_SECONDS}")
 }
@@ -146,8 +143,7 @@ fn term_finishes_the_owned_group_and_reaps_the_command() {
     }
     let (line, pipe) = ready.expect("fixture must announce readiness within the test deadline");
     reader.join().expect("readiness reader");
-    // Keep the original stdout pipe attached while waiting: descendants retaining it must
-    // prevent completion, just as communicate() did in the original regression.
+    // Keep stdout attached so descendants holding it open block completion.
     helper.stdout = Some(pipe.into_inner());
     assert_eq!(line.trim(), READY);
     let sent = Command::new("kill")
@@ -185,7 +181,6 @@ fn verdict_strings_preserve_controls_unicode_and_non_utf8_reason_bytes() {
 
 #[test]
 fn a_child_ignoring_term_is_killed_after_its_leader_exits() {
-    // The child inherits ignored TERM and the output pipe from its first instruction.
     let program = format!(
         "trap '' TERM; sleep {FIXTURE_FAILSAFE_SECONDS} & echo '{READY}'; exit {FIXTURE_EXIT}"
     );

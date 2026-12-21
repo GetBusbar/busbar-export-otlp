@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Wiping custody goes through the one busbar facade a plugin names (IF §15 rule 1a): the ABI's
-//! `busbar_plugin_sdk::secure::SecureVec`. The crate declares no wiping crate of its own and its
-//! sources call no wiping primitive besides that owner.
+//! Enforces that wiping custody uses `busbar_plugin_sdk::secure::SecureVec` with no direct `zeroize` dependency.
 
 use std::path::{Path, PathBuf};
 
