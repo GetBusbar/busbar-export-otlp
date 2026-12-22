@@ -17,6 +17,7 @@ use busbar_plugin_sdk::typed::{
     Fetched, NeedErr, Plugin, TrustHandle,
 };
 
+use crate::userinfo::CUT;
 use crate::{
     log_target, proto, scrub, secret_parts, split_credentials, OtlpSettings, CONTENT_TYPE,
 };
@@ -70,7 +71,8 @@ pub(crate) struct Endpoint {
     pub(crate) shown: String,
     pub(crate) collector: String,
     authorization: Option<SecureVec>,
-    pub(crate) secrets: Vec<SecureVec>,
+    // None when a redaction needle could not be allocated; `open` refuses such an endpoint.
+    pub(crate) secrets: Option<Vec<SecureVec>>,
 }
 
 impl Drop for Endpoint {
@@ -198,7 +200,7 @@ impl Otlp {
         now_s: impl FnOnce() -> u64,
     ) -> Settled {
         let shown = self.endpoint.shown.as_str();
-        let secrets = self.endpoint.secrets.as_slice();
+        let secrets = self.endpoint.secrets.as_deref();
         let mut transition_note = None;
         match &result {
             Err(error @ NeedErr::Denied) => {
@@ -306,7 +308,7 @@ fn retry_after(reply: &Fetched, now_s: impl FnOnce() -> u64) -> Option<u64> {
     (now_s != 0).then_some(date_s.saturating_sub(now_s))
 }
 
-fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched) -> Option<Note> {
+fn partial_success(shown: &str, secrets: Option<&[SecureVec]>, reply: Fetched) -> Option<Note> {
     let partial = match proto::collector_response(reply.body) {
         Ok(partial) => partial,
         Err(decode) => {
@@ -326,7 +328,8 @@ fn partial_success(shown: &str, secrets: &[SecureVec], reply: Fetched) -> Option
             crate::userinfo::text(&lossy)
         }
     };
-    let message = scrub(message, secrets);
+    // Without the full inventory nothing shows the message is clean, so none of it is logged.
+    let message = secrets.map_or(Cow::Borrowed(CUT), |secrets| scrub(message, secrets));
     let message = capped(&message);
     Some(crate::cold::partial_note(shown, rejected_spans, &message))
 }
@@ -423,7 +426,10 @@ const USERINFO_REFUSED: &str =
      as written (RFC 7617: no colon in the username, no ASCII control characters, UTF-8 text); \
      percent-encode it correctly or remove it";
 
-// Fail closed if Endpoint::of dropped configured userinfo after validation.
+const INVENTORY_REFUSED: &str =
+    "settings: the secret parts of url could not be held for log redaction (allocation failed)";
+
+// Fail closed if Endpoint::of dropped configured userinfo or a redaction needle after validation.
 fn check_endpoint_authorization(url: &str, endpoint: &Endpoint) -> Result<(), Fail> {
     if endpoint.authorization.is_none()
         && crate::parsed_url(url).is_ok_and(|parsed| {
@@ -433,6 +439,9 @@ fn check_endpoint_authorization(url: &str, endpoint: &Endpoint) -> Result<(), Fa
         })
     {
         return Err(Fail::refused_because(refused::R_CONFIG, USERINFO_REFUSED));
+    }
+    if endpoint.secrets.is_none() {
+        return Err(Fail::refused_because(refused::R_CONFIG, INVENTORY_REFUSED));
     }
     Ok(())
 }

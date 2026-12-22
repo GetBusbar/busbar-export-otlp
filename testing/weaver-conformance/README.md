@@ -21,7 +21,11 @@ never a fetched published copy, which would be circular before the first publica
 an edit. The published manifest declares the official registry by schema URL
 `https://opentelemetry.io/schemas/1.45.0` at the absolute, commit-pinned upstream archive
 `https://github.com/open-telemetry/semantic-conventions/archive/fb30ca17193b551473b1f43c315482918ab6987c.tar.gz[model]`
-(no relative paths): Weaver fetches it itself, so the gating run needs HTTPS egress to github.com.
+(no relative paths). The rig prepares that registry itself before the first Weaver run: outside
+protected CI it downloads the same commit's archive and verifies its SHA-256, under protected CI it
+takes the controller's staged model directory. In the verified work copy only, it then rewrites the
+manifest's `registry_path` to that local directory, so the control, negative and gating runs read
+those bytes and Weaver downloads nothing. A mismatch or a missing staged registry fails the gate.
 A changed registry file is a new version (the pin test refuses a source that differs from its pin),
 never a republication; publishing an existing version with other bytes fails.
 
@@ -31,7 +35,9 @@ evidence, never in passed/total. A diagnostic run that cannot complete is record
 unavailable (its `error`) and never changes the gating verdict. The gating verdict passes only with
 exit code zero, zero violation advice and zero violating entities; a report whose advice and entity
 statistics disagree is refused.
-Both archives are pinned by SHA-256; the registry also names its exact commit.
+The rig verifies the Weaver and semantic-conventions archives it downloads against pinned SHA-256
+digests; the registry also names its exact commit. `assessment.json` records the registry digest only
+when the rig verified the archive, and `controller-staged` otherwise.
 
 The positive control is the registry's `service.name` string. The negative control
 changes only its type to integer and must produce the official `type_mismatch`

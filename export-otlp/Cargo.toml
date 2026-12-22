@@ -14,7 +14,7 @@ publish.workspace = true
 crate-type = ["rlib"]
 
 [dependencies]
-# The ONE busbar crate a plugin names (IF §15 rule 1a): the MIN-3 plugin interface. Pinned by git rev in `.busbar-ref`.
+# The ONE busbar crate a plugin names (IF §15 rule 1a): the MIN-3 plugin interface. Pinned by the tag in `.busbar-ref`, commit locked in Cargo.lock.
 busbar-plugin-sdk = { workspace = true }
 # The settings shape; the JSON codec is sonic-rs (AGREED 223), never serde_json (IF §15 rule 4c).
 serde = { workspace = true }

@@ -245,10 +245,15 @@ fn parse_lock_graph(lock: &str) -> BTreeMap<String, BTreeSet<String>> {
     graph
 }
 
+fn unreadable(path: &Path, error: &std::io::Error) -> ! {
+    panic!(
+        "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: read {}: {error}",
+        path.display()
+    )
+}
+
 fn check_lock_bfs(pkg_name: &str, direct_deps: &[String], lock_path: &Path) {
-    let Ok(lock_text) = fs::read_to_string(lock_path) else {
-        return;
-    };
+    let lock_text = fs::read_to_string(lock_path).unwrap_or_else(|e| unreadable(lock_path, &e));
     let graph = parse_lock_graph(&lock_text);
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<Vec<String>> = VecDeque::new();
@@ -283,12 +288,9 @@ fn check_lock_bfs(pkg_name: &str, direct_deps: &[String], lock_path: &Path) {
 }
 
 fn scan_source_dir(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| unreadable(dir, &e));
     let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
+        .map(|entry| entry.unwrap_or_else(|e| unreadable(dir, &e)).path())
         .collect();
     paths.sort();
     for path in paths {
@@ -310,65 +312,84 @@ fn scan_source_dir(dir: &Path) {
 }
 
 fn scan_source_file(path: &Path) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
-    };
-    let code = strip_comments(&text);
-    let mut pending_cfg_test = false;
-    let mut test_brace_depth: usize = 0;
+    let text = fs::read_to_string(path).unwrap_or_else(|e| unreadable(path, &e));
+    if let Some((line, hit)) = scan_source_text(&text) {
+        panic!(
+            "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: banned crypto reference '{}' at {}:{}",
+            hit,
+            path.display(),
+            line
+        );
+    }
+}
 
-    for (idx, code_line) in code.lines().enumerate() {
-        let trimmed = code_line.trim();
-        if trimmed.is_empty() {
-            continue;
+// Position inside a `#[cfg(test)]` item at the end of a line.
+#[derive(Clone, Copy)]
+enum Skip {
+    Nothing,
+    // Before any body, with this many unclosed `(` and `[`.
+    Item(usize),
+    // Inside a body, with this many unclosed `{`.
+    Body(usize),
+}
+
+// Line number and name of the first banned crate named outside `#[cfg(test)]` items.
+fn scan_source_text(text: &str) -> Option<(usize, String)> {
+    let code = strip_comments(text);
+    let mut production = String::with_capacity(code.len());
+    let mut skip = Skip::Nothing;
+    for line in code.lines() {
+        let trimmed = line.trim();
+        let skipped = match skip {
+            Skip::Body(braces) => Some(skip_body_line(braces, trimmed)),
+            Skip::Item(groups) => skip_item_line(groups, trimmed),
+            Skip::Nothing => trimmed
+                .strip_prefix("#[cfg(test)]")
+                .and_then(|rest| skip_item_line(0, rest)),
+        };
+        skip = skipped.unwrap_or(Skip::Nothing);
+        if skipped.is_none() {
+            production.push_str(line);
         }
-        if test_brace_depth > 0 {
-            for ch in trimmed.chars() {
-                if ch == '{' {
-                    test_brace_depth += 1;
-                } else if ch == '}' {
-                    test_brace_depth = test_brace_depth.saturating_sub(1);
-                }
-            }
-            continue;
+        production.push('\n');
+    }
+    let hit = find_banned_reference(&production)?;
+    let offset = hit.as_ptr() as usize - production.as_ptr() as usize;
+    let line = production[..offset].matches('\n').count() + 1;
+    Some((line, hit.to_owned()))
+}
+
+// None when the line closes the group around the item, so the line is production code. An item
+// that seems to end early only exposes more code to the scan.
+fn skip_item_line(mut groups: usize, line: &str) -> Option<Skip> {
+    for (at, ch) in line.char_indices() {
+        match ch {
+            '(' | '[' => groups += 1,
+            ')' | ']' => groups = groups.checked_sub(1)?,
+            '{' => return Some(skip_body_line(0, &line[at..])),
+            '}' => return None,
+            _ => {}
         }
-        if let Some(rest) = trimmed.strip_prefix("#[cfg(test)]") {
-            let r = rest.trim();
-            if r.contains('{') {
-                let opens = r.chars().filter(|&c| c == '{').count();
-                let closes = r.chars().filter(|&c| c == '}').count();
-                test_brace_depth = opens.saturating_sub(closes);
-                pending_cfg_test = false;
-            } else {
-                pending_cfg_test = !r.ends_with(';');
-            }
-            continue;
+    }
+    if line.ends_with(';') || (groups == 0 && line.ends_with(',')) {
+        Some(Skip::Nothing)
+    } else {
+        Some(Skip::Item(groups))
+    }
+}
+
+fn skip_body_line(mut braces: usize, line: &str) -> Skip {
+    for ch in line.chars() {
+        match ch {
+            '{' => braces += 1,
+            '}' => braces = braces.saturating_sub(1),
+            _ => {}
         }
-        if pending_cfg_test {
-            if trimmed.starts_with("#[") {
-                continue;
-            }
-            if trimmed.contains('{') {
-                let opens = trimmed.chars().filter(|&c| c == '{').count();
-                let closes = trimmed.chars().filter(|&c| c == '}').count();
-                test_brace_depth = opens.saturating_sub(closes);
-                pending_cfg_test = false;
-                continue;
-            }
-            if trimmed.ends_with(';') {
-                pending_cfg_test = false;
-                continue;
-            }
-            continue;
-        }
-        if let Some(hit) = find_banned_reference(trimmed) {
-            panic!(
-                "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: banned crypto reference '{}' at {}:{}",
-                hit,
-                path.display(),
-                idx + 1
-            );
-        }
+    }
+    if braces == 0 {
+        Skip::Nothing
+    } else {
+        Skip::Body(braces)
     }
 }
 
@@ -478,41 +499,70 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn find_banned_reference(line: &str) -> Option<&str> {
-    if let Some(after) = line.strip_prefix("extern crate ") {
-        let name = after
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or("");
-        if is_banned_ident(name) {
+// First banned crate named by a path (`ring::x`), a `use` root or an `extern crate`.
+fn find_banned_reference(code: &str) -> Option<&str> {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let ident = &code[start..i];
+        let rest = code[i..].trim_start();
+        let named = match ident {
+            "use" => banned_use_root(rest),
+            "extern" => rest.strip_prefix("crate").and_then(leading_ident),
+            _ if rest.starts_with("::") => Some(ident),
+            _ => None,
+        };
+        if let Some(name) = named.filter(|name| is_banned_ident(name)) {
             return Some(name);
         }
     }
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && is_ident_byte(bytes[i]) {
-                i += 1;
+    None
+}
+
+// First banned root of the `use` tree at the start of `code`; deeper segments are not crate names.
+fn banned_use_root(code: &str) -> Option<&str> {
+    let tree = code.trim_start();
+    let tree = tree.strip_prefix("::").unwrap_or(tree).trim_start();
+    let Some(group) = tree.strip_prefix('{') else {
+        return leading_ident(tree).filter(|root| is_banned_ident(root));
+    };
+    let mut depth = 0usize;
+    let mut entry = 0;
+    for (at, ch) in group.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            ',' | '}' if depth == 0 => {
+                if let Some(root) = banned_use_root(&group[entry..at]) {
+                    return Some(root);
+                }
+                if ch == '}' {
+                    return None;
+                }
+                entry = at + 1;
             }
-            let ident = &line[start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j + 1 < bytes.len()
-                && bytes[j] == b':'
-                && bytes[j + 1] == b':'
-                && is_banned_ident(ident)
-            {
-                return Some(ident);
-            }
-        } else {
-            i += 1;
+            _ => {}
         }
     }
     None
+}
+
+fn leading_ident(code: &str) -> Option<&str> {
+    let code = code.trim_start();
+    let code = code.strip_prefix("r#").unwrap_or(code);
+    let end = code
+        .bytes()
+        .position(|b| !is_ident_byte(b))
+        .unwrap_or(code.len());
+    (end > 0).then(|| &code[..end])
 }
 
 fn main() {
@@ -537,10 +587,14 @@ fn main() {
         }
     }
 
-    if let Some(lock_path) = find_lockfile(&manifest_dir) {
-        println!("cargo::rerun-if-changed={}", lock_path.display());
-        check_lock_bfs(&pkg_name, &direct_deps, &lock_path);
-    }
+    let lock_path = find_lockfile(&manifest_dir).unwrap_or_else(|| {
+        panic!(
+            "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: the transitive check needs a Cargo.lock in {} or above it",
+            manifest_dir.display()
+        )
+    });
+    println!("cargo::rerun-if-changed={}", lock_path.display());
+    check_lock_bfs(&pkg_name, &direct_deps, &lock_path);
 
     scan_source_dir(&manifest_dir.join("src"));
 }
@@ -684,6 +738,26 @@ x = ["blake3"]
                 refused.contains("'ring'") && refused.ends_with(&format!(":{line}")),
                 "{tag}: {refused:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_cfg_test_body_is_still_skipped() {
+        for (tag, text) in [
+            (
+                "module",
+                "#[cfg(test)]\nmod t {\nfn f() { ring::x(); }\n}\nfn send() {}",
+            ),
+            (
+                "module-line",
+                "#[cfg(test)] mod t { fn f() { ring::x(); } }\nfn send() {}",
+            ),
+            (
+                "function",
+                "#[cfg(test)]\n#[inline]\nfn f(\na: u32,\nb: u32,\n) {\nring::x();\n}",
+            ),
+        ] {
+            assert_eq!(scan_refusal(tag, text), None, "{tag}");
         }
     }
 

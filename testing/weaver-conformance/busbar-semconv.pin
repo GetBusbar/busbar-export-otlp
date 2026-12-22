@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # busbar-semconv (origin ours): the published version and the sha256 of every published file, in
-# publication order. The gating Weaver run resolves the registry by this version and these digests from
-# the generic package busbar-semconv/<version>, never from the working tree. Tab-separated.
+# publication order. The gating Weaver run copies the in-tree registry/ files of the commit under test
+# and checks each copy against these digests; it never uses a fetched published copy. Tab-separated.
 version	1.6.0
 manifest.yaml	7dcf6f252c09a1faa52edd738c2930aed599fb56e46029feb46355d595278b0d
 busbar.yaml	cf942a2dbcb5672a9b1014addad142b4e4c62973a881467fd989231e602b548a
