@@ -2,7 +2,8 @@
 #
 # RENDERED by `busbar-release plugin heal`, in part: the busbar-plugin-sdk row and the block between the BEGIN
 # and END RENDERED markers in [patch.crates-io]. The row names the engine on the forge at the `.busbar-ref`
-# revision: by that commit (rev, the default) or, with `heal --sdk-tag`, by its sdk-v tag; version = the sdk's
+# revision: by commit (rev, the default), by the `engine-green` tag when `.busbar-ref` holds that name (the
+# exact commit is then the one Cargo.lock records) or, with `heal --sdk-tag`, by its sdk-v tag; version = the sdk's
 # version there. The block is core's root [patch.crates-io] at that revision, the rows this Cargo.lock reaches,
 # only while the sdk's json or memio feature is on (a patch applies only at the consuming root). Heal rewrites
 # both, so a hand edit is overwritten. Everything else in this file is this repository's own.
@@ -60,7 +61,7 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "4c14fdd616a597cfb607fb93d5a5214b32b0583c", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "78b746973103cad7b7053e82772a7e88e3cc7776", version = "=1.6.0-rc.2" }
 # The plugin test facade (SDK safe test host): dev-dependency only (IF §15 rule 1b).
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"

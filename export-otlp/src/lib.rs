@@ -116,8 +116,12 @@ pub(crate) fn log_target(url: &str) -> String {
 }
 
 // Collects credential-bearing URL parts (raw, percent/form-decoded, and Basic token) in wiping
-// storage, sorted longest-first for scrubbing collector replies.
-pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>) -> Vec<SecureVec> {
+// storage, sorted longest-first for scrubbing collector replies; None when a needle could not be allocated.
+pub(crate) fn secret_parts(
+    url: &str,
+    clean: &str,
+    authorization: Option<&[u8]>,
+) -> Option<Vec<SecureVec>> {
     let mut parts: Vec<SecureVec> = Vec::with_capacity(18);
     let mut form_values = Vec::new();
     parts.push(SecureVec::from(url.as_bytes()));
@@ -138,7 +142,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
             for value in query_values(q) {
                 parts.push(SecureVec::from(value.as_bytes()));
                 if value.contains('+') {
-                    form_values.extend(userinfo::form_text(value.as_bytes()));
+                    form_values.push(userinfo::form_text(value.as_bytes())?);
                 }
             }
         }
@@ -150,7 +154,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
         }
         parts.push(SecureVec::from(u.username().as_bytes()));
     }
-    let mut parts = userinfo::and_decoded(parts);
+    let mut parts = userinfo::and_decoded(parts)?;
     parts.extend(form_values);
     if let Some(value) = authorization {
         if let Some(token) = value.strip_prefix(userinfo::BASIC_PREFIX) {
@@ -165,7 +169,7 @@ pub(crate) fn secret_parts(url: &str, clean: &str, authorization: Option<&[u8]>)
             .then_with(|| a.as_slice().cmp(b.as_slice()))
     });
     parts.dedup_by(|a, b| a.as_slice() == b.as_slice());
-    parts
+    Some(parts)
 }
 
 // Splits query fields before decoding so percent-encoded separators stay data.

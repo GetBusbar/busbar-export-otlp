@@ -29,7 +29,7 @@ pub(crate) fn base64(input: &[u8]) -> String {
 
 fn secret_parts(url: &str) -> Vec<SecureVec> {
     let (clean, authorization) = split_credentials(url);
-    super::secret_parts(url, &clean, authorization.as_deref())
+    super::secret_parts(url, &clean, authorization.as_deref()).expect("a complete inventory")
 }
 
 pub(crate) fn records<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
@@ -1032,6 +1032,16 @@ fn credential_results_keep_the_shared_secure_owner() {
     let _: Vec<SecureVec> = secret_parts("https://owned:credential@host/");
     type Collected = Result<Option<(i64, prost::bytes::Bytes)>, prost::DecodeError>;
     let _: fn(SecureVec) -> Collected = proto::collector_response;
+}
+
+#[test]
+fn a_failed_decode_yields_no_redaction_inventory() {
+    let encoded = || vec![SecureVec::from("p%40ss".as_bytes())];
+    assert!(userinfo::and_decoded_with(encoded(), |_| None).is_none());
+    let parts = userinfo::and_decoded(encoded()).expect("a complete inventory");
+    assert_eq!(scrub("p@ss p%40ss", &parts), "*** ***");
+    let plain = vec![SecureVec::from("plain".as_bytes())];
+    assert!(userinfo::and_decoded_with(plain, |_| None).is_some());
 }
 
 #[test]

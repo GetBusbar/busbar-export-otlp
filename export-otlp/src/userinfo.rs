@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_plugin_sdk::secure::SecureVec;
 
-const CUT: &str = "***";
+pub(crate) const CUT: &str = "***";
 pub(crate) const BASIC_PREFIX: &[u8] = b"Basic ";
 
 // Infallible test wrapper around raw percent-decoding:
@@ -135,18 +135,25 @@ pub(crate) fn cut_userinfo(url: &str, with: &str) -> String {
     format!("{with}{}", &url[at + 1..])
 }
 
-// Appends percent-decoded variants so unescaped echoes are also scrubbed.
+// Appends percent-decoded variants so unescaped echoes are also scrubbed; None when one could not
+// be allocated, since a shorter list would leave that echo in place.
 #[must_use]
-pub(crate) fn and_decoded(mut parts: Vec<SecureVec>) -> Vec<SecureVec> {
+pub(crate) fn and_decoded(parts: Vec<SecureVec>) -> Option<Vec<SecureVec>> {
+    and_decoded_with(parts, |part| decode(part, false))
+}
+
+pub(crate) fn and_decoded_with(
+    mut parts: Vec<SecureVec>,
+    decode: impl Fn(&[u8]) -> Option<SecureVec>,
+) -> Option<Vec<SecureVec>> {
     let given = parts.len();
     for at in 0..given {
         if parts[at].contains(&b'%') {
-            if let Some(decoded) = decode(&parts[at], false) {
-                parts.push(lossy_text(&decoded));
-            }
+            let decoded = decode(&parts[at])?;
+            parts.push(lossy_text(&decoded));
         }
     }
-    parts
+    Some(parts)
 }
 
 pub(crate) fn text(bytes: &SecureVec) -> &str {

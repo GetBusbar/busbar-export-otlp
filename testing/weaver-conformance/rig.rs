@@ -654,6 +654,57 @@ pub(crate) fn busbar_registry_from(work: &Path, source: &Path) -> Res<(PathBuf, 
     Ok((directory, provenance))
 }
 
+#[derive(Debug)]
+struct GatingInputs {
+    registry: PathBuf,
+    official: PathBuf,
+    registries: Value,
+}
+
+// Prepares every registry a Weaver run reads. The official one is checksum-verified here (or staged
+// by the controller), and the work copy of busbar-semconv depends on that same local directory, so
+// no run fetches bytes this rig did not verify.
+fn gating_inputs(work: &Path, staged: Option<&Path>, fetch: Fetch<'_>) -> Res<GatingInputs> {
+    let official = diagnostic_registry(work, staged, fetch)?;
+    let (registry, mut busbar) = busbar_registry_from(work, &in_tree_registry())?;
+    localize_dependency(&registry.join("manifest.yaml"), &official)?;
+    busbar["work_copy"] = json!(
+        "verified against sha256, then manifest.yaml registry_path rewritten to the local \
+         semantic-conventions directory"
+    );
+    let mut upstream = json!({
+        "name": "semantic-conventions", "version": "1.45.0", "commit": REGISTRY_COMMIT,
+        "origin": "third-party", "modified": false,
+    });
+    if staged.is_some() {
+        upstream["gating_source"] = json!("controller-staged model directory");
+    } else {
+        upstream["gating_source"] = json!("upstream archive, verified against sha256 by this rig");
+        upstream["sha256"] = json!(REGISTRY_SHA);
+    }
+    Ok(GatingInputs {
+        registry,
+        official,
+        registries: json!([upstream, busbar]),
+    })
+}
+
+fn localize_dependency(manifest: &Path, official: &Path) -> Res<()> {
+    let text = fs::read_to_string(manifest).map_err(ctx(format!("read {}", manifest.display())))?;
+    let remote = format!(
+        "registry_path: https://github.com/open-telemetry/semantic-conventions/archive/{REGISTRY_COMMIT}.tar.gz[model]"
+    );
+    let Some((before, after)) = text.split_once(remote.as_str()) else {
+        return Err("busbar-semconv manifest does not name the pinned official registry".into());
+    };
+    let official = official
+        .to_str()
+        .ok_or("the official registry path is not UTF-8")?;
+    // A JSON string is a valid double-quoted YAML scalar.
+    let local = format!("{before}registry_path: {}{after}", json!(official));
+    fs::write(manifest, local).map_err(ctx(format!("write {}", manifest.display())))
+}
+
 fn any_value(value: &Value) -> Res<(Value, Option<String>)> {
     let map = match value {
         Value::Null => return Ok((Value::Null, None)),
@@ -1010,17 +1061,13 @@ fn assess(
 ) -> Res<(bool, String)> {
     let staged = std::env::var_os("CONFORMANCE_CAPABILITIES").map(|_| Path::new(STAGED));
     let tool = provision(work, staged, &fetch)?;
-    let (gating, provenance) = busbar_registry_from(work, &in_tree_registry())?;
+    let GatingInputs {
+        registry: gating,
+        official,
+        registries,
+    } = gating_inputs(work, staged, &fetch)?;
     let cwd = gating.parent().ok_or("the gating registry has no parent")?;
-    assessment.insert(
-        "registries".into(),
-        json!([
-            {"name": "semantic-conventions", "version": "1.45.0", "commit": REGISTRY_COMMIT,
-             "sha256": REGISTRY_SHA, "origin": "third-party", "modified": false,
-             "gating_source": format!("https://github.com/open-telemetry/semantic-conventions/archive/{REGISTRY_COMMIT}.tar.gz[model], fetched by Weaver from the busbar-semconv manifest")},
-            provenance,
-        ]),
-    );
+    assessment.insert("registries".into(), registries);
     let control = vec![
         json!({"attribute": {"name": "service.name", "value": "busbar-control", "type": "string"}}),
     ];
@@ -1059,16 +1106,14 @@ fn assess(
     let run = evaluate(&tool, &gating, cwd, "gating", &sample, evidence)?;
     assessment.insert("gating".into(), run.clone());
     assessment.insert("gating_origin".into(), json!("third-party"));
-    let diagnostic = diagnostic_registry(work, staged, &fetch).and_then(|official| {
-        evaluate(
-            &tool,
-            &official,
-            cwd,
-            "diagnostic-base-only",
-            &sample,
-            evidence,
-        )
-    });
+    let diagnostic = evaluate(
+        &tool,
+        &official,
+        cwd,
+        "diagnostic-base-only",
+        &sample,
+        evidence,
+    );
     Ok(finish_assessment(assessment, count, &run, diagnostic))
 }
 
@@ -1611,6 +1656,28 @@ fn the_busbar_registry_pin_names_a_version_and_every_published_file() {
 }
 
 #[test]
+fn the_pin_states_the_registry_source_the_gating_run_reads() {
+    assert!(!BUSBAR_SEMCONV_PIN.contains("never from the working tree"));
+    assert!(!BUSBAR_SEMCONV_PIN.contains("resolves the registry by this version"));
+}
+
+#[test]
+fn the_official_registry_is_verified_before_the_first_weaver_run() {
+    let source = include_str!("rig.rs");
+    let (_, assess) = source.split_once("\nfn assess(").expect("the assessment");
+    let (assess, _) = assess.split_once("\n}\n").expect("its end");
+    let (_, runs) = assess.split_once("evaluate(").expect("a Weaver run");
+    assert!(
+        !runs.contains("diagnostic_registry("),
+        "Weaver runs before the official registry is verified"
+    );
+    assert!(
+        !assess.contains("fetched by Weaver"),
+        "the gating run reads bytes the rig never verified"
+    );
+}
+
+#[test]
 fn the_registry_source_is_exactly_what_its_pin_publishes() {
     let pin = parse_pin(BUSBAR_SEMCONV_PIN).unwrap();
     for (name, sha) in &pin.files {
@@ -1658,6 +1725,60 @@ fn the_gating_registry_is_the_pinned_in_tree_source_and_refuses_a_symlink() {
     let scratch = Scratch::new("linked");
     let error = busbar_registry_from(&scratch.0, &linked.0).unwrap_err();
     assert!(error.contains("not a regular file"), "{error}");
+}
+
+#[test]
+fn an_unverified_official_registry_fails_before_any_gating_input_exists() {
+    let scratch = Scratch::new("unverified");
+    let mismatch = |_: &str, _: &str, _: &Path| -> Res<()> {
+        Err("instrument archive checksum mismatch".into())
+    };
+    let error = gating_inputs(&scratch.0, None, &mismatch).unwrap_err();
+    assert_eq!(error, "instrument archive checksum mismatch");
+    assert!(!scratch.0.join("gating").exists());
+}
+
+#[test]
+fn the_gating_registry_depends_on_the_verified_official_directory() {
+    let scratch = Scratch::new("localized");
+    let member = format!("semantic-conventions-{REGISTRY_COMMIT}/model/manifest.yaml");
+    let fetched = |_: &str, sha: &str, target: &Path| -> Res<()> {
+        assert_eq!(sha, REGISTRY_SHA);
+        let member = member.as_bytes();
+        tar_gz(
+            target,
+            &[(member, tar::EntryType::Regular, 0o644, b"model", None)],
+        );
+        Ok(())
+    };
+    let inputs = gating_inputs(&scratch.0, None, &fetched).unwrap();
+    assert_eq!(
+        fs::read(inputs.official.join("manifest.yaml")).unwrap(),
+        b"model"
+    );
+    let manifest = fs::read_to_string(inputs.registry.join("manifest.yaml")).unwrap();
+    assert!(!manifest.contains("registry_path: https://"), "{manifest}");
+    let local = format!(
+        "    registry_path: {}\n",
+        json!(inputs.official.to_str().unwrap())
+    );
+    assert!(manifest.contains(&local), "{manifest}");
+    assert_eq!(inputs.registries[0]["sha256"], json!(REGISTRY_SHA));
+}
+
+#[test]
+fn staged_gating_inputs_need_no_network() {
+    let scratch = Scratch::new("staged-gating");
+    let staged = Scratch::new("staged-root");
+    let forbidden = |_: &str, _: &str, _: &Path| -> Res<()> { panic!("network forbidden") };
+    let error = gating_inputs(&scratch.0, Some(&staged.0), &forbidden).unwrap_err();
+    assert!(error.contains("pinned offline"), "{error}");
+    fs::create_dir(staged.0.join("registry")).unwrap();
+    let inputs = gating_inputs(&scratch.0, Some(&staged.0), &forbidden).unwrap();
+    assert_eq!(inputs.official, staged.0.join("registry"));
+    let manifest = fs::read_to_string(inputs.registry.join("manifest.yaml")).unwrap();
+    assert!(!manifest.contains("registry_path: https://"), "{manifest}");
+    assert!(inputs.registries[0].get("sha256").is_none());
 }
 
 #[test]
