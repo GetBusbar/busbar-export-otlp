@@ -18,6 +18,36 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn names_zeroize(manifest: &str) -> Vec<&str> {
+    manifest
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("zeroize"))
+        .collect()
+}
+
+#[test]
+fn every_spelling_of_a_zeroize_dependency_is_found() {
+    for manifest in [
+        "[dependencies]\nzeroize = \"1\"",
+        "[dependencies]\nzeroize.workspace = true",
+        "[dependencies.zeroize]\nversion = \"1\"",
+        "[target.'cfg(unix)'.dependencies.zeroize]\nversion = \"1\"",
+        "[dependencies]\n\"zeroize\" = \"1\"",
+        "[dependencies]\nwipe = { package = \"zeroize\", version = \"1\" }",
+        "[dependencies]\nwipe = { path = \"a#b\", package = \"zeroize\" }",
+    ] {
+        assert_eq!(names_zeroize(manifest).len(), 1, "{manifest}");
+    }
+    for manifest in [
+        "# zeroize = \"1\"",
+        "serde = \"1\" # not zeroize",
+        "[dependencies]\nserde = \"1\"",
+    ] {
+        assert!(names_zeroize(manifest).is_empty(), "{manifest}");
+    }
+}
+
 #[test]
 fn the_manifest_declares_no_wiping_crate_besides_the_abi() {
     let manifest =

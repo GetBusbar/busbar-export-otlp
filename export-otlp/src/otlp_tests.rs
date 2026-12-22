@@ -657,6 +657,48 @@ fn missing_endpoint_authorization_refuses_configured_userinfo_without_echoing_th
     }
 }
 
+// What `Endpoint::secrets` holds after a failed redaction-needle allocation, if it can say so.
+trait LostInventory: Sized {
+    fn lost() -> Option<Self>;
+}
+
+impl LostInventory for Vec<SecureVec> {
+    fn lost() -> Option<Self> {
+        None
+    }
+}
+
+impl LostInventory for Option<Vec<SecureVec>> {
+    fn lost() -> Option<Self> {
+        Some(None)
+    }
+}
+
+#[test]
+fn a_lost_redaction_inventory_refuses_the_open_without_echoing_the_url() {
+    for url in [
+        "https://sample-user:p%40ss@collector.invalid/v1/traces?token=sample-token",
+        "https://collector.invalid/v1/traces?token=sample%2Dtoken",
+    ] {
+        let mut endpoint = endpoint(url);
+        check_endpoint_authorization(url, &endpoint).expect("the inventory is complete");
+        endpoint.secrets = LostInventory::lost().expect("a lost needle is recorded, not dropped");
+        let fail =
+            check_endpoint_authorization(url, &endpoint).expect_err("a redaction needle is lost");
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        for secret in [
+            "sample-user",
+            "p%40ss",
+            "p@ss",
+            "sample-token",
+            "sample%2Dtoken",
+            "collector.invalid",
+        ] {
+            assert!(!fail.text().contains(secret), "{}", fail.text());
+        }
+    }
+}
+
 #[test]
 fn absent_and_empty_userinfo_need_no_endpoint_authorization() {
     for url in [

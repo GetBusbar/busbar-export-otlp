@@ -184,6 +184,48 @@ fn scan_dir(dir: &std::path::Path, found: &mut Vec<String>) {
 }
 
 #[test]
+fn a_renamed_sdk_root_is_reported() {
+    for src in [
+        "use busbar_plugin_sdk as sdk; fn f(_: sdk::records::X) {}",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::{secure::SecureVec, self as sdk};",
+        "extern crate busbar_plugin_sdk as sdk;",
+    ] {
+        assert!(!scan(src).is_empty(), "{src}");
+    }
+    for src in [
+        "use busbar_plugin_sdk::secure::SecureVec;",
+        "use busbar_plugin_sdk::secure::{self as custody};",
+        "use busbar_plugin_sdk::{self, secure::SecureVec as Custody};",
+    ] {
+        assert!(scan(src).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn raw_identifiers_and_raw_strings_do_not_hide_later_code() {
+    for src in [
+        "let r#type = 1;\nuse busbar_plugin_sdk::records::X;",
+        "let p = r\"\\\";\nuse busbar_plugin_sdk::records::X;",
+        "let p = br\"\\\";\nuse busbar_plugin_sdk::records::X;",
+        "let p = cr\"\\\";\nuse busbar_plugin_sdk::records::X;",
+        "let p = r#\"\"\\\"#;\nuse busbar_plugin_sdk::r#records::X;",
+    ] {
+        assert_eq!(
+            scan(src),
+            [(2, "busbar_plugin_sdk::records".to_owned())],
+            "{src}"
+        );
+    }
+    for src in [
+        "let p = r#\"\" busbar_plugin_sdk::records\"#;",
+        "let p = \"\\\" busbar_plugin_sdk::records \\\"\";",
+    ] {
+        assert!(scan(src).is_empty(), "{src}");
+    }
+}
+
+#[test]
 fn the_source_names_no_sdk_wire_path() {
     let mut found = Vec::new();
     for krate in [

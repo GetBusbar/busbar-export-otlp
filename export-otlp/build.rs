@@ -615,6 +615,149 @@ x = ["blake3"]
         );
     }
 
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = env::temp_dir().join(format!("crypto-gate-{tag}-{}", std::process::id()));
+            fs::create_dir(&dir).expect("a fresh scratch directory");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // The panic text of a gate step, or None when it let its input through.
+    fn refusal(step: impl FnOnce() + std::panic::UnwindSafe) -> Option<String> {
+        std::panic::catch_unwind(step)
+            .err()
+            .map(|panic| *panic.downcast::<String>().expect("a formatted panic"))
+    }
+
+    fn scan_refusal(tag: &str, text: &str) -> Option<String> {
+        let scratch = Scratch::new(tag);
+        let source = scratch.0.join("source.rs");
+        fs::write(&source, text).expect("a scratch source");
+        refusal(|| scan_source_file(&source))
+    }
+
+    #[test]
+    fn a_cfg_test_item_without_a_body_does_not_hide_later_production_code() {
+        for (tag, text, line) in [
+            (
+                "field",
+                "struct S {\n#[cfg(test)]\nhook: u32,\n}\nfn send() {\nring::digest::digest();\n}",
+                6,
+            ),
+            (
+                "field-impl",
+                "struct S {\n#[cfg(test)]\nhook: u32,\n}\nimpl S {\nfn f() { ring::x(); }\n}",
+                6,
+            ),
+            (
+                "last-field",
+                "struct S {\n#[cfg(test)]\nhook: u32\n}\nfn send() {\nring::x();\n}",
+                6,
+            ),
+            (
+                "same-line",
+                "struct S {\n#[cfg(test)] hook: u32,\n}\nfn send() {\nring::x();\n}",
+                5,
+            ),
+            (
+                "variant",
+                "enum E {\n#[cfg(test)]\nHook(\nu32,\n),\n}\nfn send() {\nring::x();\n}",
+                8,
+            ),
+            (
+                "arm",
+                "fn f(x: u8) {\nmatch x {\n#[cfg(test)]\n1 => hook(),\n_ => { ring::x(); }\n}\n}",
+                5,
+            ),
+        ] {
+            let refused = scan_refusal(tag, text).unwrap_or_default();
+            assert!(
+                refused.contains("'ring'") && refused.ends_with(&format!(":{line}")),
+                "{tag}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_banned_crate_is_found_without_a_following_path_separator() {
+        for code in [
+            "use ring as r;",
+            "use ring;",
+            "use {ring as r};",
+            "use {std::fmt, {ring as r}};",
+            "use ::ring as r;",
+            "use r#ring as r;",
+            "pub use ring as r;",
+            "pub(crate) use ring as r;",
+            "extern crate ring;",
+            "pub extern crate ring;",
+            "#[macro_use] extern crate ring;",
+        ] {
+            assert_eq!(find_banned_reference(code), Some("ring"), "{code}");
+        }
+        for code in [
+            "use crate::digest;",
+            "use foo::digest as d;",
+            "use {crate::digest, foo::{ring, digest as d}};",
+            "extern crate alloc;",
+            "fn f() -> impl Sized + use<'_> {",
+        ] {
+            assert_eq!(find_banned_reference(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_use_statement_split_over_lines_is_scanned_whole() {
+        let refused = scan_refusal("split-use", "use {\n    std::fmt,\n    ring as r,\n};\n");
+        assert!(
+            refused.is_some_and(|text| text.contains("'ring'")),
+            "a split alias import passed"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_input_fails_the_gate() {
+        let scratch = Scratch::new("unreadable");
+        let missing = scratch.0.join("missing");
+        let binary = scratch.0.join("binary");
+        fs::write(&binary, b"\xff\xfe").expect("a scratch file");
+        assert!(refusal(|| check_lock_bfs("p", &[], &missing)).is_some());
+        assert!(refusal(|| check_lock_bfs("p", &[], &binary)).is_some());
+        assert!(refusal(|| scan_source_file(&binary)).is_some());
+        assert!(refusal(|| scan_source_dir(&missing)).is_some());
+    }
+
+    // Runs the whole gate in a child test process whose manifest directory has no lockfile above it.
+    #[test]
+    fn a_missing_lockfile_fails_the_gate() {
+        let scratch = Scratch::new("no-lock");
+        assert_eq!(find_lockfile(&scratch.0), None);
+        fs::write(scratch.0.join("Cargo.toml"), "[package]\nname = \"p\"\n").expect("a manifest");
+        fs::create_dir(scratch.0.join("src")).expect("a source directory");
+        let run = std::process::Command::new(env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "gate::tests::the_gate_passes_on_this_tree_and_both_copies_match",
+            ])
+            .env("CARGO_MANIFEST_DIR", &scratch.0)
+            .output()
+            .expect("the child test process");
+        let output = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            !run.status.success() && output.contains("needs a Cargo.lock"),
+            "{output}"
+        );
+    }
+
     #[test]
     fn the_gate_passes_on_this_tree_and_both_copies_match() {
         assert_eq!(
