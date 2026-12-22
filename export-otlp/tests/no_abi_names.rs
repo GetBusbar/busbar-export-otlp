@@ -38,9 +38,19 @@ fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
     for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
-            walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        let (line, tok) = &toks[i];
+        if *tok != Tok::Word(ROOT.into()) {
+            continue;
+        }
+        match toks.get(i + 1) {
+            Some((_, Tok::Path)) => {
+                walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+            }
+            // A renamed root would hide every path spelled through the new name.
+            Some((_, Tok::Word(next))) if next == "as" => {
+                found.push((*line, format!("{ROOT} as")));
+            }
+            _ => {}
         }
     }
     found
@@ -54,6 +64,14 @@ fn walk_tree(
 ) -> usize {
     match toks.get(at) {
         Some((line, Tok::Word(seg))) => {
+            let renamed = seg == "self"
+                && prefix.len() == 1
+                && toks
+                    .get(at + 1)
+                    .is_some_and(|t| t.1 == Tok::Word("as".into()));
+            if renamed {
+                found.push((*line, format!("{ROOT}::self as")));
+            }
             prefix.push(seg.clone());
             if banned(&prefix[1..]) {
                 found.push((*line, prefix.join("::")));
@@ -101,7 +119,7 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('\n', _, _) => line += 1,
             ('/', Some('/'), _) => skip_to(&mut chars, &mut line, "\n"),
             ('/', Some('*'), _) => skip_to(&mut chars, &mut line, "*/"),
-            ('"', _, _) => skip_string(&mut chars, &mut line, 0),
+            ('"', _, _) => skip_string(&mut chars, &mut line),
             ('\'', Some('\\'), _) => skip_to(&mut chars, &mut line, "'"),
             ('\'', Some(_), Some('\'')) => {
                 chars.nth(1);
@@ -115,17 +133,24 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             (',', _, _) => out.push((line, Tok::Comma)),
             (c, _, _) if c.is_alphabetic() || c == '_' => {
                 let mut word = String::from(c);
-                while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
-                    word.push(c);
-                }
-                if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                push_ident(&mut chars, &mut word);
+                if matches!(word.as_str(), "r" | "br" | "cr") {
+                    let mut ahead = chars.clone();
                     let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                    while ahead.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    if ahead.next_if_eq(&'"').is_some() {
+                        chars = ahead;
+                        skip_raw_string(&mut chars, &mut line, hashes);
+                        continue;
+                    }
+                    if word == "r" && hashes == 1 {
+                        // A raw identifier names the same item as its plain spelling.
+                        chars.next();
+                        word.clear();
+                        push_ident(&mut chars, &mut word);
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -136,6 +161,12 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+fn push_ident(chars: &mut Chars<'_>, word: &mut String) {
+    while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
+        word.push(c);
+    }
+}
 
 fn skip_to(chars: &mut Chars<'_>, line: &mut usize, end: &str) {
     let mut tail = String::new();
@@ -150,12 +181,22 @@ fn skip_to(chars: &mut Chars<'_>, line: &mut usize, end: &str) {
     }
 }
 
-fn skip_string(chars: &mut Chars<'_>, line: &mut usize, hashes: usize) {
+fn skip_string(chars: &mut Chars<'_>, line: &mut usize) {
     while let Some(c) = chars.next() {
         match c {
-            '\\' if hashes == 0 => {
+            '\\' => {
                 chars.next();
             }
+            '\n' => *line += 1,
+            '"' => return,
+            _ => {}
+        }
+    }
+}
+
+fn skip_raw_string(chars: &mut Chars<'_>, line: &mut usize, hashes: usize) {
+    while let Some(c) = chars.next() {
+        match c {
             '\n' => *line += 1,
             '"' if (0..hashes).all(|_| chars.next_if_eq(&'#').is_some()) => return,
             _ => {}

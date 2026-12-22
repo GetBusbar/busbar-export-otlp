@@ -700,6 +700,17 @@ fn a_lost_redaction_inventory_refuses_the_open_without_echoing_the_url() {
 }
 
 #[test]
+fn a_collector_message_is_withheld_without_a_redaction_inventory() {
+    let mut otlp = admitted("https://u:SECRETpw@c.example/v1/traces");
+    otlp.endpoint.secrets = None;
+    let note = one_note(
+        &otlp,
+        fetched(200, partial_success_body(3, "too old SECRETpw")),
+    );
+    assert!(note.text.ends_with("this batch: \"***\""), "{}", note.text);
+}
+
+#[test]
 fn absent_and_empty_userinfo_need_no_endpoint_authorization() {
     for url in [
         "http://collector.invalid/v1/traces",

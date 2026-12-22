@@ -18,12 +18,37 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+// Every manifest line that names the crate outside a comment: plain, quoted, dotted, table and
+// `package =` spellings alike.
 fn names_zeroize(manifest: &str) -> Vec<&str> {
     manifest
         .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("zeroize"))
+        .map(uncommented)
+        .filter(|line| line.contains("zeroize"))
         .collect()
+}
+
+fn uncommented(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (at, c) in line.char_indices() {
+        match (quote, c) {
+            (None, '#') => return line[..at].trim(),
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(open), _) if open == c => quote = None,
+            _ => {}
+        }
+    }
+    line.trim()
+}
+
+// Workspace rows that would let a member inherit the crate under another name.
+fn renames_zeroize(workspace: &str) -> Vec<&str> {
+    let mut rows = names_zeroize(workspace);
+    rows.retain(|row| {
+        row.strip_prefix("zeroize")
+            .is_none_or(|rest| !rest.trim_start().starts_with('='))
+    });
+    rows
 }
 
 #[test]
@@ -52,15 +77,27 @@ fn every_spelling_of_a_zeroize_dependency_is_found() {
 fn the_manifest_declares_no_wiping_crate_besides_the_abi() {
     let manifest =
         std::fs::read_to_string(Path::new(CRATE).join("Cargo.toml")).expect("the manifest reads");
-    let declared: Vec<&str> = manifest
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("zeroize"))
-        .collect();
+    let declared = names_zeroize(&manifest);
     assert!(
         declared.is_empty(),
         "direct wiping dependency: {declared:?}"
     );
+}
+
+#[test]
+fn the_workspace_offers_the_wiping_crate_under_no_other_name() {
+    let plain = "[workspace.dependencies]\nzeroize = \"1\"";
+    assert!(renames_zeroize(plain).is_empty());
+    for renamed in [
+        "[workspace.dependencies]\nwipe = { package = \"zeroize\", version = \"1\" }",
+        "[workspace.dependencies.wipe]\npackage = \"zeroize\"",
+    ] {
+        assert_eq!(renames_zeroize(renamed).len(), 1, "{renamed}");
+    }
+    let workspace = std::fs::read_to_string(Path::new(CRATE).join("../Cargo.toml"))
+        .expect("the workspace manifest reads");
+    let renamed = renames_zeroize(&workspace);
+    assert!(renamed.is_empty(), "renamed wiping crate: {renamed:?}");
 }
 
 #[test]
