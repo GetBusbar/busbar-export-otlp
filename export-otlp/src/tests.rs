@@ -1513,3 +1513,44 @@ fn many_duplicate_bare_keys_and_repeated_projected_keys_encode_deterministically
         Some(any_value::Value::IntValue(99))
     );
 }
+
+#[test]
+fn a_url_fragment_never_reaches_the_endpoint_and_stays_redacted() {
+    for url in [
+        "https://collector.example/v1/traces?k=v#pr0d",
+        "https:collector.example/v1/traces?k=v#pr0d",
+        "https://user:pass@collector.example/v1/traces?k=v#pr0d",
+    ] {
+        let bag = json!({ "url": url }).to_string();
+        let settings = otlp::parsed(bag.as_bytes()).expect("a fragment is accepted");
+        let endpoint = otlp::Endpoint::of(&settings);
+        assert_eq!(
+            endpoint.collector, "https://collector.example/v1/traces?k=v",
+            "{url}"
+        );
+        assert_eq!(scrub("denied pr0d", &secret_parts(url)), "denied ***");
+    }
+
+    // The 2,048-byte limit applies to what is fetched, so a dropped fragment does not count.
+    let long = format!("https://collector.example/#{}", "a".repeat(2048));
+    let bag = json!({ "url": long }).to_string();
+    assert!(otlp::parsed(bag.as_bytes()).is_ok());
+}
+
+#[test]
+fn a_query_field_without_a_value_is_redacted_at_any_length() {
+    for field in ["k3y", "k3y9abc", "01234567", "0123456789abcdef"] {
+        for query in [
+            format!("{field}&x=1"),
+            format!("x=1&{field}"),
+            format!("{field};x=1"),
+        ] {
+            let parts = secret_parts(&format!("https://collector.example/v1/traces?{query}"));
+            assert_eq!(
+                scrub(&format!("denied <{field}>"), &parts),
+                "denied <***>",
+                "{query}"
+            );
+        }
+    }
+}
