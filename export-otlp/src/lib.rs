@@ -181,11 +181,8 @@ fn query_values(query: &str) -> impl Iterator<Item = &str> {
             let first = subfields.next().filter(|part| part.len() < field.len());
             std::iter::once(field).chain(first).chain(subfields)
         })
-        .filter_map(|field| match field.split_once('=') {
-            Some((_, value)) => Some(value),
-            None if field.len() >= 8 => Some(field),
-            None => None,
-        })
+        // A field without `=` can itself be the secret, however short.
+        .map(|field| field.split_once('=').map_or(field, |(_, value)| value))
         .filter(|value| !value.is_empty())
 }
 
@@ -241,6 +238,7 @@ pub(crate) fn ambiguous_url(url: &str) -> Option<String> {
 
 // Splits RFC 7617 Basic userinfo out of the endpoint URL; unparseable URLs still strip userinfo.
 // Drops credentials with control bytes or ':' in username, and canonicalizes non-canonical URLs.
+// Drops the fragment too: HTTP never sends one, and the host refuses a FETCH destination holding `#`.
 pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     let Ok(parsed) = parsed_url(endpoint) else {
         return (cut_userinfo(endpoint, ""), None);
@@ -249,10 +247,13 @@ pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
     let parsed_has_userinfo = has_userinfo(&parsed);
     if !parsed_has_userinfo && raw_userinfo.is_none() {
         let clean = if needs_canonicalization(endpoint) {
-            parsed.as_str().to_owned()
+            &parsed[..Position::AfterQuery]
         } else {
-            endpoint.to_string()
+            endpoint
+                .split_once('#')
+                .map_or(endpoint, |(target, _)| target)
         };
+        let clean = clean.to_owned();
         return (clean, None);
     }
 
@@ -264,7 +265,7 @@ pub(crate) fn split_credentials(endpoint: &str) -> (String, Option<SecureVec>) {
         };
     // Parsed URLs only hold userinfo beside a non-empty host (never `file:`), between scheme and host.
     let prefix = &parsed[..Position::BeforeUsername];
-    let suffix = &parsed[Position::BeforeHost..];
+    let suffix = &parsed[Position::BeforeHost..Position::AfterQuery];
     let mut clean = String::with_capacity(prefix.len() + suffix.len());
     clean.push_str(prefix);
     clean.push_str(suffix);

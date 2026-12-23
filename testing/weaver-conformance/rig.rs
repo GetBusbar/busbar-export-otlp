@@ -987,8 +987,8 @@ fn evaluate(
     // Never inherit a caller's finding filters/config discovery.
     fs::write(&config, "").map_err(ctx("write weaver.toml"))?;
     let directory = evidence.join(name);
-    let log =
-        File::create(evidence.join(format!("{name}.log"))).map_err(ctx("create Weaver log"))?;
+    let log_path = evidence.join(format!("{name}.log"));
+    let log = File::create(&log_path).map_err(ctx("create Weaver log"))?;
     let mut child = Command::new(tool)
         .current_dir(cwd)
         .args(["registry", "live-check", "--config"])
@@ -1030,7 +1030,12 @@ fn evaluate(
         -status.signal().unwrap_or(0)
     });
     let report_path = directory.join("live_check.json");
-    let report = read_json(&report_path)?;
+    let report = read_json(&report_path).map_err(|error| {
+        format!(
+            "{name}: Weaver exited {rc} without a readable report ({error}); see {}",
+            log_path.display()
+        )
+    })?;
     let (levels, types) = report_counts(&report, sample.len()).map_err(ctx(name))?;
     let violations = levels
         .get("violation")
@@ -1053,28 +1058,21 @@ fn evaluate(
     }))
 }
 
-fn assess(
-    out: &Path,
-    work: &Path,
+// Records each control as soon as its own run completes, so a later error never reports it as not run.
+fn run_controls(
+    tool: &Path,
+    gating: &Path,
+    cwd: &Path,
     evidence: &Path,
     assessment: &mut Map<String, Value>,
-) -> Res<(bool, String)> {
-    let staged = std::env::var_os("CONFORMANCE_CAPABILITIES").map(|_| Path::new(STAGED));
-    let tool = provision(work, staged, &fetch)?;
-    let GatingInputs {
-        registry: gating,
-        official,
-        registries,
-    } = gating_inputs(work, staged, &fetch)?;
-    let cwd = gating.parent().ok_or("the gating registry has no parent")?;
-    assessment.insert("registries".into(), registries);
-    let control = vec![
+) -> Res<()> {
+    let sample = [
         json!({"attribute": {"name": "service.name", "value": "busbar-control", "type": "string"}}),
     ];
-    let negative = vec![json!({"attribute": {"name": "service.name", "value": 42, "type": "int"}})];
-    let control = evaluate(&tool, &gating, cwd, "control", &control, evidence)?;
-    let negative = evaluate(&tool, &gating, cwd, "negative", &negative, evidence)?;
+    let control = evaluate(tool, gating, cwd, "control", &sample, evidence)?;
     assessment.insert("control".into(), control.clone());
+    let sample = [json!({"attribute": {"name": "service.name", "value": 42, "type": "int"}})];
+    let negative = evaluate(tool, gating, cwd, "negative", &sample, evidence)?;
     assessment.insert("negative".into(), negative.clone());
     if !control_held(&control) {
         return Err("official service.name control failed".into());
@@ -1082,6 +1080,26 @@ fn assess(
     if !negative_held(&negative) {
         return Err("official judge did not identify the planted type_mismatch".into());
     }
+    Ok(())
+}
+
+fn assess(
+    out: &Path,
+    work: &Path,
+    evidence: &Path,
+    staged: Option<&Path>,
+    fetch: Fetch<'_>,
+    assessment: &mut Map<String, Value>,
+) -> Res<(bool, String)> {
+    let tool = provision(work, staged, fetch)?;
+    let GatingInputs {
+        registry: gating,
+        official,
+        registries,
+    } = gating_inputs(work, staged, fetch)?;
+    let cwd = gating.parent().ok_or("the gating registry has no parent")?;
+    assessment.insert("registries".into(), registries);
+    run_controls(&tool, &gating, cwd, evidence, assessment)?;
     let prior = out
         .parent()
         .ok_or("CONFORMANCE_OUT has no parent")?
@@ -1159,7 +1177,9 @@ fn run() -> Res<bool> {
     assessment.insert("semconv_commit".into(), json!(REGISTRY_COMMIT));
     assessment.insert("scope".into(), json!("Actual exporter span/resource/event/link attributes against official OTel plus declared Busbar custom metadata; no metrics/logs, certification, or full instrumentation coverage claim"));
     assessment.insert("criteria".into(), json!(criteria));
-    let (pass, reason) = match assess(&out, &work, &evidence, &mut assessment) {
+    let staged = std::env::var_os("CONFORMANCE_CAPABILITIES").map(|_| Path::new(STAGED));
+    let assessed = assess(&out, &work, &evidence, staged, &fetch, &mut assessment);
+    let (pass, reason) = match assessed {
         Ok((pass, reason)) => (pass, reason),
         Err(error) => (
             false,
@@ -1657,24 +1677,79 @@ fn the_busbar_registry_pin_names_a_version_and_every_published_file() {
 
 #[test]
 fn the_pin_states_the_registry_source_the_gating_run_reads() {
-    assert!(!BUSBAR_SEMCONV_PIN.contains("never from the working tree"));
-    assert!(!BUSBAR_SEMCONV_PIN.contains("resolves the registry by this version"));
+    assert!(BUSBAR_SEMCONV_PIN.contains(
+        "The gating Weaver run copies the in-tree registry/ files of the commit under test"
+    ));
 }
 
 #[test]
-fn the_official_registry_is_verified_before_the_first_weaver_run() {
-    let source = include_str!("rig.rs");
-    let (_, assess) = source.split_once("\nfn assess(").expect("the assessment");
-    let (assess, _) = assess.split_once("\n}\n").expect("its end");
-    let (_, runs) = assess.split_once("evaluate(").expect("a Weaver run");
-    assert!(
-        !runs.contains("diagnostic_registry("),
-        "Weaver runs before the official registry is verified"
+fn no_weaver_run_starts_without_the_official_registry() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let staged = Scratch::new("no-registry");
+    let tool = staged.0.join("weaver");
+    fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let scratch = Scratch::new("no-run");
+    let (work, evidence) = (scratch.0.join("work"), scratch.0.join("evidence"));
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&evidence).unwrap();
+    let forbidden = |_: &str, _: &str, _: &Path| -> Res<()> { panic!("network forbidden") };
+    let mut assessment = Map::new();
+    let error = assess(
+        &scratch.0,
+        &work,
+        &evidence,
+        Some(&staged.0),
+        &forbidden,
+        &mut assessment,
+    )
+    .unwrap_err();
+    assert!(error.contains("offline Weaver registry"), "{error}");
+    // Every Weaver run writes its samples and log here before it starts the tool.
+    assert_eq!(fs::read_dir(&evidence).unwrap().count(), 0);
+    assert!(assessment.is_empty(), "{assessment:?}");
+}
+
+// `/bin/sh` as the tool runs the script named by Weaver's first argument, `registry`, from `cwd`.
+fn scripted_weaver(cwd: &Path, script: &str) -> PathBuf {
+    fs::write(cwd.join("registry"), script).unwrap();
+    PathBuf::from("/bin/sh")
+}
+
+#[test]
+fn a_weaver_run_without_a_report_names_its_exit_status_and_log() {
+    let scratch = Scratch::new("no-report");
+    let tool = scripted_weaver(&scratch.0, "exit 3\n");
+    let sample = [json!({})];
+    let error = evaluate(&tool, &scratch.0, &scratch.0, "gating", &sample, &scratch.0).unwrap_err();
+    assert!(error.starts_with("gating: Weaver exited 3 "), "{error}");
+    let log = scratch.0.join("gating.log");
+    assert!(error.contains(log.to_str().unwrap()), "{error}");
+}
+
+#[test]
+fn a_completed_control_is_reported_when_the_next_run_errors() {
+    let scratch = Scratch::new("control-kept");
+    // The arguments of `evaluate`: $7 is the input file, ${13} the output directory.
+    let tool = scripted_weaver(
+        &scratch.0,
+        r#"case "$7" in
+*/control-samples.json) ;;
+*) exit 3 ;;
+esac
+mkdir "${13}" && cat > "${13}/live_check.json" <<'JSON'
+{"samples": [{}], "statistics": {"total_entities": 1, "advice_level_counts": {},
+ "advice_type_counts": {}, "highest_advice_level_counts": {}}}
+JSON
+"#,
     );
-    assert!(
-        !assess.contains("fetched by Weaver"),
-        "the gating run reads bytes the rig never verified"
-    );
+    let mut assessment = Map::new();
+    let error =
+        run_controls(&tool, &scratch.0, &scratch.0, &scratch.0, &mut assessment).unwrap_err();
+    assert!(error.starts_with("negative: Weaver exited 3 "), "{error}");
+    let report = suite_report(&assessment);
+    assert_eq!(report["controls"]["control"], "pass");
+    assert_eq!(report["controls"]["negative_control"], "not-run");
 }
 
 #[test]
@@ -1797,6 +1872,8 @@ fn gating_verdict_is_the_base_plus_published_registry_run() {
     assert_eq!(report["diagnostic"]["gating"], false);
     let inconsistent = json!({"exit_code": 0, "violations": 0, "violating_entities": 1});
     assert!(!finish_assessment(&mut assessment, 7, &inconsistent, timeout()).0);
+    let failed_exit = json!({"exit_code": 1, "violations": 0, "violating_entities": 0});
+    assert!(!finish_assessment(&mut assessment, 7, &failed_exit, timeout()).0);
     let (pass, reason) = finish_assessment(&mut assessment, 7, &red, Ok(clean));
     assert!(!pass);
     assert!(reason.contains("busbar-semconv"), "{reason}");

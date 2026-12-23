@@ -54,7 +54,8 @@ No other keys are accepted: an unknown field, a duplicate `url`, a non-string `u
 
 - The scheme must be `https://` or `http://`. The host's `loopback-allowed` egress class then
   permits plaintext `http://` only to a loopback collector.
-- The URL, after userinfo is removed, must not exceed 2,048 bytes.
+- The URL, after userinfo and any fragment are removed, must not exceed 2,048 bytes.
+- A fragment (`#…`) is accepted and dropped: it is never sent.
 - Userinfo (`https://user:pass@collector/…`) is never sent in the URL. Each half is
   percent-decoded and sent as an `Authorization: Basic` header (RFC 7617). Settings are refused,
   without naming the credential, when the userinfo cannot be sent as written: a `:` in the
@@ -171,14 +172,16 @@ Full entries are in [`docs/diagnostics.json`](docs/diagnostics.json).
 - **Credential custody.** URL userinfo moves into the `Authorization` header and is never sent in
   the URL. The configured URL, the endpoint and the header value are wiped from memory when
   dropped, and settings parsing decodes into a wiping buffer.
+- **Origin-only declaration.** At `check` the plugin declares only the collector's scheme, host and
+  port to the host, so a host refusal does not print the path or query.
 - **Log masking.** Lines that name the collector show it with userinfo masked (`***@`), any path
   other than `/` or `/v1/traces` shown as `/***`, any query as `?***`, and the fragment dropped.
   Skipped-record warnings carry only a count and do not name the endpoint.
 - **Scrubbing.** Host failures are reported with fixed messages derived from the host's error
   kind, never host-supplied text. Collector partial-success and warning messages are scrubbed of
-  the URL's secret-bearing parts (userinfo, nondefault path segments, query values, fragment, the
-  `Authorization` value), including their decoded forms, then quoted. After scrubbing, a message
-  longer than 256 characters is cut to 256 characters followed by `…`.
+  the URL's secret-bearing parts (userinfo, nondefault path segments, query values, query fields
+  without a value, fragment, the `Authorization` value), including their decoded forms, then quoted.
+  After scrubbing, a message longer than 256 characters is cut to 256 characters followed by `…`.
 - **Fail closed.** Settings whose credential cannot be sent exactly as written are refused rather
   than sent without it; ambiguous credential-bearing URLs are refused; egress is the host's
   `loopback-allowed` class, admitted by the host's destination guard.
