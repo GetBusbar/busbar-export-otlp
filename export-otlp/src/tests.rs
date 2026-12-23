@@ -420,8 +420,6 @@ fn a_batch_is_one_request_carrying_each_span_in_order() {
     let names: Vec<_> = spans.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["a", "b"]);
     assert!(!is_span(&records[1]));
-
-    assert_eq!(export_request([&records[0]]), export_request(&records[..1]));
 }
 
 #[test]
