@@ -48,8 +48,6 @@ const CONTENT_TYPE_FIELD: &str = "content-type";
 const AUTHORIZATION_FIELD: &str = "authorization";
 const RETRY_AFTER_FIELD: &str = "retry-after";
 
-// Longest HTTP-date is obsolete RFC 850 with a full weekday name (e.g. Wednesday).
-const MAX_HTTP_DATE_LEN: usize = 33;
 // Matches SDK ENDPOINT_DEST_MAX.
 const MAX_COLLECTOR_URL_BYTES: usize = 2048;
 
@@ -284,10 +282,9 @@ fn retry_after(reply: &Fetched, now_s: impl FnOnce() -> u64) -> Option<u64> {
     if value.bytes().all(|byte| byte.is_ascii_digit()) {
         return value.parse().ok();
     }
-    if value.len() > MAX_HTTP_DATE_LEN
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() || byte == b' ')
     {
         return None;
     }
@@ -491,8 +488,16 @@ impl Plugin for Otlp {
     fn check(_cx: Ctx<'static>, settings: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let settings = parsed(settings)?;
         let (mut collector, _) = split_credentials(&settings.url);
-        ends.fetch(&collector, egress::LOOPBACK_ALLOWED);
+        let target = crate::parsed_url(&collector);
         crate::owners::wipe(&mut collector);
+        let target = target
+            .map_err(|error| crate::cold::url_unparsed(&log_target(&settings.url), &error))?;
+        // The host admits by origin and prints the declared destination in its refusals, so the
+        // path and query, which can hold a secret, are never declared.
+        ends.fetch(
+            &target[..url::Position::BeforePath],
+            egress::LOOPBACK_ALLOWED,
+        );
         Ok(())
     }
 

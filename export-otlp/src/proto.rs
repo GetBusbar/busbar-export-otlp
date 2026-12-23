@@ -268,31 +268,39 @@ fn span(out: &mut Vec<u8>, record: V<'_>, attributes: &mut Vec<usize>) -> Line {
     Line::Span
 }
 
-// Deduplicate by wire key keeping the latest non-null bare or `attr.` variant;
-// a null shadows earlier copies of its own raw key only, then restore input order.
-fn projected_attributes(out: &mut Vec<u8>, record: V<'_>, indices: &mut Vec<usize>) {
-    let raw = |i| record.at_index(i).key();
-    let wire = |i| {
-        let key = raw(i);
-        key.strip_prefix(ATTR_PREFIX).unwrap_or(key)
+// Sends each wire key once, in record order: the later non-null of its bare and `attr.` variants.
+// A null shadows earlier copies of its own raw key only. `indices` are in record order.
+fn projected_attributes(out: &mut Vec<u8>, record: V<'_>, indices: &[usize]) {
+    let named = |i: usize| {
+        let key = record.at_index(i).key();
+        match key.strip_prefix(ATTR_PREFIX) {
+            Some(bare) => (bare, 1_usize),
+            None => (key, 0),
+        }
     };
-    indices.sort_unstable_by_key(|&i| (wire(i), raw(i), std::cmp::Reverse(i)));
-    indices.dedup_by_key(|i| raw(*i));
-    indices.dedup_by(|next, kept| {
-        if wire(*next) != wire(*kept) {
-            return false;
-        }
-        if record.at_index(*kept).is_null() || (*next > *kept && !record.at_index(*next).is_null())
-        {
-            *kept = *next;
-        }
-        true
-    });
-    indices.sort_unstable();
-    for &i in indices.iter() {
-        let member = record.at_index(i);
-        if !member.is_null() {
-            attribute(out, fld::ATTRIBUTES, &Name::Busbar(wire(i)), member);
+    // Wire key -> the last occurrence of its bare and of its `attr.` variant.
+    let mut last = std::collections::BTreeMap::<&str, [Option<usize>; 2]>::new();
+    for &i in indices {
+        let (wire, variant) = named(i);
+        last.entry(wire).or_default()[variant] = Some(i);
+    }
+    for &i in indices {
+        let (wire, _) = named(i);
+        let sent = last.get(wire).and_then(|variants| {
+            variants
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&at| !record.at_index(at).is_null())
+                .max()
+        });
+        if sent == Some(i) {
+            attribute(
+                out,
+                fld::ATTRIBUTES,
+                &Name::Busbar(wire),
+                record.at_index(i),
+            );
         }
     }
 }

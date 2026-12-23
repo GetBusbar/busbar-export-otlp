@@ -1176,7 +1176,14 @@ fn parsed_refuses_collector_url_exceeding_2048_bytes() {
     let exact_bag = format!(r#"{{"url":"{prefix}{}"}}"#, "a".repeat(exact_len));
     assert!(parsed(exact_bag.as_bytes()).is_ok());
 
-    let over_bag = format!(r#"{{"url":"{prefix}{}"}}"#, "a".repeat(2048));
+    // The limit applies to the endpoint, not to the credential the URL carries.
+    let credentialed_bag = format!(
+        r#"{{"url":"https://user:pass@collector.example/{}"}}"#,
+        "a".repeat(exact_len)
+    );
+    assert!(parsed(credentialed_bag.as_bytes()).is_ok());
+
+    let over_bag = format!(r#"{{"url":"{prefix}{}"}}"#, "a".repeat(exact_len + 1));
     let fail = parsed(over_bag.as_bytes()).expect_err("over-limit url must be refused");
     assert_eq!(fail.code(), refused::R_CONFIG);
     assert!(fail.text().contains("2,048"), "{}", fail.text());
@@ -1262,7 +1269,7 @@ fn unknown_field_redaction_fallback_and_words_control_escaping() {
 }
 
 #[test]
-fn retry_after_enforces_33_byte_http_date_boundary() {
+fn retry_after_accepts_the_longest_http_date_and_refuses_malformed_longer_ones() {
     const DATE_S: u64 = 784_370_977;
     let otlp = admitted("https://c.example/v1/traces");
 
@@ -1284,7 +1291,6 @@ fn retry_after_enforces_33_byte_http_date_boundary() {
         &b"Wednesday, 09-Nov-94  08:49:37 GMT"[..],
         &b"Wednesday, 09 Nov 1994 08:49:37 GMT"[..],
     ] {
-        assert!(over.len() > 33);
         let fail = otlp
             .settle_with_clock(response_with_headers(503, &[("retry-after", over)]), || {
                 DATE_S - 10

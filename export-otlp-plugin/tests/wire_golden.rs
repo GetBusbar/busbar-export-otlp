@@ -236,3 +236,47 @@ fn a_misstated_line_count_is_refused_before_any_fetch() {
         "the truly stated batch is fetched"
     );
 }
+
+// The host prints a declared destination in its refusals, and a path or query can hold a secret.
+#[test]
+fn check_declares_only_the_collector_origin() {
+    for (url, origin) in [
+        (
+            "http://collector.internal:4318/tenant/S3CRET?api_key=K3Y",
+            "http://collector.internal:4318",
+        ),
+        (
+            "https://user:pw@collector.example/v1/traces?S3CRET#FRAG",
+            "https://collector.example",
+        ),
+        ("https://[::1]:4318/S3CRET", "https://[::1]:4318"),
+    ] {
+        let settings = format!(r#"{{"url":"{url}"}}"#);
+        let log = golden::export(
+            &busbar_export_otlp_plugin::PLUGIN,
+            settings.as_bytes(),
+            &[],
+            &[],
+            &[],
+            |_| Vec::new(),
+        );
+        let hex = log
+            .lines()
+            .find_map(|line| line.strip_prefix("check 0 "))
+            .unwrap_or_else(|| panic!("{url}: check did not answer OK:\n{log}"));
+        let answer: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex"))
+            .collect();
+        // ENDPOINT record: tag u16, reserved u16, body length u32; then op u32, flags u32, destination.
+        assert_eq!(u16::from_ne_bytes([answer[0], answer[1]]), tag::ENDPOINT);
+        let len = u32::from_ne_bytes(answer[4..8].try_into().expect("a length"));
+        let end = 8 + usize::try_from(len).expect("a length");
+        assert_eq!(
+            std::str::from_utf8(&answer[16..end]).expect("text"),
+            origin,
+            "{url}"
+        );
+        assert_eq!(answer.len(), end.next_multiple_of(8), "one endpoint: {url}");
+    }
+}
